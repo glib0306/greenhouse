@@ -119,7 +119,9 @@ export default function Equipment() {
     { name: 'manufacturer', label: L('Manufacturer', '厂商') }, { name: 'model', label: L('Model', '型号') }, { name: 'serial_no', label: L('Serial no.', '序列号') },
     { name: 'install_date', label: L('Install date', '安装日期'), type: 'date' }, { name: 'calibration_due', label: L('Calibration due', '校准到期'), type: 'date' },
     { name: 'pos_x', label: L('Position X (m)', '位置 X (m)'), type: 'number' }, { name: 'pos_y', label: L('Position Y (m)', '位置 Y (m)'), type: 'number' }, { name: 'pos_z', label: L('Height Z (m)', '高度 Z (m)'), type: 'number' },
-    { name: 'is_critical', label: L('Critical device', '关键设备'), type: 'bool' }
+    { name: 'is_critical', label: L('Critical device', '关键设备'), type: 'bool' },
+    { name: 'valid_ranges', label: L('Valid ranges (override, JSON)', '有效范围（覆盖，JSON）'), type: 'textarea', rows: 2, showIf: (v: any) => v.device_type === 'sensor' || v.device_type === 'meter',
+      hint: L('Only for metrics where this device differs from the site ranges (Settings → Costs & Budgets → Valid Sensor Ranges), e.g. {"temperature": [-10, 50]}. Leave empty to use the site ranges.', '仅填写与站点范围（设置 → 成本与预算 → 传感器有效范围）不同的指标，如 {"temperature": [-10, 50]}。留空则使用站点范围。') }
   ];
   return (
     <>

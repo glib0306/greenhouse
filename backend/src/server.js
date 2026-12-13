@@ -30,6 +30,10 @@ mountPrivate(require('./routes/mes').router);
 mountPrivate(require('./routes/cps').router);
 mountPrivate(require('./routes/analytics').router);
 mountPrivate(require('./routes/erp').router);
+mountPrivate(require('./routes/chain').router);
+mountPrivate(require('./routes/compliance').router);
+mountPrivate(require('./routes/ai').router);
+mountPrivate(require('./routes/catalogs').router);
 const system = require('./routes/system');
 mountPrivate(system.router);
 mountPrivate(require('./routes/resources').router);
@@ -52,6 +56,14 @@ async function scheduler() {
       const done = system.listBackupFiles().some(function (b) { return b.sha256 && b.created_at.slice(0, 10) === now.slice(0, 10); });
       if (!done) { await system.runBackup(null).then(function (b) { console.log('[backup] automatic backup', b.file_name); }, function (e) { console.error('[backup]', e.message); }); }
     }
+    // Hourly: draft purchase orders for materials that open production orders will run short of
+    if (now.slice(14, 16) === '05') {
+      const auto = await db.one("SELECT svalue FROM settings WHERE skey='erp.auto_purchase_drafts'");
+      if (!auto || auto.svalue !== 'false') {
+        const res = await db.transaction(function (c) { return require('./lib/chain').autoPurchaseDrafts(c.query.bind(c), {}); });
+        for (const p of res.created) await db.query("INSERT INTO events (category, severity, message_en, message_zh) VALUES ('purchasing', 'warning', ?, ?)", [('Draft purchase order ' + p.po_no + ' (' + p.supplier_name + ') for production shortfalls: ' + p.materials.join(', ') + ' - review and send').slice(0, 255), ('已为生产缺料生成采购草稿 ' + p.po_no + '（' + p.supplier_name + '）：' + p.materials.join('、') + ' - 请审核后发送').slice(0, 255)]);
+      }
+    }
     if (now.slice(11, 16) === '03:00') {
       const days = Math.max(30, Number(s['retention.days'] || 90));
       await db.query('DELETE FROM sensor_readings WHERE recorded_at < DATE_SUB(NOW(), INTERVAL ? DAY)', [days]);
@@ -69,6 +81,7 @@ async function main() {
   if (added.length) console.log('[db] migrated: ' + added.join(', '));
   server.listen(config.port, config.host, function () { console.log('[api] ' + require('./brand').short + ' API listening on http://' + config.host + ':' + config.port); });
   await engine.start();
+  require('./lib/ai').start(); // local AI: climate roll-up and self-learning (hourly)
   setInterval(scheduler, 60000);
 }
 

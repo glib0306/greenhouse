@@ -4,6 +4,8 @@ const { Router, bad } = require('../lib/http');
 const { mount } = require('../lib/resource');
 const db = require('../db');
 const { validateDevice } = require('../cps/adapters');
+const { checkLookup } = require('../lib/lookups');
+const catalogs = require('../catalogs');
 
 const S = function (o) { return Object.assign({ type: 'string' }, o || {}); };
 const I = function (o) { return Object.assign({ type: 'int' }, o || {}); };
@@ -30,6 +32,7 @@ const defs = {
   },
   greenhouses: {
     table: 'greenhouses', perm: 'greenhouse', search: ['t.name', 't.code'], filters: { site_id: 't.site_id', status: 't.status' }, order: 't.code ASC',
+    afterSave: async function () { require('../cps/engine').requestTargets(); },
     // site_name as a scalar lookup (site_id is a required FK): a one-row sites join made MariaDB
     // build an on-disk temp table (t.* carries TEXT columns) just to sort four greenhouses.
     select: 'SELECT t.*, (SELECT s.name FROM sites s WHERE s.id=t.site_id) AS site_name, cp.name AS profile_name, ' +
@@ -44,6 +47,7 @@ const defs = {
   },
   climate_profiles: {
     table: 'climate_profiles', perm: 'climate', search: ['t.name', 't.code', 't.location'], order: 't.code',
+    afterSave: async function () { require('../cps/engine').requestTargets(); },
     fields: { code: S({ required: true, max: 60 }), name: S({ required: true }), name_zh: S(), country: S(), location: S(), climate_type: S(), structure_type: S(), season: E(['all', 'spring', 'summer', 'autumn', 'winter']), crop_id: I(), growth_stage: S(), temp_min: N({ required: true }), temp_max: N({ required: true }), hum_min: N({ required: true, min: 0, max: 100 }), hum_max: N({ required: true, min: 0, max: 100 }), co2_min: I(), co2_max: I(), light_min: I(), light_max: I(), frost_protect_temp: N(), notes: S({ max: 2000 }), is_verified: B() },
     beforeSave: function (d, req, ex) {
       const tmin = d.temp_min !== undefined ? d.temp_min : ex && ex.temp_min, tmax = d.temp_max !== undefined ? d.temp_max : ex && ex.temp_max;
@@ -54,8 +58,15 @@ const defs = {
   },
   crops: {
     table: 'crops', perm: 'crops', search: ['t.code', 't.name_en', 't.name_zh'], filters: { category: 't.category', status: 't.status' }, order: 't.code',
-    select: 'SELECT t.*, (SELECT COUNT(*) FROM varieties v WHERE v.crop_id=t.id) AS variety_count, (SELECT COUNT(*) FROM growth_stages g WHERE g.crop_id=t.id) AS stage_count FROM crops t',
-    fields: { code: S({ required: true, max: 40 }), name_en: S({ required: true }), name_zh: S(), category: E(['rice', 'vegetables', 'fruits', 'flowers', 'seedlings', 'ornamentals', 'others'], { required: true }), status: E(['active', 'inactive']), temp_min: N(), temp_max: N(), hum_min: N(), hum_max: N(), light_min: I(), light_max: I(), ec_min: N(), ec_max: N(), irrigation_per_day: S(), cycle_days_min: I(), cycle_days_max: I(), germination_requirements: S({ max: 2000 }), production_method: S(), harvest_conditions: S({ max: 2000 }), notes: S({ max: 2000 }) }
+    select: 'SELECT t.*, (SELECT COUNT(*) FROM varieties v WHERE v.crop_id=t.id) AS variety_count, (SELECT COUNT(*) FROM growth_stages g WHERE g.crop_id=t.id) AS stage_count, p.updated_at AS photo_at, p.credit AS photo_credit FROM crops t LEFT JOIN crop_photos p ON p.crop_id=t.id',
+    fields: { code: S({ required: true, max: 40 }), name_en: S({ required: true }), name_zh: S(), category: S({ required: true, max: 40 }), plant_form: E(catalogs.PLANT_FORMS), growing_system: E(catalogs.GROWING_SYSTEMS), status: E(['active', 'inactive']), temp_min: N(), temp_max: N(), hum_min: N(), hum_max: N(), light_min: I(), light_max: I(), ec_min: N(), ec_max: N(), irrigation_per_day: S(), cycle_days_min: I(), cycle_days_max: I(), germination_requirements: S({ max: 2000 }), production_method: S(), harvest_conditions: S({ max: 2000 }), notes: S({ max: 2000 }), soil_moisture_min: N({ min: 0, max: 100 }), soil_moisture_max: N({ min: 0, max: 100 }) },
+    afterSave: async function () { require('../cps/engine').requestTargets(); },
+    beforeSave: async function (d, req, ex) {
+      const smin = d.soil_moisture_min !== undefined ? d.soil_moisture_min : ex && ex.soil_moisture_min, smax = d.soil_moisture_max !== undefined ? d.soil_moisture_max : ex && ex.soil_moisture_max;
+      if (smin !== null && smin !== undefined && smax !== null && smax !== undefined && Number(smin) >= Number(smax)) throw bad('soil_moisture_min must be lower than soil_moisture_max');
+      await checkLookup('crop_category', d.category, 'category', ex && ex.category);
+      if (!ex) { if (!d.plant_form) d.plant_form = 'generic'; if (!d.growing_system) d.growing_system = 'soil_bed'; }
+    }
   },
   varieties: {
     table: 'varieties', perm: 'crops', search: ['t.code', 't.name'], filters: { crop_id: 't.crop_id' }, order: 't.crop_id, t.code',
@@ -64,6 +75,7 @@ const defs = {
   },
   growth_stages: {
     table: 'growth_stages', perm: 'crops', filters: { crop_id: 't.crop_id' }, order: 't.crop_id, t.seq',
+    afterSave: async function () { require('../cps/engine').requestTargets(); },
     fields: { crop_id: I({ required: true }), seq: I({ required: true, min: 1 }), name: S({ required: true }), name_zh: S(), day_start: I({ required: true, min: 0 }), day_end: I({ required: true, min: 0 }), temp_min: N(), temp_max: N(), hum_min: N(), hum_max: N(), notes: S() },
     beforeSave: function (d, req, ex) { const a = d.day_start !== undefined ? d.day_start : ex && ex.day_start; const b = d.day_end !== undefined ? d.day_end : ex && ex.day_end; if (a > b) throw bad('day_start must be <= day_end'); }
   },
@@ -91,12 +103,12 @@ const defs = {
     fields: { code: S({ required: true, max: 40 }), name: S({ required: true }), department_id: I(), job_title: S(), skills: S(), hourly_rate: N({ min: 0 }), phone: S(), status: E(['active', 'inactive']) }
   },
   production_orders: {
-    table: 'production_orders', perm: 'production', search: ['t.order_no', 'c.name_en', 'v.name', 'g.code'], filters: { status: 't.status', crop_id: 't.crop_id', greenhouse_id: 't.greenhouse_id' },
+    table: 'production_orders', perm: 'production', search: ['t.order_no', 'c.name_en', 'v.name', 'g.code', 'so.so_no'], filters: { status: 't.status', crop_id: 't.crop_id', greenhouse_id: 't.greenhouse_id', sales_order_id: 't.sales_order_id' },
     sortable: { order_no: 't.order_no', plan_start: 't.plan_start', plan_end: 't.plan_end', status: 't.status' }, order: 't.plan_start DESC, t.id DESC',
     select: 'SELECT t.*, c.name_en AS crop_name, c.name_zh AS crop_name_zh, v.name AS variety_name, g.code AS greenhouse_code, z.code AS zone_code, ' +
-      'ROUND(LEAST(100, 100 * t.completed_qty / NULLIF(t.quantity, 0)), 1) AS progress ' +
-      'FROM production_orders t STRAIGHT_JOIN crops c ON c.id=t.crop_id LEFT JOIN varieties v ON v.id=t.variety_id STRAIGHT_JOIN greenhouses g ON g.id=t.greenhouse_id LEFT JOIN zones z ON z.id=t.zone_id',
-    fields: { order_no: S({ max: 40 }), crop_id: I({ required: true }), variety_id: I(), greenhouse_id: I({ required: true }), zone_id: I(), quantity: N({ required: true, min: 0.01 }), unit: E(['trays', 'plants', 'kg', 'units']), completed_qty: N({ min: 0 }), plan_start: D({ required: true }), plan_end: D({ required: true }), status: E(STATUS_PO), priority: E(['low', 'normal', 'high']), customer: S(), notes: S({ max: 2000 }) },
+      'ROUND(LEAST(100, 100 * t.completed_qty / NULLIF(t.quantity, 0)), 1) AS progress, so.so_no ' +
+      'FROM production_orders t STRAIGHT_JOIN crops c ON c.id=t.crop_id LEFT JOIN varieties v ON v.id=t.variety_id STRAIGHT_JOIN greenhouses g ON g.id=t.greenhouse_id LEFT JOIN zones z ON z.id=t.zone_id LEFT JOIN sales_orders so ON so.id=t.sales_order_id',
+    fields: { order_no: S({ max: 40 }), crop_id: I({ required: true }), variety_id: I(), greenhouse_id: I({ required: true }), zone_id: I(), quantity: N({ required: true, min: 0.01 }), unit: E(['trays', 'plants', 'kg', 'units']), completed_qty: N({ min: 0 }), plan_start: D({ required: true }), plan_end: D({ required: true }), status: E(STATUS_PO), priority: E(['low', 'normal', 'high']), customer: S(), sales_order_id: I(), notes: S({ max: 2000 }) },
     beforeSave: async function (d, req, ex) {
       const s = d.plan_start || (ex && ex.plan_start), e = d.plan_end || (ex && ex.plan_end);
       if (s && e && s > e) throw bad('plan_end must be on or after plan_start');
@@ -143,18 +155,26 @@ const defs = {
   devices: {
     table: 'devices', perm: 'devices', search: ['t.code', 't.name', 't.ip_address', 't.address'], filters: { device_type: 't.device_type', status: 't.status', greenhouse_id: 't.greenhouse_id', subtype: 't.subtype' },
     order: 't.code',
-    select: 'SELECT t.id, t.code, t.name, t.device_type, t.subtype, t.greenhouse_id, t.zone_id, t.manufacturer, t.model, t.serial_no, t.protocol, t.address, t.register_map, t.ip_address, t.status, t.state, t.last_seen_at, t.install_date, t.operating_hours, t.calibration_due, t.pos_x, t.pos_y, t.pos_z, t.is_critical, t.created_at, (t.api_key_hash IS NOT NULL) AS has_api_key, g.code AS greenhouse_code, z.code AS zone_code, z.name AS zone_name ' +
+    select: 'SELECT t.id, t.code, t.name, t.device_type, t.subtype, t.greenhouse_id, t.zone_id, t.manufacturer, t.model, t.serial_no, t.protocol, t.address, t.register_map, t.ip_address, t.status, t.state, t.last_seen_at, t.install_date, t.operating_hours, t.calibration_due, t.pos_x, t.pos_y, t.pos_z, t.is_critical, t.valid_ranges, t.created_at, (t.api_key_hash IS NOT NULL) AS has_api_key, g.code AS greenhouse_code, z.code AS zone_code, z.name AS zone_name ' +
       'FROM devices t LEFT JOIN greenhouses g ON g.id=t.greenhouse_id LEFT JOIN zones z ON z.id=t.zone_id',
-    fields: { code: S({ required: true, max: 40 }), name: S({ required: true }), device_type: E(DEVICE_TYPES, { required: true }), subtype: S({ required: true, max: 40 }), greenhouse_id: I(), zone_id: I(), manufacturer: S(), model: S(), serial_no: S(), protocol: E(PROTOCOLS, { required: true }), address: S(), register_map: S({ max: 4000 }), ip_address: S(), install_date: D(), calibration_due: D(), pos_x: N(), pos_y: N(), pos_z: N(), is_critical: B() },
+    fields: { code: S({ required: true, max: 40 }), name: S({ required: true }), device_type: E(DEVICE_TYPES, { required: true }), subtype: S({ required: true, max: 40 }), greenhouse_id: I(), zone_id: I(), manufacturer: S(), model: S(), serial_no: S(), protocol: E(PROTOCOLS, { required: true }), address: S(), register_map: S({ max: 4000 }), ip_address: S(), install_date: D(), calibration_due: D(), pos_x: N(), pos_y: N(), pos_z: N(), is_critical: B(), valid_ranges: S({ max: 4000 }) },
     beforeSave: function (d, req, ex) {
       const protocol = d.protocol !== undefined ? d.protocol : ex && ex.protocol;
       const map = d.register_map !== undefined ? d.register_map : ex && ex.register_map;
       try { validateDevice(protocol, map); } catch (e) { throw bad('register_map: ' + e.message); }
-    }
+      if (d.valid_ranges !== undefined && d.valid_ranges !== null && String(d.valid_ranges).trim() !== '') {
+        try { d.valid_ranges = JSON.stringify(catalogs.parseRanges(String(d.valid_ranges), 'valid_ranges')); } catch (e) { throw bad(e.message, { field: 'valid_ranges' }); }
+      } else if (d.valid_ranges !== undefined) d.valid_ranges = null;
+    },
+    afterSave: async function () { require('../cps/engine').invalidateRanges(); }
   },
   automation_rules: {
     table: 'automation_rules', perm: 'climate', filters: { greenhouse_id: 't.greenhouse_id' }, order: 't.priority, t.id',
-    fields: { greenhouse_id: I({ required: true }), name: S({ required: true }), metric: E(['temperature', 'humidity', 'co2', 'light', 'soil_moisture'], { required: true }), operator: E(['>', '<'], { required: true }), threshold: N({ required: true }), hysteresis: N({ min: 0 }), target_subtype: E(['ventilation_fan', 'heater', 'cooling_pad', 'roof_vent', 'shade_curtain', 'grow_light', 'dehumidifier', 'circulation_fan', 'co2_doser'], { required: true }), command: E(['on', 'off', 'open', 'close', 'set'], { required: true }), command_value: S({ max: 40 }), enabled: B(), priority: I() }
+    fields: { greenhouse_id: I({ required: true }), name: S({ required: true }), metric: E(['temperature', 'humidity', 'co2', 'light', 'soil_moisture'], { required: true }), operator: E(['>', '<'], { required: true }), threshold: N({ required: true }), hysteresis: N({ min: 0 }), target_subtype: E(['ventilation_fan', 'heater', 'cooling_pad', 'roof_vent', 'shade_curtain', 'grow_light', 'dehumidifier', 'circulation_fan', 'co2_doser'], { required: true }), command: E(['on', 'off', 'open', 'close', 'set'], { required: true }), command_value: S({ max: 40 }), enabled: B(), priority: I(), track_target: E(['temp_min', 'temp_max', 'hum_min', 'hum_max']), track_offset: N({ min: -20, max: 20 }) },
+    beforeSave: function (d, req, ex) {
+      const tt = d.track_target !== undefined ? d.track_target : ex && ex.track_target; const m = d.metric !== undefined ? d.metric : ex && ex.metric;
+      if (tt && !((m === 'temperature' && /^temp_/.test(tt)) || (m === 'humidity' && /^hum_/.test(tt)))) throw bad('track_target must match the metric (temperature: temp_min/temp_max, humidity: hum_min/hum_max)', { field: 'track_target' });
+    }
   },
   alarm_rules: {
     table: 'alarm_rules', perm: 'alarms', filters: { greenhouse_id: 't.greenhouse_id', level: 't.level' }, order: 't.id',

@@ -11,6 +11,24 @@ const ingest = new Router();  // device-authenticated (X-Device-Key)
 
 function cmdError(e) { if (e.status) return new HttpError(e.status, e.code || 'command_failed', e.message); return e; }
 
+// ---------------- Climate targets (closed loop: crop & growth stage -> control setpoints) ----------------
+/** Each greenhouse's target from the crops growing in it, the active corrections, and the rules that follow it. */
+r.get('/climate-targets', requirePerm('climate:read'), async function (req) {
+  if (req.query.refresh === '1' || !Object.keys(engine.state.targets || {}).length) await engine.refreshTargets();
+  const t = engine.state.targets;
+  const rules = await db.query('SELECT id, greenhouse_id, name, metric, operator, threshold, track_target, track_offset, target_subtype, command, enabled FROM automation_rules ORDER BY priority, id');
+  const adj = await db.query('SELECT id, greenhouse_id, field, delta, source_code, reason, expires_at FROM climate_adjustments WHERE expires_at > NOW() ORDER BY expires_at');
+  const env = engine.state.env;
+  return { rows: Object.keys(t).map(function (id) {
+    const x = t[id]; const e = env[id] || {};
+    return Object.assign({}, x, {
+      now: { temperature: e.temperature ? e.temperature.value : null, humidity: e.humidity ? e.humidity.value : null, soil_moisture: e.soil_moisture ? e.soil_moisture.value : null },
+      rules: rules.filter(function (r) { return String(r.greenhouse_id) === String(id); }).map(function (r) { return Object.assign(r, { effective: Math.round(require('../cps/targets').thresholdOf(r, t) * 10) / 10 }); }),
+      corrections: adj.filter(function (a) { return String(a.greenhouse_id) === String(id); })
+    });
+  }) };
+});
+
 // ---------------- Live environment & devices ----------------
 r.get('/cps/live', requirePerm('devices:read'), async function () {
   return { at: engine.state.lastTick, env: engine.state.env, greenhouses: Object.keys(engine.state.greenhouses).map(function (k) { const g = engine.state.greenhouses[k]; return { id: g.id, code: g.code, status: g.status, control_mode: g.control_mode, irrigation_mode: g.irrigation_mode }; }) };
@@ -177,19 +195,40 @@ r.get('/climate/:ghId', requirePerm('climate:read'), async function (req) {
 });
 
 // ---------------- Irrigation ----------------
+const MAP_SUBTYPES = ['irrigation_pump', 'fertigation_pump', 'valve', 'water_level', 'nutrient_level_a', 'nutrient_level_b', 'flow', 'pressure', 'soil_moisture'];
+/** Irrigation map data: the site layout, this greenhouse's zones with today's irrigation and its hydraulic devices. */
+async function irrigationMap(gid) {
+  const site = await db.query("SELECT g.id, g.code, g.name, g.name_zh, g.length_m, g.width_m, g.height_m, g.site_x_m, g.site_y_m, g.site_rotation_deg, g.irrigation_mode, " +
+    "(SELECT COUNT(*) FROM irrigation_runs r WHERE r.greenhouse_id=g.id AND r.run_date=CURDATE() AND r.status='running') AS running, " +
+    "(SELECT IFNULL(SUM(r.water_l),0) FROM irrigation_runs r WHERE r.greenhouse_id=g.id AND r.run_date=CURDATE()) AS water_l " +
+    'FROM greenhouses g WHERE g.site_id=(SELECT site_id FROM greenhouses WHERE id=?) ORDER BY g.code', [gid]);
+  const zones = await db.query('SELECT id, code, name, zone_type, area_m2 FROM zones WHERE greenhouse_id=? ORDER BY code', [gid]);
+  const runs = await db.query("SELECT zone_id, COUNT(*) AS runs, IFNULL(SUM(water_l),0) AS water_l, IFNULL(SUM(nutrient_a_l+nutrient_b_l),0) AS nutrient_l, SUM(status='running') AS running, SUM(status='completed') AS completed, SUM(status='aborted') AS aborted FROM irrigation_runs WHERE greenhouse_id=? AND run_date=CURDATE() AND status IN ('running','completed','aborted') GROUP BY zone_id", [gid]);
+  const devices = await db.query('SELECT d.id, d.code, d.name, d.device_type, d.subtype, d.status, d.state, d.pos_x, d.pos_y, d.pos_z, z.code AS zone_code FROM devices d LEFT JOIN zones z ON z.id=d.zone_id WHERE d.greenhouse_id=? AND d.subtype IN (?) ORDER BY d.code', [gid, MAP_SUBTYPES]);
+  const latest = devices.length ? await db.query('SELECT device_id, metric, value, unit, quality, source FROM sensor_latest WHERE device_id IN (?)', [devices.map(function (d) { return d.id; })]) : [];
+  devices.forEach(function (d) { d.readings = latest.filter(function (l) { return l.device_id === d.id; }); });
+  zones.forEach(function (z) {
+    const r = runs.filter(function (x) { return x.zone_id === z.id; })[0];
+    z.runs = r ? Number(r.runs) : 0; z.water_l = r ? Number(r.water_l) : 0; z.nutrient_l = r ? Number(r.nutrient_l) : 0;
+    z.status = !r ? 'idle' : Number(r.running) ? 'running' : Number(r.aborted) ? 'aborted' : 'completed';
+  });
+  return { site: site, zones: zones, devices: devices };
+}
+
 r.get('/irrigation/:ghId', requirePerm('irrigation:read'), async function (req) {
   const gid = req.params.ghId;
   const gh = await db.one('SELECT id, code, irrigation_mode, area_m2 FROM greenhouses WHERE id=?', [gid]);
   if (!gh) throw notFound();
   const today = await db.one("SELECT COUNT(*) AS cycles, IFNULL(SUM(TIMESTAMPDIFF(MINUTE, started_at, IFNULL(ended_at, NOW()))),0) AS minutes, IFNULL(SUM(water_l),0) AS water, IFNULL(SUM(nutrient_a_l+nutrient_b_l),0) AS nutrient, SUM(status='completed') AS completed, SUM(status='aborted') AS aborted FROM irrigation_runs WHERE greenhouse_id=? AND run_date=CURDATE() AND status IN ('completed','running','aborted')", [gid]);
   const area = await db.one("SELECT IFNULL(SUM(z.area_m2),0) AS a FROM zones z WHERE z.greenhouse_id=? AND z.id IN (SELECT zone_id FROM irrigation_runs WHERE greenhouse_id=? AND run_date=CURDATE())", [gid, gid]);
-  const plans = await db.query("SELECT p.*, z.code AS zone_code, r.id AS run_id, r.status AS run_status, r.water_l, r.abort_reason FROM irrigation_plans p JOIN zones z ON z.id=p.zone_id LEFT JOIN irrigation_runs r ON r.plan_id=p.id AND r.run_date=CURDATE() WHERE p.greenhouse_id=? ORDER BY p.start_time", [gid]);
+  const plans = await db.query("SELECT p.*, z.code AS zone_code, r.id AS run_id, r.status AS run_status, r.water_l, r.abort_reason, r.decision, r.planned_duration_min AS run_minutes FROM irrigation_plans p JOIN zones z ON z.id=p.zone_id LEFT JOIN irrigation_runs r ON r.plan_id=p.id AND r.run_date=CURDATE() WHERE p.greenhouse_id=? ORDER BY p.start_time", [gid]);
   const manualRuns = await db.query("SELECT r.*, z.code AS zone_code FROM irrigation_runs r JOIN zones z ON z.id=r.zone_id WHERE r.greenhouse_id=? AND r.run_date=CURDATE() AND r.plan_id IS NULL ORDER BY r.id", [gid]);
   const system = await db.query("SELECT d.id, d.code, d.name, d.subtype, d.status, d.state, z.code AS zone_code FROM devices d LEFT JOIN zones z ON z.id=d.zone_id WHERE d.greenhouse_id=? AND d.subtype IN ('irrigation_pump','valve','fertigation_pump') ORDER BY FIELD(d.subtype,'irrigation_pump','valve','fertigation_pump'), d.code", [gid]);
   const trend = await db.query("SELECT usage_date AS d, resource, amount, source FROM resource_usage WHERE greenhouse_id=? AND resource IN ('water_l','nutrient_l') AND usage_date >= DATE_SUB(CURDATE(), INTERVAL 6 DAY) ORDER BY usage_date", [gid]);
   const env = engine.state.env[gid] || {};
   const zones = await db.query("SELECT id, code, name, area_m2 FROM zones WHERE greenhouse_id=? AND zone_type IN ('production','nursery','irrigation') ORDER BY code", [gid]);
-  return { greenhouse: gh, today: { cycles: today.cycles, minutes: Number(today.minutes), water_l: Number(today.water), nutrient_l: Number(today.nutrient), completed: Number(today.completed || 0), aborted: Number(today.aborted || 0), area_m2: Number(area.a), efficiency: today.cycles ? Math.round(1000 * Number(today.completed || 0) / today.cycles) / 10 : null }, plans: plans, manual_runs: manualRuns, system: system, tanks: { water: env.tank_level || null, nutrient_a: env.nutrient_a_level || null, nutrient_b: env.nutrient_b_level || null, flow: env.water_flow || null, pressure: env.irrigation_pressure || null }, trend: trend, zones: zones };
+  const map = await irrigationMap(gid);
+  return { map: map, greenhouse: gh, today: { cycles: today.cycles, minutes: Number(today.minutes), water_l: Number(today.water), nutrient_l: Number(today.nutrient), completed: Number(today.completed || 0), aborted: Number(today.aborted || 0), area_m2: Number(area.a), efficiency: today.cycles ? Math.round(1000 * Number(today.completed || 0) / today.cycles) / 10 : null }, plans: plans, manual_runs: manualRuns, system: system, tanks: { water: env.tank_level || null, nutrient_a: env.nutrient_a_level || null, nutrient_b: env.nutrient_b_level || null, flow: env.water_flow || null, pressure: env.irrigation_pressure || null }, trend: trend, zones: zones };
 });
 
 r.post('/irrigation/runs', requirePerm('control:operate'), async function (req) {

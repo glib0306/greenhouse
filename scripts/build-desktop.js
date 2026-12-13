@@ -111,8 +111,9 @@ function stage(withUi) {
   log('staging server');
   copyDir(path.join(ROOT, 'backend', 'src'), path.join(SERVER, 'backend', 'src'));
   copyFile(path.join(ROOT, 'backend', 'scripts', 'init-db.js'), path.join(SERVER, 'backend', 'scripts', 'init-db.js'));
-  copyFile(path.join(ROOT, 'backend', 'scripts', 'seed.js'), path.join(SERVER, 'backend', 'scripts', 'seed.js'));
+  ['seed.js', 'seed-ai.js', 'reset-password.js'].forEach(function (f) { copyFile(path.join(ROOT, 'backend', 'scripts', f), path.join(SERVER, 'backend', 'scripts', f)); });
   copyFile(path.join(ROOT, 'database', 'schema.sql'), path.join(SERVER, 'database', 'schema.sql'));
+  copyDir(path.join(ROOT, 'database', 'crop-photos'), path.join(SERVER, 'database', 'crop-photos')); // starter photos, loaded into the database once
   fs.readdirSync(path.join(ROOT, 'analytics')).filter(function (f) { return /\.py$/.test(f); })
     .forEach(function (f) { copyFile(path.join(ROOT, 'analytics', f), path.join(SERVER, 'analytics', f)); });
   copyFile(path.join(ROOT, 'desktop', 'config.template.env'), path.join(SERVER, 'config.template.env'));

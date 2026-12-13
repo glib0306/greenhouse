@@ -7,95 +7,11 @@ import { Panel, Kpi, Async, Pill, Btn, Table, SearchBox, Select, Pager, Tabs, Mo
 import { Donut, SERIES, OTHER } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { money, CUR, useAction, LinesEditor, DocLine, newLine, InvoiceList, RankBars } from '../components/erp';
+import { OrderEditor, OrderDetail } from '../components/salesOrder';
+import Link from 'next/link';
 
 const STATUSES = ['draft', 'confirmed', 'delivered', 'invoiced', 'cancelled'];
 
-/** Create or edit a draft sales order. */
-function OrderEditor({ order, onClose, onSaved }: { order: any; onClose: () => void; onSaved: (id: number) => void }) {
-  const { L, lang, toast } = useApp();
-  const custs = useApi<any>('/customers?pageSize=500&status=active');
-  const batches = useApi<any>('/sales/available-batches');
-  const crops = useApi<any>('/crops?pageSize=200');
-  const settings = useApi<any>('/settings');
-  const [h, setH] = useState<any>({ customer_id: order.customer_id || '', order_date: d(order.order_date || today()), delivery_date: order.delivery_date ? d(order.delivery_date) : addDays(today(), 3), tax_rate: order.tax_rate === undefined ? '' : order.tax_rate, notes: order.notes || '' });
-  const [lines, setLines] = useState<DocLine[]>([newLine()]);
-  const [busy, setBusy] = useState(false); const [err, setErr] = useState('');
-  useEffect(() => { if (h.tax_rate === '' && settings.data) setH((x: any) => Object.assign({}, x, { tax_rate: settings.data['erp.tax_rate'] || 0 })); }, [settings.data]);
-  useEffect(() => {
-    if (!order.id) return;
-    api<any>('/sales-orders/' + order.id + '/lines').then((r) => setLines(r.rows.map((l: any) => newLine({ batch_id: l.batch_id, crop_id: l.crop_id, description: l.description, quantity: Number(l.quantity), unit: l.unit, unit_price: Number(l.unit_price) }))));
-  }, [order.id]);
-  const avail = batches.data ? batches.data.rows : [];
-  const save = async () => {
-    setBusy(true); setErr('');
-    try {
-      const body = Object.assign({}, h, { lines: lines.map((l) => ({ batch_id: l.batch_id || null, crop_id: l.crop_id || null, description: l.description, quantity: l.quantity, unit: l.unit, unit_price: l.unit_price })) });
-      const r = await api<any>(order.id ? '/sales-orders/' + order.id : '/sales-orders', { method: order.id ? 'PUT' : 'POST', body });
-      toast(order.id ? L('Order saved', '订单已保存') : L('Order ' + r.so_no + ' created', '订单 ' + r.so_no + ' 已创建'), 'success'); onSaved(r.id); onClose();
-    } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
-  };
-  const set = (k: string) => (e: any) => setH(Object.assign({}, h, { [k]: e.target.value }));
-  return <Modal wide title={order.id ? L('Edit Sales Order ', '编辑销售订单 ') + order.so_no : L('New Sales Order', '新建销售订单')} onClose={onClose} footer={<><Btn onClick={onClose}>{L('Cancel', '取消')}</Btn><Btn kind="primary" busy={busy} onClick={save}>{L('Save draft', '保存草稿')}</Btn></>}>
-    <div className="form-grid">
-      <div className="field"><label>{L('Customer', '客户')}<span style={{ color: 'var(--critical)' }}> *</span></label><select className="input" value={h.customer_id} onChange={set('customer_id')}><option value="">{L('— select —', '— 请选择 —')}</option>{custs.data && custs.data.rows.map((c: any) => <option key={c.id} value={c.id}>{c.code} · {lang === 'zh' && c.name_zh ? c.name_zh : c.name}</option>)}</select></div>
-      <div className="field"><label>{L('VAT rate (%)', '增值税率 (%)')}</label><input className="input" type="number" step="any" min="0" value={h.tax_rate} onChange={set('tax_rate')} /></div>
-      <div className="field"><label>{L('Order date', '订单日期')}</label><input className="input" type="date" value={h.order_date} onChange={set('order_date')} /></div>
-      <div className="field"><label>{L('Requested delivery', '要求交货日期')}</label><input className="input" type="date" value={h.delivery_date} onChange={set('delivery_date')} /></div>
-      <div className="field full"><label>{L('Notes', '备注')}</label><input className="input" value={h.notes} onChange={set('notes')} /></div>
-    </div>
-    <h4 style={{ margin: '16px 0 8px' }}>{L('Lines', '明细')}</h4>
-    <p className="dim" style={{ margin: '0 0 8px', fontSize: 12.5 }}>{L('Pick a harvested batch to sell traced produce: delivery records the customer on the batch for forward traceability.', '选择已采收批次以销售可追溯产品：交货时会在批次上记录客户，实现正向追溯。')}</p>
-    <LinesEditor kind="so" lines={lines} setLines={setLines} taxRate={Number(h.tax_rate) || 0} options={{ batches: avail, crops: crops.data ? crops.data.rows : [] }} />
-    {err && <p className="err-text" role="alert">{err}</p>}
-  </Modal>;
-}
-
-/** Order detail with the actions allowed in its status. */
-function OrderDetail({ id, onClose, onChanged, onEdit }: { id: number; onClose: () => void; onChanged: () => void; onEdit: (o: any) => void }) {
-  const { L, lang, can, toast } = useApp();
-  const q = useApi<any>('/sales-orders/' + id);
-  const lines = useApi<any>('/sales-orders/' + id + '/lines');
-  const { busy, run } = useAction();
-  const [ask, setAsk] = useState<null | 'cancel' | 'delete' | 'credit'>(null); const [creditMsg, setCreditMsg] = useState('');
-  const w = can('sales:write');
-  const after = () => { q.reload(true); onChanged(); };
-  const act = async (a: string, msg: string, body?: any) => { if (await run(a, '/sales-orders/' + id + '/' + a, body, msg)) after(); };
-  const confirm = async () => {
-    try { await api('/sales-orders/' + id + '/confirm', { method: 'POST', body: {} }); toast(L('Order confirmed', '订单已确认'), 'success'); after(); }
-    catch (e) { const m = (e as Error).message; if (/credit limit/i.test(m)) { setCreditMsg(m); setAsk('credit'); } else toast(m, 'error'); }
-  };
-  return <Async q={q}>{(o) => <Modal wide title={<span className="row">{L('Sales Order', '销售订单')} {o.so_no} <Pill status={o.status} /></span>} onClose={onClose} footer={<>
-    {w && o.status === 'draft' && <><Btn icon={<Trash2 size={15} />} onClick={() => setAsk('delete')}>{L('Delete', '删除')}</Btn><Btn icon={<Pencil size={15} />} onClick={() => onEdit(o)}>{L('Edit', '编辑')}</Btn></>}
-    {w && (o.status === 'draft' || o.status === 'confirmed') && <Btn icon={<XCircle size={15} />} onClick={() => setAsk('cancel')}>{L('Cancel order', '取消订单')}</Btn>}
-    {w && o.status === 'cancelled' && <Btn icon={<Trash2 size={15} />} onClick={() => setAsk('delete')}>{L('Delete', '删除')}</Btn>}
-    {w && o.status === 'draft' && <Btn kind="primary" icon={<CheckCircle2 size={15} />} busy={busy === 'confirm'} onClick={confirm}>{L('Confirm order', '确认订单')}</Btn>}
-    {w && o.status === 'confirmed' && <Btn kind="primary" icon={<Truck size={15} />} busy={busy === 'deliver'} onClick={() => act('deliver', L('Delivered', '已交货'))}>{L('Deliver', '交货')}</Btn>}
-    {w && (o.status === 'confirmed' || o.status === 'delivered') && <Btn kind={o.status === 'delivered' ? 'primary' : 'default'} icon={<Receipt size={15} />} busy={busy === 'invoice'} onClick={() => act('invoice', L('Invoice created', '发票已生成'))}>{L('Create invoice', '开具发票')}</Btn>}
-  </>}>
-    <div className="grid" style={{ gridTemplateColumns: 'repeat(4, minmax(0,1fr))', gap: 10, marginBottom: 12 }}>
-      <div><div className="dim">{L('Customer', '客户')}</div><b>{lang === 'zh' && o.customer_name_zh ? o.customer_name_zh : o.customer_name}</b></div>
-      <div><div className="dim">{L('Order date', '订单日期')}</div>{d(o.order_date)}</div>
-      <div><div className="dim">{L('Requested delivery', '要求交货')}</div>{d(o.delivery_date)}</div>
-      <div><div className="dim">{L('Delivered', '交货时间')}</div>{dt(o.delivered_at)}</div>
-      <div><div className="dim">{L('Invoice', '发票')}</div>{o.inv_no || '—'}</div>
-      <div><div className="dim">{L('VAT rate', '税率')}</div>{num(o.tax_rate, 1)}%</div>
-      <div style={{ gridColumn: 'span 2' }}><div className="dim">{L('Notes', '备注')}</div>{o.notes || '—'}</div>
-    </div>
-    <Async q={lines}>{(l) => <Table rows={l.rows} columns={[
-      { key: 'batch_no', label: L('Batch', '批次'), render: (r: any) => r.batch_no ? <b>{r.batch_no}</b> : '—' },
-      { key: 'crop', label: L('Crop', '作物'), render: (r: any) => (lang === 'zh' && r.crop_name_zh ? r.crop_name_zh : r.crop_name) || '—' },
-      { key: 'description', label: L('Description', '描述') },
-      { key: 'quantity', label: L('Qty', '数量'), num: true, render: (r: any) => num(r.quantity, 2) + ' ' + r.unit },
-      { key: 'unit_price', label: L('Unit price', '单价'), num: true, render: (r: any) => money(r.unit_price) },
-      { key: 'amount', label: L('Amount', '金额'), num: true, render: (r: any) => <b>{money(r.amount)}</b> }
-    ]} />}</Async>
-    <div className="row mt" style={{ justifyContent: 'flex-end', gap: 16 }}><span className="dim">{L('Subtotal', '小计')} <b>{money(o.subtotal)}</b></span><span className="dim">{L('Tax', '税额')} <b>{money(o.tax_amount)}</b></span><span>{L('Total', '合计')} <b style={{ fontSize: 17 }}>{money(o.total)} {CUR}</b></span></div>
-    {ask === 'credit' && <Confirm title={L('Credit limit exceeded', '超出信用额度')} message={<><p style={{ marginTop: 0 }}>{creditMsg}</p><p>{L('Confirm the order anyway? The override is recorded in the audit log.', '仍要确认订单？此次越权操作将记录在审计日志中。')}</p></>} confirmLabel={L('Confirm anyway', '仍然确认')}
-      onConfirm={async () => { await api('/sales-orders/' + id + '/confirm', { method: 'POST', body: { override_credit: true } }); after(); }} onClose={() => setAsk(null)} />}
-    {ask === 'cancel' && <Confirm danger title={L('Cancel order', '取消订单')} message={L('Cancel order ' + o.so_no + '?', '取消订单 ' + o.so_no + '？')} confirmLabel={L('Cancel order', '取消订单')} onConfirm={async () => { await api('/sales-orders/' + id + '/cancel', { method: 'POST' }); after(); }} onClose={() => setAsk(null)} />}
-    {ask === 'delete' && <Confirm danger title={L('Delete order', '删除订单')} message={L('Delete order ' + o.so_no + ' permanently?', '永久删除订单 ' + o.so_no + '？')} confirmLabel={L('Delete', '删除')} onConfirm={async () => { await api('/sales-orders/' + id, { method: 'DELETE' }); onChanged(); onClose(); }} onClose={() => setAsk(null)} />}
-  </Modal>}</Async>;
-}
 
 export default function Sales() {
   const { L, lang, can } = useApp();

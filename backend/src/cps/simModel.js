@@ -11,9 +11,41 @@ function dayOfYear(d) { return Math.floor((d - new Date(d.getFullYear(), 0, 0)) 
 /** Power draw (kW) of actuators when on - used for simulated energy metering. */
 const POWER_KW = { heater: 45, ventilation_fan: 1.5, circulation_fan: 0.8, cooling_pad: 3, grow_light: 20, dehumidifier: 4, co2_doser: 0.2, irrigation_pump: 5.5, fertigation_pump: 1.1, roof_vent: 0.3, shade_curtain: 0.3, side_window: 0.3 };
 
+/** Outdoor model: defaults, and the allowed range of each number. */
+const DEFAULT_OUTDOOR = { mean: 8.5, amplitude: 16, coldest_doy: 15, diurnal: 5, humidity: 65, daylen_amp: 2.7, lux_winter: 35000, lux_summer: 85000, snow: true };
+const OUTDOOR_RANGES = { mean: [-30, 40], amplitude: [0, 40], coldest_doy: [1, 366], diurnal: [0, 25], humidity: [5, 100], daylen_amp: [0, 12], lux_winter: [0, 150000], lux_summer: [0, 150000] };
+
+/**
+ * Check an outdoor model (object or JSON text). strict: throw on any problem (used when saving);
+ * otherwise a bad or missing field falls back to its default (used when loading, so a damaged
+ * setting can never stop the simulator or turn its readings into NaN).
+ */
+function normalizeOutdoor(input, strict) {
+  let o = input;
+  if (typeof o === 'string') { try { o = JSON.parse(o); } catch (e) { if (strict) throw new Error('Outdoor model must be valid JSON'); o = {}; } }
+  if (!o || typeof o !== 'object' || Array.isArray(o)) { if (strict) throw new Error('Outdoor model must be a JSON object'); o = {}; }
+  if (strict) Object.keys(o).forEach(function (k) { if (!(k in DEFAULT_OUTDOOR)) throw new Error('Outdoor model: unknown field "' + k + '"'); });
+  const out = {};
+  Object.keys(OUTDOOR_RANGES).forEach(function (k) {
+    const r = OUTDOOR_RANGES[k]; const raw = o[k];
+    const v = raw === undefined || raw === null || raw === '' ? NaN : Number(raw);
+    if (isFinite(v) && v >= r[0] && v <= r[1]) out[k] = v;
+    else if (strict) throw new Error('Outdoor model: ' + k + (raw === undefined ? ' is missing' : ' must be a number from ' + r[0] + ' to ' + r[1]));
+    else out[k] = DEFAULT_OUTDOOR[k];
+  });
+  if (out.lux_summer < out.lux_winter) { if (strict) throw new Error('Outdoor model: lux_summer must not be below lux_winter'); out.lux_summer = out.lux_winter; }
+  const snow = o.snow;
+  if (snow === true || snow === false) out.snow = snow;
+  else if (snow === 'true' || snow === 'false') out.snow = snow === 'true';
+  else if (strict) throw new Error('Outdoor model: snow must be true or false');
+  else out.snow = DEFAULT_OUTDOOR.snow;
+  out.coldest_doy = Math.round(out.coldest_doy);
+  return out;
+}
+
 class GreenhouseSim {
   constructor(gh, outdoor) {
-    this.gh = gh; this.outdoor = outdoor;
+    this.gh = gh; this.outdoor = normalizeOutdoor(outdoor || {}, false);
     const o = this.outside(new Date());
     this.s = { temperature: Math.max(o.temp + 15, 16), humidity: 70, co2: 450, light: 0, soil_moisture: 35, root_temperature: 18, tank_level: 72, nutrient_a_level: 65, nutrient_b_level: 68, water_flow: 0, irrigation_pressure: 0, power: 2, water_temperature: 14, snow_load: 0 };
     this.act = {}; // subtype -> number (0..1) aggregated across devices
@@ -83,6 +115,13 @@ class GreenhouseSim {
     this.heatingKwh += a('heater') * POWER_KW.heater * dt / 3600;
     s.snow_load = o.temp < 0 && this.outdoor.snow ? clamp(s.snow_load + dt * 0.00001, 0, 3) : Math.max(0, s.snow_load - dt * 0.00005);
     s.outdoor_temperature = o.temp;
+    // A model state that is no longer a number would stay broken for good: put it back to a safe value.
+    const self = this;
+    Object.keys(s).forEach(function (k) { if (!isFinite(s[k])) s[k] = self.safeValue(k, o); });
+  }
+  safeValue(k, o) {
+    const d = { temperature: Math.max(o.temp + 15, 16), humidity: 70, co2: 450, light: 0, soil_moisture: 35, root_temperature: 18, tank_level: 72, nutrient_a_level: 65, nutrient_b_level: 68, water_flow: 0, irrigation_pressure: 0, power: 2, water_temperature: 14, snow_load: 0, outdoor_temperature: o.temp };
+    return isFinite(d[k]) ? d[k] : 0;
   }
 }
 
@@ -110,4 +149,4 @@ const VALID_RANGE = {
   power: [0, 5000], water_temperature: [-5, 60], snow_load: [0, 20], outdoor_temperature: [-50, 60]
 };
 
-module.exports = { GreenhouseSim: GreenhouseSim, SENSOR_METRICS: SENSOR_METRICS, VALID_RANGE: VALID_RANGE, POWER_KW: POWER_KW };
+module.exports = { DEFAULT_OUTDOOR: DEFAULT_OUTDOOR, OUTDOOR_RANGES: OUTDOOR_RANGES, normalizeOutdoor: normalizeOutdoor, GreenhouseSim: GreenhouseSim, SENSOR_METRICS: SENSOR_METRICS, VALID_RANGE: VALID_RANGE, POWER_KW: POWER_KW };

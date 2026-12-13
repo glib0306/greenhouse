@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
-import { Sprout, HeartPulse, Zap, Droplet, Cloud, Bell, Flame, Snowflake, Fan, PanelTop, Blinds, AlertTriangle, CheckCircle2, Info, ArrowRight } from 'lucide-react';
+import { Sprout, HeartPulse, Zap, Droplet, Cloud, Bell, Flame, Snowflake, Fan, PanelTop, Blinds, Wind, Lightbulb, CloudFog, Gauge, PanelLeftOpen, AlertTriangle, CheckCircle2, Info, ArrowRight } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { useApi, useLive } from '../lib/api';
 import { num, pct, dt, time, signed } from '../lib/format';
@@ -8,6 +8,7 @@ import { Panel, Kpi, Async, Pill, Bar, DemoBanner, Src } from '../components/ui'
 import { LineChart, Donut } from '../components/charts';
 import { useGreenhouses, GhSelect, EnvVal, METRIC } from '../components/common';
 import Twin3D from '../components/Twin3D';
+import { SitePanel, GrowthPanel } from '../components/ai/DashboardAi';
 
 function Clock() {
   const [t, setT] = useState(new Date());
@@ -51,6 +52,11 @@ export default function Dashboard() {
         );
       }}</Async>
 
+      <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.25fr) minmax(0,1fr)', marginBottom: 16 }}>
+        <SitePanel selected={gid} onSelect={ghs.setSel} />
+        <GrowthPanel ghId={gid} />
+      </div>
+
       <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.6fr) minmax(0,.9fr) minmax(0,1fr)' }}>
         <Panel title={<>{L('Digital Twin', '数字孪生')} {gh ? '· ' + gh.code : ''}</>} right={gh && <><Pill status={gh.status} /><span className="tag">{L('Mode', '模式')}: {gh.control_mode}</span></>}>
           {gh && devices.data && zones.data ? <Twin3D length={gh.length_m} width={gh.width_m} height={gh.height_m} devices={devices.data.rows} zones={zones.data.rows} height_px={250} compact /> : <div style={{ height: 250 }} />}
@@ -66,13 +72,27 @@ export default function Dashboard() {
 
       <div className="grid mt" style={{ gridTemplateColumns: 'minmax(0,1.25fr) minmax(0,1fr) minmax(0,1fr)' }}>
         <Panel title={L('Climate Control Status', '环境控制状态') + (gh ? ' (' + gh.code + ')' : '')} right={<Link href="/climate"><a className="link-btn">{L('Open', '打开')} <ArrowRight size={14} /></a></Link>}>
-          <div className="grid" style={{ gridTemplateColumns: 'repeat(5, minmax(0,1fr))', gap: 8 }}>
-            {[['heater', Flame, L('Heating', '加热')], ['cooling_pad', Snowflake, L('Cooling', '降温')], ['ventilation_fan', Fan, L('Ventilation', '通风')], ['roof_vent', PanelTop, L('Roof Window', '天窗')], ['shade_curtain', Blinds, L('Shade Curtain', '遮阳帘')]].map(([st, I, label]: any) => {
+          <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(104px, 1fr))', gap: 8 }}>
+            {([['heater', Flame, L('Heating', '加热')], ['cooling_pad', Snowflake, L('Cooling', '降温')], ['ventilation_fan', Fan, L('Ventilation', '通风')], ['roof_vent', PanelTop, L('Roof Window', '天窗')],
+              ['side_window', PanelLeftOpen, L('Side Window', '侧窗')], ['shade_curtain', Blinds, L('Shade Curtain', '遮阳帘')], ['circulation_fan', Wind, L('Circulation', '环流')], ['dehumidifier', CloudFog, L('Dehumidifier', '除湿')],
+              ['grow_light', Lightbulb, L('Grow Light', '补光灯')], ['co2_doser', Gauge, L('CO₂ Dosing', 'CO₂ 施放')]] as any[]).map(([st, I, label]: any) => {
               const ds = devices.data ? devices.data.rows.filter((x: any) => x.subtype === st) : [];
-              const onDev = ds.filter((x: any) => x.status === 'online' && x.state && x.state !== 'off' && x.state !== 'closed' && x.state !== '0');
-              const offline = ds.length && ds.every((x: any) => x.status !== 'online');
-              const stateTxt = !ds.length ? L('n/a', '无') : offline ? L('OFFLINE', '离线') : st === 'shade_curtain' ? (ds[0].state || '0') + '%' : onDev.length ? (st === 'roof_vent' ? L('OPEN', '开启') : L('ON', '开')) : (st === 'roof_vent' ? L('CLOSED', '关闭') : L('OFF', '关'));
-              return <div key={st} className={'tile' + (onDev.length ? ' on' : '')} style={{ textAlign: 'center', padding: '12px 4px' }}><I size={30} color={onDev.length ? 'var(--good)' : 'var(--text-2)'} /><div style={{ fontSize: 12.5, marginTop: 6 }}>{label}</div><div style={{ fontSize: 12, fontWeight: 700, color: onDev.length ? 'var(--good)' : 'var(--text-3)' }}>{stateTxt}</div></div>;
+              if (!ds.length) return null; // the greenhouse has no such device
+              const online = ds.filter((x: any) => x.status === 'online');
+              const lvl = (x: any) => { const v = String(x.state || ''); if (v === 'on' || v === 'open' || v === 'running') return 100; const n = parseFloat(v); return isFinite(n) ? n : 0; };
+              const onDev = online.filter((x: any) => lvl(x) > 0);
+              const pct = st === 'shade_curtain' || st === 'roof_vent' || st === 'side_window';
+              const level = online.length ? Math.round(online.reduce((t: number, x: any) => t + lvl(x), 0) / online.length) : 0;
+              const word = st === 'roof_vent' || st === 'side_window' ? [L('OPEN', '开启'), L('CLOSED', '关闭')] : [L('ON', '开'), L('OFF', '关')];
+              const stateTxt = !online.length ? (ds.some((x: any) => x.status === 'maintenance') ? L('MAINTENANCE', '维护') : L('OFFLINE', '离线'))
+                : pct && level > 0 && level < 100 ? level + '%' : onDev.length ? word[0] + (online.length > 1 && onDev.length < online.length ? ' ' + onDev.length + '/' + online.length : '') : word[1];
+              const down = ds.length - online.length;
+              return <div key={st} className={'tile' + (onDev.length ? ' on' : '')} style={{ textAlign: 'center', padding: '10px 4px' }} title={ds.map((x: any) => x.code + ': ' + x.status + ' · ' + (x.state || '—')).join(String.fromCharCode(10))}>
+                <I size={26} color={!online.length ? 'var(--warning)' : onDev.length ? 'var(--good)' : 'var(--text-2)'} />
+                <div style={{ fontSize: 12.5, marginTop: 5 }}>{label}</div>
+                <div style={{ fontSize: 12, fontWeight: 700, color: !online.length ? 'var(--warning)' : onDev.length ? 'var(--good)' : 'var(--text-3)' }}>{stateTxt}</div>
+                {online.length > 0 && down > 0 && <div style={{ fontSize: 11, color: 'var(--warning)' }}>{down} {L('not online', '台不在线')}</div>}
+              </div>;
             })}
           </div>
         </Panel>

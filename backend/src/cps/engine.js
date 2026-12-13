@@ -12,7 +12,8 @@
 const db = require('../db');
 const config = require('../config');
 const sse = require('../lib/sse');
-const { GreenhouseSim, VALID_RANGE } = require('./simModel');
+const { GreenhouseSim, VALID_RANGE, normalizeOutdoor } = require('./simModel');
+const targets = require('./targets');
 const { createAdapters } = require('./adapters');
 
 const ACTUATOR_SUBTYPES = ['ventilation_fan', 'circulation_fan', 'heater', 'cooling_pad', 'roof_vent', 'side_window', 'shade_curtain', 'grow_light', 'dehumidifier', 'co2_doser', 'irrigation_pump', 'fertigation_pump', 'valve'];
@@ -26,6 +27,8 @@ const state = {
   env: {},            // ghId -> { metric: {value, unit, quality, source, at} }
   fails: {},          // deviceId -> consecutive failures
   lastHistory: 0, lastMinute: 0,
+  lastAutoSwitch: {}, minDwellMs: 300000, // greenhouse:actuator type -> time of the last automatic switch
+  targets: {}, lastTargets: 0, // ghId -> climate target from the growing crops (targets.js), refreshed every 5 min
   runWater: {},       // runId -> liters accumulated
   noFlowSince: {},    // runId -> ms
   outdoor: null,
@@ -47,8 +50,28 @@ function levelOf(stateStr) {
 
 async function loadSettings() {
   const row = await db.one("SELECT svalue FROM settings WHERE skey='sim.outdoor'");
-  state.outdoor = row ? JSON.parse(row.svalue) : { mean: 8.5, amplitude: 16, coldest_doy: 15, diurnal: 5, humidity: 65, daylen_amp: 2.7, lux_winter: 35000, lux_summer: 85000, snow: true };
+  // Lenient: a damaged value falls back field by field to the defaults instead of breaking the simulator.
+  state.outdoor = normalizeOutdoor(row ? row.svalue : {}, false);
+  const dw = await db.one("SELECT svalue FROM settings WHERE skey='control.min_dwell_s'");
+  const v = dw ? Number(dw.svalue) : NaN;
+  state.minDwellMs = (isFinite(v) && v >= 0 ? Math.min(v, 3600) : 300) * 1000;
 }
+
+/**
+ * Valid sensor ranges: the device's own override (devices.valid_ranges), else the site setting cps.valid_ranges,
+ * else the built-in default. Cached; reloaded after either is saved.
+ */
+let ranges = null;
+async function loadRanges() {
+  const g = Object.assign({}, VALID_RANGE); const dev = {};
+  const s = await db.one("SELECT svalue FROM settings WHERE skey='cps.valid_ranges'");
+  if (s && s.svalue) { try { Object.assign(g, JSON.parse(s.svalue)); } catch (e) { /* invalid JSON is refused on save */ } }
+  (await db.query('SELECT id, valid_ranges FROM devices WHERE valid_ranges IS NOT NULL')).forEach(function (d) { try { dev[d.id] = JSON.parse(d.valid_ranges); } catch (e) { /* ignored */ } });
+  ranges = { site: g, dev: dev };
+  return ranges;
+}
+function invalidateRanges() { ranges = null; }
+function rangeOf(rg, deviceId, metric) { const o = rg.dev[deviceId]; return (o && o[metric]) || rg.site[metric]; }
 
 async function refreshTopology() {
   const ghs = await db.query('SELECT g.*, cp.temp_min, cp.temp_max, cp.hum_min, cp.hum_max, cp.co2_min, cp.co2_max, cp.light_min, cp.light_max, cp.frost_protect_temp FROM greenhouses g LEFT JOIN climate_profiles cp ON cp.id=g.climate_profile_id');
@@ -136,9 +159,10 @@ async function flushBatch(b) {
 async function acceptReadings(d, readings, source, history, batch) {
   const b = newBatch();
   const at = db.now();
+  const rg = ranges || await loadRanges();
   for (const rd of readings) {
     if (typeof rd.value !== 'number' || !isFinite(rd.value)) continue;
-    const range = VALID_RANGE[rd.metric];
+    const range = rangeOf(rg, d.id, rd.metric);
     const quality = range && (rd.value < range[0] || rd.value > range[1]) ? 'bad' : 'good';
     const value = Math.round(rd.value * 1000) / 1000;
     b.latest.push([d.id, rd.metric, d.greenhouse_id, value, rd.unit, quality, source, at]);
@@ -315,21 +339,28 @@ async function runAutomation() {
     const m = state.env[r.greenhouse_id] && state.env[r.greenhouse_id][r.metric];
     const g = groups[r.greenhouse_id + ':' + r.target_subtype] = groups[r.greenhouse_id + ':' + r.target_subtype] || { active: null, allReleased: true, rule: r };
     if (!m) { g.allReleased = false; continue; } // no valid measurement -> keep current state (field controller owns fallback)
-    const active = r.operator === '>' ? m.value > r.threshold : m.value < r.threshold;
-    const released = r.operator === '>' ? m.value < r.threshold - r.hysteresis : m.value > r.threshold + r.hysteresis;
+    const th = targets.thresholdOf(r, state.targets); // follows the crop's target when the rule tracks one
+    const active = r.operator === '>' ? m.value > th : m.value < th;
+    const released = r.operator === '>' ? m.value < th - r.hysteresis : m.value > th + r.hysteresis;
     if (active && !g.active) g.active = r;
     if (!released) g.allReleased = false;
   }
+  const now = Date.now();
   for (const key of Object.keys(groups)) {
     const g = groups[key];
     if (!g.active && !g.allReleased) continue;
+    // Anti-short-cycling: an actuator the rules switched stays in that state for at least control.min_dwell_s.
+    // Without it, a rule whose actuator moves its own measurement (grow lights on an indoor light sensor)
+    // switches every tick. Manual commands and interlocks are not delayed.
+    if (state.lastAutoSwitch[key] && now - state.lastAutoSwitch[key] < state.minDwellMs) continue;
     const r = g.active || g.rule; const active = !!g.active;
     const cmd = active ? r.command : (r.command === 'set' ? 'set' : REVERSE[r.command]);
     const val = r.command === 'set' ? (active ? r.command_value : '0') : null;
     const target = cmd === 'set' ? String(Number(val)) : (cmd === 'open' ? 'open' : cmd === 'close' ? 'closed' : cmd);
     for (const d of devicesOf(r.greenhouse_id, r.target_subtype)) {
       if (d.status !== 'online' || String(d.state) === target) continue;
-      try { await issueCommand({ deviceId: d.id, command: cmd, value: val, origin: 'auto', reason: 'Rule #' + r.id + ': ' + r.name }); }
+      state.lastAutoSwitch[key] = now;
+      try { await issueCommand({ deviceId: d.id, command: cmd, value: val, origin: 'auto', reason: 'Rule #' + r.id + ': ' + r.name + (r.track_target ? ' (target ' + r.track_target + ' → ' + Math.round(targets.thresholdOf(r, state.targets) * 10) / 10 + ')' : '') }); }
       catch (e) { /* rejection is recorded in device_commands */ }
     }
   }
@@ -364,14 +395,46 @@ async function stopRun(run, status, reason) {
   sse.publish('irrigation', { id: run.id, status: status });
 }
 
+/**
+ * Decide a scheduled run from the greenhouse target (targets.js) and the measured substrate moisture:
+ * skip when nothing grows (setting irrigation.skip_empty) or the substrate is already at the top of the crop's band;
+ * otherwise scale the planned minutes by the crop's water factor (young crop = less) and add 25 % when below the band.
+ * No moisture reading: run as planned (scaled by the water factor).
+ */
+function irrigationDecision(p, t, env, skipEmpty) {
+  const m = env.soil_moisture ? Number(env.soil_moisture.value) : null;
+  if (t && t.crops === 0 && skipEmpty) return { skip: true, reason: 'no crop growing in the greenhouse', reason_zh: '温室内无在种作物' };
+  if (t && m !== null && t.soil_max !== null && m >= t.soil_max) return { skip: true, reason: 'substrate moisture ' + Math.round(m) + ' % >= ' + t.soil_max + ' % (top of the band)', reason_zh: '基质湿度 ' + Math.round(m) + '% ≥ ' + t.soil_max + '%（已达上限）' };
+  let k = t && t.water_factor ? Number(t.water_factor) : 1; const why = []; const whyZh = [];
+  if (k !== 1) { why.push('crop water factor ' + k); whyZh.push('作物需水系数 ' + k); }
+  if (t && m !== null && t.soil_min !== null && m < t.soil_min) { k *= 1.25; why.push('substrate dry (' + Math.round(m) + ' % < ' + t.soil_min + ' %) +25 %'); whyZh.push('基质偏干（' + Math.round(m) + '% < ' + t.soil_min + '%）+25%'); }
+  if (m === null) { why.push('no moisture reading'); whyZh.push('无湿度读数'); }
+  const minutes = Math.max(3, Math.round(p.duration_min * k));
+  return { skip: false, minutes: minutes, reason: (why.join(', ') || 'as planned') + ' -> ' + minutes + ' of ' + p.duration_min + ' min', reason_zh: (whyZh.join('，') || '按计划') + ' → ' + minutes + '/' + p.duration_min + ' 分钟' };
+}
+
+/** Ask for new targets on the next tick (cheap; call after batch, crop, stage, profile or setting changes). */
+function requestTargets() { state.lastTargets = 0; }
+/** Recompute the climate targets now (after a batch, crop or setting change). */
+async function refreshTargets() { state.targets = await targets.refresh(logEvent); state.lastTargets = Date.now(); return state.targets; }
+
 async function irrigationTick(dtSec) {
   const now = new Date(); const today = db.today(); const t = hhmm(now);
   // 1) Start due scheduled runs
   const due = await db.query("SELECT p.* FROM irrigation_plans p JOIN greenhouses g ON g.id=p.greenhouse_id WHERE p.enabled=1 AND g.irrigation_mode IN ('auto','schedule') AND p.start_time <= ? AND ADDTIME(p.start_time, SEC_TO_TIME(p.duration_min*60)) > ? AND NOT EXISTS (SELECT 1 FROM irrigation_runs r WHERE r.plan_id=p.id AND r.run_date=?)", [t, t, today]);
+  const skipEmpty = due.length ? ((await db.one("SELECT svalue FROM settings WHERE skey='irrigation.skip_empty'")) || { svalue: 'true' }).svalue !== 'false' : true;
   for (const p of due) {
-    const ins = await db.query("INSERT INTO irrigation_runs (plan_id, greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, started_at, nutrient_a_l, nutrient_b_l, status, source) VALUES (?,?,?,?,?,?,?,?,?,'running',?)", [p.id, p.greenhouse_id, p.zone_id, today, 'schedule', p.duration_min, db.now(), 0, 0, 'simulated']);
-    const run = { id: ins.insertId, greenhouse_id: p.greenhouse_id, zone_id: p.zone_id, nutrient_a_l: p.nutrient_a_l, nutrient_b_l: p.nutrient_b_l, planned_duration_min: p.duration_min, plan_a: p.nutrient_a_l, plan_b: p.nutrient_b_l };
-    try { await startRun(run); await logEvent(p.greenhouse_id, null, 'irrigation', 'info', 'Irrigation started (plan #' + p.id + ')', '灌溉开始（计划 #' + p.id + '）'); }
+    const d = irrigationDecision(p, state.targets[p.greenhouse_id], state.env[p.greenhouse_id] || {}, skipEmpty);
+    const gh = state.greenhouses[p.greenhouse_id]; const code = gh ? gh.code : '';
+    if (d.skip) {
+      await db.query("INSERT INTO irrigation_runs (plan_id, greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, status, decision, source) VALUES (?,?,?,?,'schedule',0,'skipped',?,?)", [p.id, p.greenhouse_id, p.zone_id, today, d.reason, 'simulated']);
+      await logEvent(p.greenhouse_id, null, 'irrigation', 'info', code + ': scheduled irrigation (plan #' + p.id + ') skipped - ' + d.reason, code + '：计划灌溉（#' + p.id + '）已跳过 - ' + d.reason_zh);
+      continue;
+    }
+    const k = d.minutes / Math.max(1, p.duration_min);
+    const ins = await db.query("INSERT INTO irrigation_runs (plan_id, greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, started_at, nutrient_a_l, nutrient_b_l, status, decision, source) VALUES (?,?,?,?,?,?,?,?,?,'running',?,?)", [p.id, p.greenhouse_id, p.zone_id, today, 'schedule', d.minutes, db.now(), 0, 0, d.reason, 'simulated']);
+    const run = { id: ins.insertId, greenhouse_id: p.greenhouse_id, zone_id: p.zone_id, nutrient_a_l: Number(p.nutrient_a_l) * k, nutrient_b_l: Number(p.nutrient_b_l) * k, planned_duration_min: d.minutes, plan_a: Number(p.nutrient_a_l) * k, plan_b: Number(p.nutrient_b_l) * k };
+    try { await startRun(run); await logEvent(p.greenhouse_id, null, 'irrigation', 'info', code + ': irrigation started (plan #' + p.id + ', ' + d.minutes + ' min) - ' + d.reason, code + '：灌溉开始（计划 #' + p.id + '，' + d.minutes + ' 分钟）- ' + d.reason_zh); }
     catch (e) { await stopRun(run, 'aborted', e.message); }
   }
   // 2) Supervise running runs
@@ -381,6 +444,12 @@ async function irrigationTick(dtSec) {
     const flow = env.water_flow ? env.water_flow.value : null;
     if (flow !== null) state.runWater[r.id] = (state.runWater[r.id] || 0) + flow * dtSec / 60;
     if (r.elapsed >= r.planned_duration_min * 60) { await stopRun(r, 'completed'); continue; }
+    // Substrate is wet enough: finish early instead of running to waste
+    const tg = state.targets[r.greenhouse_id];
+    if (tg && tg.soil_max !== null && env.soil_moisture && r.elapsed >= 120 && env.soil_moisture.value >= tg.soil_max + 5) {
+      await db.query('UPDATE irrigation_runs SET decision=CONCAT(IFNULL(decision,""), ?) WHERE id=?', ['; stopped early at ' + Math.round(env.soil_moisture.value) + ' % moisture', r.id]);
+      await stopRun(r, 'completed'); continue;
+    }
     if (r.elapsed >= r.planned_duration_min * 60 + 600) { await stopRun(r, 'aborted', 'Irrigation timeout'); continue; }
     if (env.tank_level && env.tank_level.value < 10) { await stopRun(r, 'aborted', 'Water tank low - dry-run protection'); continue; }
     if (env.irrigation_pressure && env.irrigation_pressure.value > 3.5) { await stopRun(r, 'aborted', 'Over-pressure (' + env.irrigation_pressure.value + ' bar)'); continue; }
@@ -447,6 +516,7 @@ async function tick() {
     await pollDevices(history);
     await aggregateEnv();
     await evaluateAlarmRules();
+    if (nowMs - state.lastTargets >= 300000) { try { await refreshTargets(); } catch (e) { console.error('[cps] targets:', e.message); state.lastTargets = nowMs; } }
     await runAutomation();
     await irrigationTick(dt);
     if (nowMs - state.lastMinute >= 60000) { const span = state.lastMinute ? (nowMs - state.lastMinute) / 1000 : 60; state.lastMinute = nowMs; await accountResources(span); }
@@ -458,20 +528,35 @@ async function tick() {
   } finally { busy = false; }
 }
 
+function warmUp(sim, t) {
+  const lo = t && t.temp_min !== null && t.temp_min !== undefined ? Number(t.temp_min) : 18;
+  const hi = t && t.temp_max !== null && t.temp_max !== undefined ? Number(t.temp_max) : 26;
+  const hmax = t && t.hum_max !== null && t.hum_max !== undefined ? Number(t.hum_max) : 85;
+  sim.s.temperature = (lo + hi) / 2; sim.s.humidity = Math.min(hmax - 5, 75);
+  for (let i = 0; i < 120; i++) {
+    const T = sim.s.temperature;
+    const act = { heater: T < lo + 1 ? 1 : 0, ventilation_fan: T > hi - 1 ? 1 : 0, roof_vent: T > hi ? 1 : 0, dehumidifier: sim.s.humidity > hmax ? 1 : 0, circulation_fan: 1 };
+    sim.step(30, act, new Date(Date.now() - (120 - i) * 30000));
+  }
+}
+
 async function start() {
   if (state.started) return;
   state.started = true;
   await loadSettings();
   await refreshTopology();
   await loadOpenAlarms();
-  // Warm the simulation so the first readings are not cold-start artefacts
-  Object.keys(sims).forEach(function (gid) { for (let i = 0; i < 120; i++) sims[gid].step(30, actuatorLevels(Number(gid)), new Date(Date.now() - (120 - i) * 30000)); });
+  try { await refreshTargets(); } catch (e) { console.error('[cps] targets:', e.message); }
+  // Warm the simulation so the first readings are not cold-start artefacts. The actuator states left in the
+  // database from the last session are not under control yet, so a simple thermostat holds each greenhouse in
+  // its climate target meanwhile (otherwise e.g. a heater left "on" heats a closed house for an hour).
+  Object.keys(sims).forEach(function (gid) { warmUp(sims[gid], state.targets[gid]); });
   setInterval(tick, config.tickMs);
   tick();
   console.log('[cps] engine started, tick ' + config.tickMs + ' ms, simulator ' + (config.simulator ? 'on' : 'off'));
 }
 
-module.exports = {
+module.exports = { warmUp: warmUp,
   start: start, tick: tick, state: state, issueCommand: issueCommand, emergencyStop: emergencyStop, acceptReadings: acceptReadings,
-  startRun: startRun, stopRun: stopRun, adapters: adapters, levelOf: levelOf, loadSettings: loadSettings, logEvent: logEvent, ACTUATOR_SUBTYPES: ACTUATOR_SUBTYPES
+  startRun: startRun, stopRun: stopRun, adapters: adapters, levelOf: levelOf, loadSettings: loadSettings, refreshTargets: refreshTargets, requestTargets: requestTargets, irrigationDecision: irrigationDecision, invalidateRanges: invalidateRanges, loadRanges: loadRanges, logEvent: logEvent, ACTUATOR_SUBTYPES: ACTUATOR_SUBTYPES
 };

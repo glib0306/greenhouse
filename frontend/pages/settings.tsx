@@ -1,16 +1,64 @@
 import React, { useEffect, useState } from 'react';
 import dynamic from 'next/dynamic';
-import { Save, Plus, Pencil, Unlock, ShieldCheck, Database, HardDriveDownload, RotateCcw, Server, CheckCircle2, XCircle, Trash2, Warehouse, ScanFace } from 'lucide-react';
+import { Save, Plus, Pencil, Unlock, ShieldCheck, Database, HardDriveDownload, RotateCcw, Server, CheckCircle2, XCircle, Trash2, Warehouse, ScanFace, LifeBuoy, Copy, Download } from 'lucide-react';
 import { useApp, LANGS } from '../lib/app';
 import { api, useApi } from '../lib/api';
 import { num, dt } from '../lib/format';
 import { Panel, Async, Pill, Btn, Table, Tabs, Toggle, Modal, Confirm, SearchBox, Pager } from '../components/ui';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
+import { ValueLists, PestCatalog, SensorRanges } from '../components/CatalogSettings';
+import { AppearanceControls } from '../components/AppearancePanel';
 
-const DOMAINS = ['production', 'crops', 'inventory', 'quality', 'labor', 'greenhouse', 'devices', 'climate', 'irrigation', 'maintenance', 'alarms', 'reports', 'analytics', 'sales', 'purchasing', 'finance', 'hr', 'settings', 'users'];
-const SPECIAL = ['alarms:ack', 'control:operate', 'control:mode', 'system:backup'];
+const DOMAINS = ['production', 'crops', 'inventory', 'quality', 'labor', 'greenhouse', 'devices', 'climate', 'irrigation', 'maintenance', 'alarms', 'reports', 'analytics', 'sales', 'purchasing', 'finance', 'hr', 'compliance', 'ai', 'scouting', 'settings', 'users'];
+const SPECIAL = ['alarms:ack', 'control:operate', 'control:mode', 'system:backup', 'compliance:approve'];
 
 /** Edit a group of settings keys as a form; only whitelisted keys are accepted by the server. */
+const OUT_DEF: Record<string, number | boolean> = { mean: 8.5, amplitude: 16, coldest_doy: 15, diurnal: 5, humidity: 65, daylen_amp: 2.7, lux_winter: 35000, lux_summer: 85000, snow: true };
+const OUT_FIELDS: [string, string, string, number, number, string, string][] = [
+  ['mean', 'Annual mean temperature (°C)', '年平均气温 (°C)', -30, 40, 'Average of the whole year.', '全年平均值。'],
+  ['amplitude', 'Seasonal swing (± °C)', '季节变幅 (± °C)', 0, 40, 'Coldest day = mean − swing, warmest = mean + swing.', '最冷日 = 平均 − 变幅，最热日 = 平均 + 变幅。'],
+  ['coldest_doy', 'Coldest day of the year (1–366)', '最冷日（一年中第几天）', 1, 366, 'e.g. 15 = 15 January.', '例如 15 = 1月15日。'],
+  ['diurnal', 'Day–night swing (± °C)', '昼夜温差 (± °C)', 0, 25, 'Warmest about 14:00, coldest about 02:00.', '约 14:00 最热，约 02:00 最冷。'],
+  ['humidity', 'Outdoor humidity (%)', '室外湿度 (%)', 5, 100, '', ''],
+  ['daylen_amp', 'Day-length swing (± h around 12 h)', '日长变幅（12 小时 ± 小时）', 0, 12, '', ''],
+  ['lux_winter', 'Midday light in winter (lx)', '冬季正午光照 (lx)', 0, 150000, '', ''],
+  ['lux_summer', 'Midday light in summer (lx)', '夏季正午光照 (lx)', 0, 150000, 'Must not be below the winter value.', '不得低于冬季值。']
+];
+function doyOf(d: Date) { return Math.floor((d.getTime() - new Date(d.getFullYear(), 0, 0).getTime()) / 86400000); }
+
+/** Outdoor climate model for the simulator, as labelled fields with ranges and a preview of what it produces. */
+function OutdoorModel({ value, onSaved }: { value: string; onSaved: () => void }) {
+  const { L, can, toast } = useApp();
+  const w = can('settings:write');
+  const parse = (): any => { let o: any = {}; try { o = JSON.parse(value || '{}') || {}; } catch (e) { o = {}; } const r: any = {}; Object.keys(OUT_DEF).forEach((k) => { r[k] = o[k] === undefined ? OUT_DEF[k] : o[k]; }); return r; };
+  const [v, setV] = useState<any>(parse); const [busy, setBusy] = useState(false);
+  useEffect(() => { setV(parse()); }, [value]);
+  const n = (k: string) => Number(v[k]);
+  const errs = OUT_FIELDS.filter((f) => !(v[f[0]] !== '' && isFinite(n(f[0])) && n(f[0]) >= f[3] && n(f[0]) <= f[4])).map((f) => f[0]);
+  if (!errs.length && n('lux_summer') < n('lux_winter')) errs.push('lux_summer');
+  const today = new Date(); const ph = 2 * Math.PI * (doyOf(today) - n('coldest_doy')) / 365;
+  const seasonal = n('mean') - n('amplitude') * Math.cos(ph);
+  const dayLen = 12 - n('daylen_amp') * Math.cos(ph);
+  const save = async () => {
+    if (errs.length) { toast(L('Check the highlighted fields', '请检查标红的字段'), 'error'); return; }
+    setBusy(true);
+    try {
+      const body: any = {}; OUT_FIELDS.forEach((f) => { body[f[0]] = n(f[0]); }); body.snow = !!v.snow;
+      await api('/settings', { method: 'PUT', body: { 'sim.outdoor': JSON.stringify(body) } });
+      toast(L('Outdoor model saved; the simulator uses it from the next tick', '室外模型已保存；仿真器将在下一周期使用'), 'success'); onSaved();
+    } catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
+  };
+  return <>
+    <div className="form-grid">{OUT_FIELDS.map((f) => <div className="field" key={f[0]}><label>{L(f[1], f[2])}</label>
+      <input className={'input' + (errs.indexOf(f[0]) >= 0 ? ' invalid' : '')} style={errs.indexOf(f[0]) >= 0 ? { borderColor: 'var(--critical)' } : undefined} disabled={!w} type="number" step="any" min={f[3]} max={f[4]} value={v[f[0]]} onChange={(e) => setV(Object.assign({}, v, { [f[0]]: e.target.value }))} />
+      <span className="hint">{L('Range', '范围') + ' ' + f[3] + ' – ' + f[4] + (f[5] ? ' · ' + L(f[5], f[6]) : '')}</span></div>)}
+      <div className="field"><label>{L('Snow in winter', '冬季降雪')}</label><Toggle on={!!v.snow} disabled={!w} onChange={(b) => setV(Object.assign({}, v, { snow: b }))} label={L('Snow in winter', '冬季降雪')} /><span className="hint">{L('Builds snow load on the roof below 0 °C.', '低于 0 °C 时屋面积雪。')}</span></div>
+    </div>
+    {!errs.length && <p className="dim" style={{ fontSize: 12.5 }}>{L('Preview', '预览')}: {L('coldest day', '最冷日')} {(n('mean') - n('amplitude')).toFixed(1)} °C, {L('warmest day', '最热日')} {(n('mean') + n('amplitude')).toFixed(1)} °C; {L('today', '今天')} {(seasonal - n('diurnal')).toFixed(1)} … {(seasonal + n('diurnal')).toFixed(1)} °C, {L('day length', '日长')} {dayLen.toFixed(1)} h.</p>}
+    {w && <div className="row mt"><Btn kind="primary" busy={busy} icon={<Save size={15} />} onClick={save}>{L('Save', '保存')}</Btn><Btn onClick={() => setV(Object.assign({}, OUT_DEF))}>{L('Defaults', '默认值')}</Btn></div>}
+  </>;
+}
+
 function SettingsForm({ all, keys, onSaved }: { all: any; keys: { k: string; label: string; type?: 'bool' | 'number' | 'text' | 'json' | 'select'; hint?: string; options?: { value: string; label: string }[] }[]; onSaved: () => void }) {
   const { L, can, toast } = useApp();
   const [v, setV] = useState<any>({}); const [busy, setBusy] = useState(false);
@@ -64,6 +112,38 @@ function MyFace() {
   </>}</Async>;
 }
 
+/** One-time recovery codes for the "Forgot password?" form. Creating a new set needs the current password and replaces the old set. */
+function MyRecovery() {
+  const { L, toast, user } = useApp();
+  const q = useApi<any>('/auth/recovery');
+  const [step, setStep] = useState<'idle' | 'password'>('idle');
+  const [pw, setPw] = useState(''); const [busy, setBusy] = useState(false); const [codes, setCodes] = useState<string[] | null>(null);
+  const create = async () => {
+    setBusy(true);
+    try { const r = await api<any>('/auth/recovery/generate', { method: 'POST', body: { password: pw } }); setCodes(r.codes); setStep('idle'); setPw(''); q.reload(true); }
+    catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
+  };
+  const text = () => 'Greenhouse IIMS - recovery codes for ' + (user ? user.username : '') + '\nCreated ' + new Date().toLocaleString() + '\nEach code works once (Sign-in page -> Forgot password?).\n\n' + (codes || []).join('\n') + '\n';
+  const copy = () => { navigator.clipboard.writeText(text()).then(() => toast(L('Codes copied', '已复制恢复码'), 'success'), () => toast(L('Copy failed - write the codes down', '复制失败，请手动抄写'), 'error')); };
+  const download = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([text()], { type: 'text/plain' })); a.download = 'greenhouse-recovery-codes-' + (user ? user.username : 'user') + '.txt'; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); };
+  return <Async q={q}>{(r) => <>
+    <div className="list-row">{r.remaining > 2 ? <CheckCircle2 size={16} color="var(--good)" /> : <XCircle size={16} color={r.total ? 'var(--warn)' : 'var(--text-3)'} />}
+      <span style={{ flex: 1 }}>{r.total ? L(r.remaining + ' of ' + r.total + ' codes unused', '剩余 ' + r.remaining + ' / ' + r.total + ' 个未使用') + ' · ' + dt(r.created_at) : L('No recovery codes yet', '尚未生成恢复码')}</span>
+    </div>
+    {step === 'idle' && !codes && <div className="row mt"><Btn kind="primary" icon={<LifeBuoy size={15} />} onClick={() => setStep('password')}>{r.total ? L('Create new codes', '重新生成恢复码') : L('Create recovery codes', '生成恢复码')}</Btn></div>}
+    {step === 'password' && <div className="mt" style={{ maxWidth: 360 }}>
+      <div className="field"><label>{L('Confirm with your current password', '请输入当前密码确认')}</label><input className="input" type="password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && pw) create(); }} /></div>
+      {r.total > 0 && <p className="dim" style={{ fontSize: 12.5 }}>{L('Your current codes will stop working.', '现有恢复码将失效。')}</p>}
+      <div className="row mt"><Btn onClick={() => { setStep('idle'); setPw(''); }}>{L('Cancel', '取消')}</Btn><Btn kind="primary" busy={busy} disabled={!pw} onClick={create}>{L('Create', '生成')}</Btn></div>
+    </div>}
+    {codes && <div className="mt">
+      <div className="warn-note">{L('Save these codes now: print them, download them or write them down and keep them somewhere safe, away from this PC. They are not shown again.', '请立即保存这些恢复码：打印、下载或抄写，并妥善保管（不要放在本机）。它们不会再次显示。')}</div>
+      <div className="rec-codes">{codes.map((c) => <code key={c}>{c}</code>)}</div>
+      <div className="row mt"><Btn icon={<Copy size={15} />} onClick={copy}>{L('Copy', '复制')}</Btn><Btn icon={<Download size={15} />} onClick={download}>{L('Download .txt', '下载 .txt')}</Btn><div className="spacer" /><Btn kind="primary" onClick={() => setCodes(null)}>{L('I have saved them', '我已保存')}</Btn></div>
+    </div>}
+  </>}</Async>;
+}
+
 function RoleEditor({ role, onClose, onSaved }: { role: any; onClose: () => void; onSaved: () => void }) {
   const { L, toast } = useApp();
   const [perms, setPerms] = useState<string[]>(role.permissions.slice()); const [busy, setBusy] = useState(false);
@@ -96,7 +176,7 @@ export default function Settings() {
 
   const userFields: FieldDef[] = [
     { name: 'username', label: L('Username', '用户名'), required: true, showIf: (v) => !v.id }, { name: 'display_name', label: L('Display name', '显示名称'), required: true },
-    { name: 'email', label: L('Email', '邮箱') }, { name: 'role_id', label: L('Role', '角色'), type: 'select', required: true, optionsFrom: { path: '/roles', label: (r) => r.name } },
+    { name: 'role_id', label: L('Role', '角色'), type: 'select', required: true, optionsFrom: { path: '/roles', label: (r) => r.name } },
     { name: 'language', label: L('Language', '语言'), type: 'select', required: true, showIf: (v) => !v.id, options: LANGS },
     { name: 'password', label: L('Password', '密码'), required: false, hint: L('At least 8 characters with letters and digits. Leave blank to keep the current password.', '至少8位，含字母与数字。留空则不修改。') },
     { name: 'is_active', label: L('Active', '启用'), type: 'bool', showIf: (v) => !!v.id }
@@ -117,7 +197,7 @@ export default function Settings() {
     try { const r = await api('/backups/restore', { method: 'POST', body: { file_name: restore.file_name, confirm: confirmText } }); toast(L('Restored ', '已恢复 ') + r.restored + L('. Safety backup: ', '。安全备份：') + r.safety_backup, 'success'); setRestore(null); setConfirmText(''); backups.reload(); }
     catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
   };
-  const tabs = [{ key: 'general', label: L('General', '常规') }, { key: 'face', label: L('Face Sign-in', '人脸登录') }, { key: 'facility', label: L('Facilities', '设施') }, { key: 'costs', label: L('Costs & Budgets', '成本与预算') }, { key: 'simulation', label: L('Simulation', '仿真') }]
+  const tabs = [{ key: 'general', label: L('General', '常规') }, { key: 'appearance', label: L('Appearance', '外观') }, { key: 'face', label: L('Sign-in & Recovery', '登录与恢复') }, { key: 'facility', label: L('Facilities', '设施') }, { key: 'costs', label: L('Costs & Budgets', '成本与预算') }, { key: 'catalogs', label: L('Catalogues', '目录') }, { key: 'simulation', label: L('Simulation', '仿真') }]
     .concat(can('users:read') ? [{ key: 'users', label: L('Users & Roles', '用户与角色') }] : [])
     .concat(can('system:backup') ? [{ key: 'backup', label: L('Backup & Restore', '备份与恢复') }] : [])
     .concat([{ key: 'system', label: L('System Info', '系统信息') }, { key: 'audit', label: L('Audit Log', '审计日志') }]);
@@ -136,8 +216,18 @@ export default function Settings() {
         { k: 'notify.email', label: L('Email notifications', '邮件通知'), type: 'bool', hint: L('Not implemented in this release — no mail server integration.', '本版本未实现 — 无邮件服务器集成。') }
       ]} /></Panel>}</Async>}
       {tab === 'face' && <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.2fr) minmax(0,1fr)', alignItems: 'start' }}>
-        <Panel title={<span className="row"><ScanFace size={17} />{L('My Face Sign-in', '我的人脸登录')}</span>}><MyFace /></Panel>
+        <div style={{ display: 'grid', gap: 16 }}>
+          <Panel title={<span className="row"><LifeBuoy size={17} />{L('My Recovery Codes', '我的恢复码')}</span>}><MyRecovery /></Panel>
+          <Panel title={<span className="row"><ScanFace size={17} />{L('My Face Sign-in', '我的人脸登录')}</span>}><MyFace /></Panel>
+        </div>
         <Panel title={L('How it works', '工作原理')}>
+          <h4 style={{ margin: '0 0 6px' }}>{L('Forgot password', '忘记密码')}</h4>
+          <ul className="dim" style={{ margin: '0 0 12px', paddingLeft: 18, fontSize: 13, lineHeight: 1.6 }}>
+            <li>{L('The system works offline, so there is no e-mail reset. Instead, create recovery codes here and keep them safe. On the sign-in page, "Forgot password?" takes your username, one code and a new password.', '系统离线运行，无法通过邮件重置。请在此生成恢复码并妥善保管。在登录页点击“忘记密码？”，输入用户名、一个恢复码和新密码即可。')}</li>
+            <li>{L('Each code works once. Only a hash of each code is stored. Creating a new set cancels the old one.', '每个恢复码只能使用一次，服务器只保存其哈希值。重新生成会使旧恢复码失效。')}</li>
+            <li>{L('No code? An administrator sets a new password under Users & Roles. If no administrator can sign in, run on the server PC: npm run user:reset-password -- <username>', '没有恢复码？请管理员在“用户与角色”中设置新密码。若没有管理员能登录，请在服务器电脑上运行：npm run user:reset-password -- <用户名>')}</li>
+          </ul>
+          <h4 style={{ margin: '0 0 6px' }}>{L('Face sign-in', '人脸登录')}</h4>
           <ul className="dim" style={{ margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.6 }}>
             <li>{L('The camera image is analysed on this computer; only a 128-value face template is sent to and stored on the server. No photo is kept.', '摄像头图像在本机分析，仅向服务器发送并保存128维人脸模板，不保存照片。')}</li>
             <li>{L('Enrolment needs your current password and five samples. A blink is required, which stops a printed photo from being used.', '录入需要当前密码和五个样本，并要求眨眼，以防止使用打印照片。')}</li>
@@ -170,9 +260,29 @@ export default function Settings() {
         { k: 'erp.ot_multiplier', label: L('Overtime pay multiplier', '加班工资倍数'), type: 'number' },
         { k: 'erp.deduction_rate', label: L('Employee deductions (% of gross)', '员工扣款（占应发 %）'), type: 'number', hint: L('Social insurance and housing fund withheld from gross pay. Set it to your local rates.', '从应发工资中代扣的社保和公积金，请按当地比例设置。') }
       ]} /></Panel>}</Async>}
+      {tab === 'costs' && <Async q={st}>{(s) => <Panel title={L('Climate Compliance (CPS → Quality)', '环境达标（CPS → 质量）')} style={{ marginTop: 16 }}><SettingsForm all={s} onSaved={() => st.reload(true)} keys={[
+        { k: 'cps.climate_tolerance_temp', label: L('Temperature tolerance (± °C)', '温度容差 (± °C)'), type: 'number', hint: L('Hourly greenhouse temperature within the crop / growth-stage range plus this tolerance counts as in range. Default 2.', '温室每小时温度在作物/生长阶段范围加此容差内即为达标。默认 2。') },
+        { k: 'cps.climate_tolerance_hum', label: L('Humidity tolerance (± %RH)', '湿度容差 (± %RH)'), type: 'number', hint: L('Hourly humidity within the range plus this tolerance counts as in range. Default 5.', '每小时湿度在范围加此容差内即视为达标。默认 5。') },
+        { k: 'cps.climate_good_pct', label: L('"Good" from (% of hours in range)', '“良好”下限（达标小时 %）'), type: 'number', hint: L('A batch at or above this share of growing hours in range is rated good (a critical alarm lowers it to watch). Default 90.', '达标小时占比不低于此值的批次评为良好（有严重告警则降为关注）。默认 90。') },
+        { k: 'cps.climate_watch_pct', label: L('"Watch" from (% of hours in range)', '“关注”下限（达标小时 %）'), type: 'number', hint: L('Below this the batch is at risk and needs a passed final inspection before harvest. Must be lower than the good cut-off. Default 75.', '低于此值的批次为有风险，采收前须通过终检。须低于良好下限。默认 75。') }
+      ]} /></Panel>}</Async>}
+      {tab === 'costs' && <Async q={st}>{(s) => <Panel title={L('Closed-Loop Automation', '闭环自动化')} style={{ marginTop: 16 }}><p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Climate rules follow the crop and growth stage in each greenhouse (see Climate Control). These settings tune irrigation, disease response and supply automation.', '环境规则跟随各温室作物及生长阶段（见环境控制）。以下设置调节灌溉、病害响应与供应自动化。')}</p><SettingsForm all={s} onSaved={() => st.reload(true)} keys={[
+        { k: 'control.min_dwell_s', label: L('Minimum time between automatic switches (s)', '自动切换最短间隔（秒）'), type: 'number', hint: L('An actuator switched by a rule stays on or off for at least this long, so it cannot cycle every few seconds. 0 turns it off. Default 300.', '规则切换的执行器至少保持此时长，避免数秒内反复启停。0 为关闭。默认 300。') },
+        { k: 'irrigation.moisture_min', label: L('Default substrate moisture min (%)', '默认基质湿度下限 (%)'), type: 'number', hint: L('Below this a scheduled run is lengthened by 25 %. A crop’s own band overrides it.', '低于此值时计划灌溉延长 25%。作物自身范围优先。') },
+        { k: 'irrigation.moisture_max', label: L('Default substrate moisture max (%)', '默认基质湿度上限 (%)'), type: 'number', hint: L('At or above this a scheduled run is skipped; a running one stops early 5 points above.', '达到此值时跳过计划灌溉；运行中超过 5 个百分点提前停止。') },
+        { k: 'irrigation.skip_empty', label: L('Skip irrigation where nothing is growing', '无在种作物时跳过灌溉'), type: 'bool' },
+        { k: 'irrigation.stage_scaling', label: L('Scale run length by growth stage', '按生长阶段调整灌溉时长'), type: 'bool', hint: L('Young crops get 50 % of the planned run, rising to 100 % at 40 % of the cycle.', '幼苗按计划的 50%，至周期 40% 时升至 100%。') },
+        { k: 'ai.action_risk_pct', label: L('Pest risk that triggers action (%)', '触发行动的病虫害风险 (%)'), type: 'number', hint: L('Creates a scouting task for the next morning, once per pest and greenhouse while it is open.', '为次日早晨创建巡查任务；每种病虫害每温室仅一项未完成任务。') },
+        { k: 'ai.disease_hum_delta', label: L('Humidity cut for disease risk (%RH)', '病害风险时湿度下调 (%RH)'), type: 'number', hint: L('Humidity-driven diseases above the trigger lower the humidity ceiling by this much for 48 h.', '湿度相关病害超过触发值时，湿度上限下调此值 48 小时。') },
+        { k: 'erp.auto_plan_production', label: L('Plan production when a short order is confirmed', '确认缺货订单时自动安排生产'), type: 'bool' },
+        { k: 'erp.auto_purchase_drafts', label: L('Draft purchase orders for production shortfalls hourly', '每小时为生产缺料生成采购草稿'), type: 'bool', hint: L('Drafts are never sent automatically; review them in Purchasing.', '草稿不会自动发送，请在采购中审核。') }
+      ]} /></Panel>}</Async>}
+      {tab === 'costs' && <Async q={st}>{(s) => <SensorRanges all={s} onSaved={() => st.reload(true)} />}</Async>}
+      {tab === 'appearance' && <Panel title={L('Appearance: Colour Theme and Layout', '外观：配色与布局')} style={{ maxWidth: 980 }}><AppearanceControls /></Panel>}
+      {tab === 'catalogs' && <><ValueLists /><div style={{ marginTop: 16 }}><PestCatalog /></div></>}
       {tab === 'simulation' && <Async q={st}>{(s) => <Panel title={L('Simulator', '仿真器')}>
         <p className="dim" style={{ marginTop: 0, fontSize: 13 }}>{L('Devices with protocol "simulated" are driven by a lumped greenhouse model. Their readings are stored with source = simulated and are labelled SIM everywhere. The outdoor model below is an approximation, not verified climate data.', '协议为 "simulated" 的设备由集总温室模型驱动，其读数以 source = simulated 存储，并在各处标记为 SIM。下方室外模型为近似值，并非经验证的气候数据。')}</p>
-        <SettingsForm all={s} onSaved={() => st.reload(true)} keys={[{ k: 'sim.outdoor', label: L('Outdoor model (JSON)', '室外模型 (JSON)'), type: 'json', hint: 'mean / amplitude (°C), coldest_doy, diurnal (°C), humidity (%), daylen_amp (h), lux_winter / lux_summer, snow' }]} />
+        <OutdoorModel value={s['sim.outdoor']} onSaved={() => st.reload(true)} />
       </Panel>}</Async>}
       {tab === 'users' && <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.6fr) minmax(0,1fr)', alignItems: 'start' }}>
         <Panel title={L('Users', '用户')} right={can('users:write') && <Btn size="sm" icon={<Plus size={14} />} onClick={() => setUserForm({ language: lang })}>{L('Add User', '新增用户')}</Btn>}>
@@ -180,6 +290,7 @@ export default function Settings() {
             { key: 'username', label: L('Username', '用户名'), render: (r: any) => <b>{r.username}</b> }, { key: 'display_name', label: L('Name', '姓名') }, { key: 'role_name', label: L('Role', '角色') },
             { key: 'last_login_at', label: L('Last login', '最近登录'), render: (r: any) => dt(r.last_login_at) },
             { key: 'face', label: L('Face', '人脸'), render: (r: any) => Number(r.face_enrolled) ? <span className="row" style={{ gap: 6 }}><ScanFace size={15} color="var(--good)" />{can('users:write') && <button className="act" title={L('Remove face data', '删除人脸数据')} onClick={() => api('/users/' + r.id + '/face', { method: 'DELETE' }).then(() => { toast(L('Face data removed', '人脸数据已删除'), 'success'); users.reload(true); }).catch((e) => toast(e.message, 'error'))}><Trash2 size={14} /></button>}</span> : <span className="muted">—</span> },
+            { key: 'recovery', label: L('Recovery codes', '恢复码'), render: (r: any) => Number(r.recovery_left) ? <span className="row" style={{ gap: 6 }}><LifeBuoy size={15} color="var(--good)" />{r.recovery_left}</span> : <span className="muted">—</span> },
             { key: 'status', label: L('Status', '状态'), render: (r: any) => r.locked_until && new Date(String(r.locked_until).replace(' ', 'T')) > new Date() ? <Pill status="critical" label={L('Locked', '已锁定')} /> : <Pill status={r.is_active ? 'active' : 'inactive'} /> },
             { key: 'a', label: '', render: (r: any) => can('users:write') && <span className="actions"><button className="act" title={L('Edit', '编辑')} onClick={() => setUserForm(r)}><Pencil size={15} /></button>{r.locked_until && <button className="act" title={L('Unlock', '解锁')} onClick={() => api('/users/' + r.id, { method: 'PUT', body: { unlock: true } }).then(() => { toast(L('Account unlocked', '账户已解锁'), 'success'); users.reload(true); }).catch((e) => toast(e.message, 'error'))}><Unlock size={15} /></button>}</span> }
           ]} />}</Async>

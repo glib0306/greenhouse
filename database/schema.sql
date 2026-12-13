@@ -131,6 +131,17 @@ CREATE TABLE IF NOT EXISTS user_faces (
   CONSTRAINT fk_face_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- One-time password recovery codes (scrypt hashes; the codes are shown once to the user).
+CREATE TABLE IF NOT EXISTS user_recovery_codes (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  user_id INT UNSIGNED NOT NULL,
+  code_hash VARCHAR(255) NOT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  used_at DATETIME NULL,
+  KEY idx_rec_user (user_id),
+  CONSTRAINT fk_rec_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 CREATE TABLE IF NOT EXISTS settings (
   skey VARCHAR(100) NOT NULL PRIMARY KEY,
   svalue TEXT NULL,
@@ -217,6 +228,10 @@ CREATE TABLE IF NOT EXISTS crops (
   production_method VARCHAR(120) NULL,
   harvest_conditions TEXT NULL,
   notes TEXT NULL,
+  plant_form VARCHAR(20) NULL,
+  growing_system VARCHAR(20) NULL,
+  soil_moisture_min DECIMAL(5,2) NULL,
+  soil_moisture_max DECIMAL(5,2) NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -309,14 +324,29 @@ CREATE TABLE IF NOT EXISTS production_orders (
   status VARCHAR(20) NOT NULL DEFAULT 'planned',
   priority VARCHAR(10) NOT NULL DEFAULT 'normal',
   customer VARCHAR(120) NULL,
+  sales_order_id INT UNSIGNED NULL,
   notes TEXT NULL,
   created_by INT UNSIGNED NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   KEY idx_po_status (status),
+  KEY idx_po_so (sales_order_id),
   CONSTRAINT fk_po_crop FOREIGN KEY (crop_id) REFERENCES crops(id),
   CONSTRAINT fk_po_var FOREIGN KEY (variety_id) REFERENCES varieties(id),
   CONSTRAINT fk_po_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id),
   CONSTRAINT fk_po_zone FOREIGN KEY (zone_id) REFERENCES zones(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Bill of materials per crop: quantity of each material consumed per unit of a production order (ERP -> MES material planning)
+CREATE TABLE IF NOT EXISTS crop_materials (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  crop_id INT UNSIGNED NOT NULL,
+  material_id INT UNSIGNED NOT NULL,
+  unit VARCHAR(20) NOT NULL DEFAULT 'trays',
+  qty_per_unit DECIMAL(14,5) NOT NULL,
+  notes VARCHAR(255) NULL,
+  UNIQUE KEY uq_crop_mat (crop_id, material_id, unit),
+  CONSTRAINT fk_cm_crop FOREIGN KEY (crop_id) REFERENCES crops(id) ON DELETE CASCADE,
+  CONSTRAINT fk_cm_mat FOREIGN KEY (material_id) REFERENCES materials(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS batches (
@@ -340,6 +370,9 @@ CREATE TABLE IF NOT EXISTS batches (
   status VARCHAR(20) NOT NULL DEFAULT 'in_progress',
   dispatch_destination VARCHAR(150) NULL,
   dispatched_at DATETIME NULL,
+  climate_score DECIMAL(5,1) NULL,
+  climate_status VARCHAR(12) NULL,
+  climate_alarms INT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   KEY idx_batch_status (status),
   CONSTRAINT fk_b_po FOREIGN KEY (production_order_id) REFERENCES production_orders(id),
@@ -502,6 +535,7 @@ CREATE TABLE IF NOT EXISTS devices (
   pos_x DECIMAL(8,2) NULL, pos_y DECIMAL(8,2) NULL, pos_z DECIMAL(8,2) NULL,
   api_key_hash VARCHAR(255) NULL,
   is_critical TINYINT(1) NOT NULL DEFAULT 0,
+  valid_ranges TEXT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   KEY idx_dev_gh (greenhouse_id),
   CONSTRAINT fk_dev_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id),
@@ -564,6 +598,8 @@ CREATE TABLE IF NOT EXISTS automation_rules (
   command_value VARCHAR(40) NULL,
   enabled TINYINT(1) NOT NULL DEFAULT 1,
   priority INT NOT NULL DEFAULT 10,
+  track_target VARCHAR(12) NULL,
+  track_offset DECIMAL(6,2) NOT NULL DEFAULT 0,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   CONSTRAINT fk_ar_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
@@ -647,6 +683,7 @@ CREATE TABLE IF NOT EXISTS irrigation_runs (
   nutrient_b_l DECIMAL(8,2) NOT NULL DEFAULT 0,
   status VARCHAR(20) NOT NULL DEFAULT 'scheduled',
   abort_reason VARCHAR(200) NULL,
+  decision VARCHAR(255) NULL,
   source VARCHAR(12) NOT NULL DEFAULT 'simulated',
   UNIQUE KEY uq_run_plan_day (plan_id, run_date),
   KEY idx_run_date (run_date),
@@ -969,4 +1006,169 @@ CREATE TABLE IF NOT EXISTS payroll_lines (
   CONSTRAINT fk_pl_emp FOREIGN KEY (employee_id) REFERENCES employees(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- ===================== ISO 9001 QMS: documents, audits, management review, risks, objectives =====================
+-- Kept identical to backend/src/qmsSchema.js
+
+CREATE TABLE IF NOT EXISTS qms_documents (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  doc_no VARCHAR(40) NOT NULL UNIQUE,
+  title VARCHAR(200) NOT NULL,
+  title_zh VARCHAR(200) NULL,
+  doc_type VARCHAR(20) NOT NULL DEFAULT 'procedure',
+  clause VARCHAR(40) NULL,
+  owner_id INT UNSIGNED NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'draft',
+  current_revision INT NOT NULL DEFAULT 0,
+  effective_date DATE NULL,
+  review_months INT NOT NULL DEFAULT 12,
+  next_review DATE NULL,
+  last_reviewed DATE NULL,
+  created_by INT UNSIGNED NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_qdoc_status (status),
+  KEY idx_qdoc_review (next_review),
+  CONSTRAINT fk_qdoc_owner FOREIGN KEY (owner_id) REFERENCES employees(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS qms_document_revisions (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  document_id INT UNSIGNED NOT NULL,
+  revision INT NOT NULL,
+  content MEDIUMTEXT NULL,
+  change_summary VARCHAR(255) NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'draft',
+  prepared_by INT UNSIGNED NULL,
+  prepared_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  approved_by INT UNSIGNED NULL,
+  approved_at DATETIME NULL,
+  UNIQUE KEY uq_qrev (document_id, revision),
+  CONSTRAINT fk_qrev_doc FOREIGN KEY (document_id) REFERENCES qms_documents(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS qms_audits (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  audit_no VARCHAR(40) NOT NULL UNIQUE,
+  title VARCHAR(200) NOT NULL,
+  scope VARCHAR(500) NULL,
+  clauses VARCHAR(120) NULL,
+  department_id INT UNSIGNED NULL,
+  lead_auditor_id INT UNSIGNED NULL,
+  auditee VARCHAR(150) NULL,
+  planned_date DATE NOT NULL,
+  actual_date DATE NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'planned',
+  conclusion VARCHAR(1000) NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_qaud_planned (planned_date),
+  CONSTRAINT fk_qaud_dept FOREIGN KEY (department_id) REFERENCES departments(id),
+  CONSTRAINT fk_qaud_lead FOREIGN KEY (lead_auditor_id) REFERENCES employees(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS qms_audit_findings (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  audit_id INT UNSIGNED NOT NULL,
+  finding_no VARCHAR(40) NOT NULL,
+  clause VARCHAR(40) NULL,
+  finding_type VARCHAR(20) NOT NULL,
+  description VARCHAR(500) NOT NULL,
+  evidence VARCHAR(500) NULL,
+  ncr_id INT UNSIGNED NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'open',
+  closed_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_qfind_audit (audit_id),
+  KEY idx_qfind_status (status),
+  CONSTRAINT fk_qfind_audit FOREIGN KEY (audit_id) REFERENCES qms_audits(id) ON DELETE CASCADE,
+  CONSTRAINT fk_qfind_ncr FOREIGN KEY (ncr_id) REFERENCES ncrs(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS qms_reviews (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  review_no VARCHAR(40) NOT NULL UNIQUE,
+  review_date DATE NOT NULL,
+  chair_id INT UNSIGNED NULL,
+  attendees VARCHAR(500) NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'planned',
+  inputs_json MEDIUMTEXT NULL,
+  minutes TEXT NULL,
+  held_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_qrev_date (review_date),
+  CONSTRAINT fk_qmr_chair FOREIGN KEY (chair_id) REFERENCES employees(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS qms_risks (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  risk_no VARCHAR(40) NOT NULL UNIQUE,
+  kind VARCHAR(12) NOT NULL DEFAULT 'risk',
+  title VARCHAR(200) NOT NULL,
+  description VARCHAR(1000) NULL,
+  process VARCHAR(80) NULL,
+  clause VARCHAR(40) NULL,
+  likelihood TINYINT NOT NULL,
+  impact TINYINT NOT NULL,
+  treatment VARCHAR(20) NOT NULL DEFAULT 'mitigate',
+  controls VARCHAR(1000) NULL,
+  residual_likelihood TINYINT NULL,
+  residual_impact TINYINT NULL,
+  owner_id INT UNSIGNED NULL,
+  review_date DATE NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'open',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_qrisk_status (status),
+  CONSTRAINT fk_qrisk_owner FOREIGN KEY (owner_id) REFERENCES employees(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS qms_objectives (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  code VARCHAR(40) NOT NULL UNIQUE,
+  title VARCHAR(200) NOT NULL,
+  title_zh VARCHAR(200) NULL,
+  metric VARCHAR(40) NOT NULL,
+  target DECIMAL(12,2) NOT NULL,
+  direction VARCHAR(3) NOT NULL DEFAULT 'min',
+  period VARCHAR(10) NOT NULL DEFAULT 'month',
+  owner_id INT UNSIGNED NULL,
+  manual_value DECIMAL(12,2) NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'active',
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  CONSTRAINT fk_qobj_owner FOREIGN KEY (owner_id) REFERENCES employees(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS qms_actions (
+  id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  action_no VARCHAR(40) NOT NULL UNIQUE,
+  source_type VARCHAR(12) NOT NULL,
+  source_id INT UNSIGNED NOT NULL,
+  description VARCHAR(500) NOT NULL,
+  owner_id INT UNSIGNED NULL,
+  due_date DATE NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'open',
+  completed_at DATETIME NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_qact_src (source_type, source_id),
+  KEY idx_qact_status (status, due_date),
+  CONSTRAINT fk_qact_owner FOREIGN KEY (owner_id) REFERENCES employees(id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 SET FOREIGN_KEY_CHECKS = 1;
+
+-- ===================== Local AI: daily climate, scouting log, model registry, predictions =====================
+CREATE TABLE IF NOT EXISTS climate_daily (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, greenhouse_id INT UNSIGNED NOT NULL, day DATE NOT NULL, hours TINYINT NOT NULL DEFAULT 0, t_mean DECIMAL(5,2) NULL, t_min DECIMAL(5,2) NULL, t_max DECIMAL(5,2) NULL, rh_mean DECIMAL(5,2) NULL, rh_max DECIMAL(5,2) NULL, light_mean DECIMAL(9,1) NULL, dli DECIMAL(6,2) NULL, soil_mean DECIMAL(5,2) NULL, gdd4 DECIMAL(6,2) NULL, gdd10 DECIMAL(6,2) NULL, h_rh90 TINYINT NULL, h_rh95 TINYINT NULL, h_botrytis TINYINT NULL, h_downy TINYINT NULL, h_powdery TINYINT NULL, h_hot_dry TINYINT NULL, h_hot TINYINT NULL, h_cold TINYINT NULL, source VARCHAR(12) NOT NULL DEFAULT 'measured', updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_cd (greenhouse_id, day), CONSTRAINT fk_cd_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS scouting_records (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, round_no VARCHAR(40) NOT NULL, greenhouse_id INT UNSIGNED NOT NULL, zone_id INT UNSIGNED NULL, batch_id INT UNSIGNED NULL, observed_on DATE NOT NULL, pest_code VARCHAR(30) NOT NULL, severity TINYINT NOT NULL DEFAULT 0, incidence_pct DECIMAL(5,1) NULL, trap_count INT NULL, notes VARCHAR(255) NULL, action_taken VARCHAR(255) NULL, scout_id INT UNSIGNED NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_sc_gh_day (greenhouse_id, observed_on), KEY idx_sc_pest_day (pest_code, observed_on), KEY idx_sc_round (round_no), CONSTRAINT fk_sc_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id), CONSTRAINT fk_sc_zone FOREIGN KEY (zone_id) REFERENCES zones(id), CONSTRAINT fk_sc_batch FOREIGN KEY (batch_id) REFERENCES batches(id) ON DELETE SET NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS ml_models (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, kind VARCHAR(40) NOT NULL, version INT NOT NULL, algorithm VARCHAR(30) NOT NULL, status VARCHAR(12) NOT NULL DEFAULT 'candidate', trigger_type VARCHAR(12) NOT NULL DEFAULT 'manual', reason VARCHAR(255) NULL, n_train INT NOT NULL DEFAULT 0, n_test INT NOT NULL DEFAULT 0, metrics MEDIUMTEXT NULL, model MEDIUMTEXT NULL, data_from DATE NULL, data_to DATE NULL, demo_data TINYINT(1) NOT NULL DEFAULT 0, trained_by INT UNSIGNED NULL, trained_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, activated_at DATETIME NULL, UNIQUE KEY uq_ml (kind, version), KEY idx_ml_status (kind, status)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS ml_predictions (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, model_id INT UNSIGNED NOT NULL, kind VARCHAR(40) NOT NULL, batch_id INT UNSIGNED NULL, predicted DOUBLE NOT NULL, low DOUBLE NULL, high DOUBLE NULL, actual DOUBLE NULL, abs_err DOUBLE NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, resolved_at DATETIME NULL, UNIQUE KEY uq_mlp (model_id, batch_id), KEY idx_mlp_kind (kind, resolved_at), CONSTRAINT fk_mlp_model FOREIGN KEY (model_id) REFERENCES ml_models(id) ON DELETE CASCADE, CONSTRAINT fk_mlp_batch FOREIGN KEY (batch_id) REFERENCES batches(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- ===================== Database-held catalogues: pests, value lists, crop photos (defaults: backend/src/catalogs.js) =====================
+CREATE TABLE IF NOT EXISTS pests (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, code VARCHAR(40) NOT NULL, name_en VARCHAR(120) NOT NULL, name_zh VARCHAR(120) NULL, kind VARCHAR(12) NOT NULL DEFAULT 'pest', hosts VARCHAR(255) NOT NULL DEFAULT '', rule TEXT NOT NULL, advice_en VARCHAR(1000) NULL, advice_zh VARCHAR(1000) NULL, is_active TINYINT(1) NOT NULL DEFAULT 1, sort_order INT NOT NULL DEFAULT 0, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_pest_code (code)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS lookups (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, list VARCHAR(40) NOT NULL, code VARCHAR(40) NOT NULL, name_en VARCHAR(120) NOT NULL, name_zh VARCHAR(120) NULL, sort_order INT NOT NULL DEFAULT 0, is_active TINYINT(1) NOT NULL DEFAULT 1, UNIQUE KEY uq_lookup (list, code)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS crop_photos (crop_id INT UNSIGNED NOT NULL PRIMARY KEY, mime VARCHAR(40) NOT NULL, data MEDIUMTEXT NOT NULL, credit VARCHAR(255) NULL, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT fk_cphoto_crop FOREIGN KEY (crop_id) REFERENCES crops(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS climate_targets (greenhouse_id INT UNSIGNED NOT NULL PRIMARY KEY, temp_min DECIMAL(5,2) NULL, temp_max DECIMAL(5,2) NULL, hum_min DECIMAL(5,2) NULL, hum_max DECIMAL(5,2) NULL, soil_min DECIMAL(5,2) NULL, soil_max DECIMAL(5,2) NULL, water_factor DECIMAL(4,2) NULL, crops INT NOT NULL DEFAULT 0, source VARCHAR(12) NOT NULL, detail VARCHAR(500) NULL, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT fk_ct_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS climate_adjustments (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, greenhouse_id INT UNSIGNED NOT NULL, field VARCHAR(12) NOT NULL, delta DECIMAL(5,2) NOT NULL, source_code VARCHAR(40) NOT NULL, reason VARCHAR(255) NULL, expires_at DATETIME NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_cadj (greenhouse_id, field, source_code), CONSTRAINT fk_cadj_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

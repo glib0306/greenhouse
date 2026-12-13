@@ -7,6 +7,7 @@ Greenhouse IIMS (formerly "GreenHouse Nexus") manages and supervises a greenhous
 - **Production execution (MES)**: orders, daily operations, batches and traceability, inventory, quality, maintenance.
 - **Cyber-physical supervision (CPS)**: data acquisition, digital twin, climate, irrigation, alarms, automation rules.
 - **Business management (ERP)**: sales and customers, purchasing, finance (receivables, payables, P&L, batch profitability), HR and payroll.
+- **Value chain linking ERP, MES and CPS**: a sales order is checked against stock and planned production and can generate production orders; production orders explode the crop bill of materials into material demand and purchase suggestions; the greenhouse climate recorded during each batch is scored and gates its harvest; batch cost is set against order revenue.
 - **Local analytics**.
 
 Everything runs on one site's own machines. There are no cloud services, external APIs or internet access at run time.
@@ -111,8 +112,8 @@ C:\xampp\mysql\bin\mysqld.exe --no-defaults --datadir="%CD%\.dbdata\data" --port
 Connection settings live in `.env` (documented in `.env.example`): `GHN_DB_HOST`, `GHN_DB_PORT`, `GHN_DB_USER`, `GHN_DB_PASSWORD`, `GHN_DB_NAME`, and `GHN_MYSQL_BIN` (used by backup and restore).
 
 ```bat
-npm run db:init     :: create database and schema (database/schema.sql, 46 tables)
-npm run db:seed     :: demo data: 4 greenhouses, 60 days of simulated readings
+npm run db:init     :: create database and schema (database/schema.sql, 78 tables)
+npm run db:seed     :: demo data: 4 greenhouses, 60 days of simulated readings, 2 years of simulated AI training history
 npm run db:reset    :: drop + init + seed
 ```
 
@@ -124,7 +125,7 @@ npm run backend     :: API only
 npm run frontend    :: UI only (next dev)
 npm run build       :: production build of the UI, then:  npm start
 npm run typecheck   :: tsc --noEmit for the UI
-npm test            :: backend smoke test (82 checks; add --slow for the disconnect/recovery test)
+npm test            :: backend smoke test (227 checks; add --slow for the disconnect/recovery test)
 npm run test:adapters :: Modbus TCP/RTU, MQTT and OPC UA adapters against in-process test peers (no database)
 ```
 
@@ -133,6 +134,12 @@ Open http://localhost:3100. The UI uses port 3100 (`GHN_WEB_PORT`) because Eagle
 - Users: `admin`, `manager`, `agronomist`, `operator`, `technician`, `accountant`, `viewer`.
 - Password for all of them: `Admin@2025`.
 - A password change is required on first login.
+
+#### Forgotten password (works offline)
+
+- **Recovery codes.** Under Settings → Sign-in & Recovery, each user can create 10 one-time codes. The current password is needed, and the codes are shown only once. Only scrypt hashes are stored, and a new set replaces the old one. On the sign-in page, **Forgot password?** asks for the username, one code and a new password. This changes the password, signs out every other session and signs the user in. Wrong codes count towards the normal lockout (5 attempts, then 15 minutes), and requests are rate-limited. Settings → Users & Roles shows how many codes each user has left.
+- **Administrator reset.** An administrator edits the user under Users & Roles and sets a new password. The user must change it at the next sign-in.
+- **No administrator can sign in.** On the server PC, run `npm run user:reset-password -- <username>` (`--list` shows the users). It prints a temporary password, unlocks the account and signs out its sessions. For the desktop app's database, first run `set "GHN_ENV_FILE=%APPDATA%\Greenhouse IIMS\config.env"` (the same line is in the script's header).
 
 ### Windows desktop build (.exe)
 
@@ -162,7 +169,7 @@ How the desktop app works:
 - **Source on every reading.** Each reading and resource record has `source` = `simulated`, `measured` or `derived`. The UI shows these as **SIM**, **LIVE** and **CALC**. A demo-data banner appears wherever simulated data is shown.
 - **Missing values show "—".** They are never filled with placeholder numbers. Readings outside a sensor's valid range are stored as `quality = bad` and left out of charts and statistics.
 - **Unverified values are labelled.** Climate profiles, the outdoor simulator model and the carbon emission factor (`carbon.kg_per_kwh`) are placeholders. Replace them with verified local data in Settings.
-- **Forecasts are statistical trends only.** They use an OLS trend with a 90% interval. They are not biological yield models.
+- **Forecasts are statistical trends only.** The Analytics forecast uses an OLS trend with a 90% interval. The AI yield model (§5, Local AI) learns from harvested batches; its metrics on a seeded database come from the demo generator and say nothing about a real site until it has been retrained on real harvests.
 
 ## 5. Implementation status against the Greenhouse IIMS module list
 
@@ -186,7 +193,7 @@ Legend:
 | 8 | Resource Allocation | 🟡 | Employee assignment and material issue against orders/batches. No capacity planning |
 | 9 | Irrigation Management | ✅ | `/irrigation` — plans, runs, water and nutrient consumption |
 | 10 | Fertilizer Management | 🟡 | Nutrient A/B volumes per plan, fertilizer stock in inventory. No recipe entity |
-| 11 | Pest & Disease | ⛔ | No records module yet |
+| 11 | Pest & Disease | 🟡 | Scouting log (AI Insights → Scouting Log) and climate-based risk per pest and greenhouse. No treatment or spray records yet |
 | 12 | Harvest Management | 🟡 | Batch harvest: yield, grade, dispatch (in batch traceability). No dedicated page |
 | 13 | Quality Control | ✅ | `/quality` — inspections judged against standards; failed inspections open an NCR; CAPA |
 | 14 | Equipment Management | ✅ | `/equipment`, `/maintenance` — devices, work orders, PM plans, calibration |
@@ -202,15 +209,15 @@ Legend:
 | 1 | Dashboard | ✅ | Live values over SSE |
 | 2 | Digital Twin | ✅ | three.js scene built from the greenhouse's dimensions and zones: frame, glass, Venlo roof spans, crop rows, devices at their registered positions with live state (fans spin, roof vents open and shade screen closes by level, lights and heaters glow). Zone overlay of the current temperature, humidity, CO₂ or soil-moisture average, with "no data" zones shown as such. Top/side/3D views, roof toggle, hover and click. Falls back to a canvas renderer without WebGL |
 | 3 | Climate Control (incl. VPD) | ✅ | `/climate` — setpoints vs actual, VPD (derived), actuators, rules, history |
-| 4 | Irrigation Control | ✅ | Pumps and valves. Protections: timeout, dry-run, pressure, no-flow, leak |
+| 4 | Irrigation Control | ✅ | Pumps and valves. Protections: timeout, dry-run, pressure, no-flow, leak. Irrigation map: 2D Leaflet plan and 3D three.js view of zones, pipes, tanks, pumps, valves and soil sensors with live flow; click a zone to run it |
 | 5 | Fertigation Control (EC/pH) | 🟡 | Fertigation pump interlocked to the irrigation pump. No EC/pH sensing or dosing loop |
 | 6 | Lighting Control (PAR/DLI) | 🟡 | Grow lights driven by lux rules. No PAR/DLI calculation or light schedules |
 | 7 | CO₂ Control | ✅ | Sensor, doser, rules |
 | 8 | Ventilation Control | ✅ | Fans, roof vents, side windows (open, close, set %) |
 | 9 | Heating & Cooling | ✅ | Heater and cooling pad with mutual interlock |
-| 10 | Crop Growth (image) | ⛔ | Needs cameras and OpenCV (not installed) |
-| 11 | Yield Simulation | 🟡 | Statistical forecast only (`analytics/forecast.py`). No biological model; NumPy/SciPy not installed |
-| 12 | Disease Detection | ⛔ | Needs a local model and ONNX Runtime / YOLO (not installed) |
+| 10 | Crop Growth (image) | 🟡 | Thermal-time growth model with a 3D view (see Local AI below). No image analysis: needs cameras and OpenCV |
+| 11 | Yield Simulation | ✅ | Learned yield model with retraining and self-learning (see Local AI below). Statistical trend forecast still in Analytics. No crop-physiology simulation |
+| 12 | Disease Detection | 🟡 | Climate-based pest and disease risk with a scouting log (see Local AI below). No image detection: that needs cameras and an ONNX/YOLO model |
 | 13 | Energy Optimization | ⛔ | — |
 | 14 | Devices & Integration | ✅ | Simulated, Modbus TCP, Modbus RTU (RS485 serial port or transparent RS485-to-Ethernet gateway), MQTT, OPC UA, HTTP push for ESP32 with per-device keys. "Test connection" button on each field device. See §9. Raw non-Modbus serial protocols are not supported |
 | 15 | Data Acquisition | ✅ | Polling, range validation, 60 s history, offline detection and recovery. Field devices are read concurrently with an 8 s deadline, so one unreachable PLC does not stall the control loop |
@@ -233,9 +240,77 @@ Not part of the 18 + 20 module list; added so the system covers the business sid
 
 ERP defaults (VAT rate, payment terms, standard day, overtime multiplier, deduction rate) are in Settings → Costs. Permissions: `sales`, `purchasing`, `finance`, `hr` (read / write / *). An existing database gets the ERP tables, the Accountant role and default ERP rights for the manager, agronomist and viewer roles when the API starts; the rights are added once and never re-added after an administrator removes them.
 
+### ISO 9001 records (API only)
+
+The ISO 9001 Compliance page has been removed from the interface. The backend part is unchanged: the `qms_*` tables, the `/compliance` API routes and the `compliance` / `compliance:approve` permissions remain, so existing records are kept and the page can be restored later.
+
+### Value chain: ERP ↔ MES ↔ CPS
+
+`/value-chain` (sidebar: Value Chain; needs `sales:read`) follows each sales order through six steps: customer order → supply plan → production → growing climate → delivery → invoice and cash. Each step is marked done, in progress, needs attention or blocked. The KPI strip lists where the chain is stuck: orders short of supply, production finishing after the delivery date, material shortages, growing batches at climate risk, delivered orders not invoiced, and overdue invoices.
+
+| Link | Rule | Where |
+|------|------|-------|
+| ERP → MES | Supply check per order line: traced batch, then fresh harvested stock (kg, last 30 days, net of other confirmed orders), then production orders planned for the order. Confirming an order reports any shortfall. **Plan production** creates production orders for the shortfall (kg converted to trays with the crop's historical yield) and schedules them back from the requested delivery date by the crop cycle. Orders that would finish late are flagged high priority. | Sales order detail, Value Chain |
+| MES → ERP | Bill of materials per crop and production unit (`crop_materials`). Open production orders produce material requirements net of what was already issued. **Issue materials** books the remainder to the order and its batch once it is released. The unissued demand feeds purchase suggestions: suggested = demand + 2 × minimum − stock − on order. | Crops (Bill of Materials), Production Orders (materials), Purchasing → Reorder suggestions |
+| CPS → MES | Climate compliance of a batch = share of growing hours whose greenhouse temperature and humidity are within the growth stage range for that day (crop range otherwise), with a tolerance of ±2 °C / ±5 %RH (settings `cps.climate_tolerance_temp` and `cps.climate_tolerance_hum`). Good ≥ 90 %, watch ≥ 75 %, at risk below that (defaults; settings `cps.climate_good_pct` and `cps.climate_watch_pct`). Harvesting an at-risk batch needs a passed final inspection or a recorded override. The score is stored on the batch at harvest. | Batches (Climate compliance tab), Value Chain |
+| MES/CPS → ERP | Batch cost (issued materials, labour, metered energy and water) is attributed to the order: the share of the harvest sold on it, or the whole batch when it was produced for it. Margin is calculated on the revenue whose cost is traced. | Value Chain (order economics) |
+
+### Local AI: yield, pest and disease risk, crop growth
+
+`/ai` (sidebar: AI Insights; needs `ai:read`). Everything runs inside the API in plain JavaScript (`backend/src/lib/ml.js`, `backend/src/lib/ai.js`), so it works offline in the desktop app with no Python or GPU. Models and predictions are stored in the database (`ml_models`, `ml_predictions`).
+
+| Part | How it works |
+|---|---|
+| Climate history | Sensor readings are rolled up per greenhouse and day into `climate_daily`: mean/min/max temperature and humidity, DLI, degree-days (base 4 and 10 °C), hours of high humidity and of disease-favourable weather. |
+| Yield model | Predicts kg/m² for each growing batch from season, cycle length, area, the batch's climate so far, climate compliance, pest pressure, crop and variety. Candidates: crop-mean baseline, ridge regression and gradient-boosted trees, tested on the most recent 20 % of harvests (time split, never random). The best candidate is kept. Each prediction shows an 80 % range (from errors on recent harvests) and its main drivers. Predictions are compared with the actual yield when the batch is completed. |
+| Re-study | **Retrain** trains a new version on all harvests. It goes live only if it beats the active model on the most recent harvests by `ai.promote_margin`; otherwise it is kept as "not better". Every version is kept and any one can be activated to roll back. |
+| Self-learning | Every hour the API rolls up the climate and retrains on its own after `ai.min_new_batches` new harvests, after `ai.min_new_scouting` new scouting records, or when the live error exceeds `ai.drift_factor` × the tested error. Turn it off with `ai.auto_retrain`. |
+| Pest and disease risk | The catalogue is the `pests` table (Settings → Catalogues); the defaults are grey mould, downy mildew, powdery mildew, damping-off, aphids, whitefly, thrips and spider mites. Each starts with a rule index from the last 7 days of climate (IPM thresholds) and whether a host crop is growing. Once the scouting log has enough observations, a logistic model is trained per pest and replaces the rule if it is better calibrated (Brier score) and AUC ≥ 0.6. Risk 0–100 with the reasons and advice. |
+| Scouting log | A scouting round records every pest checked (severity 0–4, incidence %, trap count, action). "None found" is kept too: the models learn from it. Severity ≥ 2 logs an event. |
+| Crop growth | Degree-days since sowing against the thermal time the crop needs, learned from harvested batches of that crop (from the planned cycle until 3 batches exist). Gives the growth stage and an expected ready date versus the plan. The 3D view shows the plant bed at any day of the cycle. |
+| Dashboard | Leaflet site map (temperature, humidity, alarms or pest risk per greenhouse) and the 3D growth of a selected batch. |
+
+API: `GET /ai/overview`, `/ai/yield`, `/ai/models?kind=yield|pest`, `/ai/pest-risk`, `/ai/growth`, `/ai/site`, `/scouting/catalog`, `/scouting-records`; `POST /ai/yield/train`, `/ai/pests/train`, `/ai/models/:id/activate`, `/ai/self-study`, `/scouting/rounds`. Permissions: `ai` and `scouting` (read / write / *).
+
+**Demo data.** `npm run db:seed` adds two years of simulated climate, batches, harvests and weekly scouting (`backend/scripts/seed-ai.js`, which documents the rules that generate them) and trains the first models on them. Those models are marked DEMO; they only show that the pipeline works. On a real site, delete them or let self-learning replace them once real harvests and scouting rounds are recorded. An existing database gets the new tables when the API starts. They stay empty until enough real data exists: the yield model needs at least 20 harvested batches.
+
+### Database-held catalogues
+
+Business values that an operator may need to change are stored in the database and edited in the UI. The code holds only first-install defaults (`backend/src/catalogs.js`). Every migration writes them where nothing is stored yet, and never overwrites an edit.
+
+| Catalogue | Stored in | Edited in | Used by |
+|---|---|---|---|
+| Pests and diseases: host crop categories, rule weights, advice (EN/ZH) | `pests` | Settings → Catalogues | Scouting rounds, pest risk, pest model training. An entry used in the scouting log can be deactivated but not deleted. |
+| Crop categories, expense categories | `lookups` (lists `crop_category`, `expense_category`) | Settings → Catalogues | Crop and expense forms, filters and labels. A value in use can be renamed or deactivated, not deleted. |
+| Plant form and growing system of a crop | `crops.plant_form`, `crops.growing_system` | Crops & Varieties → Edit | The 3D growth view. A generic crop is drawn in its growing system's typical form. |
+| Crop photos | `crop_photos` (JPEG/PNG/WebP, ≤ 1.2 MB) | Crops & Varieties → crop details | Crop library and growth view. The 12 starter photos (`database/crop-photos`, Wikimedia Commons, credits in CREDITS.md there) are loaded once. |
+| Climate compliance cut-offs | settings `cps.climate_good_pct`, `cps.climate_watch_pct` | Settings → Costs & Budgets | Batch climate status, harvest gate, value chain. |
+| Valid sensor ranges | setting `cps.valid_ranges`; per device `devices.valid_ranges` | Settings → Costs & Budgets; Equipment → device | CPS engine: a reading outside is stored as `quality = bad` and raises a minor alarm. The device override wins over the site range. |
+
+API: `GET/POST /lookups`, `PUT/DELETE /lookups/:id`; `GET/POST /pests`, `PUT/DELETE /pests/:id`; `GET/PUT/DELETE /crops/:id/photo`.
+
+### Closed-loop production control
+
+The crop data drives the controls, not only the reports. All switches and limits are in Settings → Costs & Budgets → Closed-Loop Automation.
+
+| Loop | What it does | Where it shows |
+|---|---|---|
+| Crop-stage climate targets | Every 5 minutes (and at once after a batch, crop, stage, profile or setting change) `cps/targets.js` works out each greenhouse's target from the batches growing in it: the crop's growth stage by day, or the crop range. Several crops give the overlap of their ranges; ranges that do not overlap give their average and a warning. With nothing growing, the setpoint profile is used. Results are kept in `climate_targets`. | Climate Control → Active Climate Target; tiles and history bands |
+| Rules follow the target | A temperature or humidity rule with `track_target` (`temp_max`, `temp_min`, `hum_max`, `hum_min`) fires at the target plus `track_offset`; its fixed threshold is the fallback when no target exists. The first migration links the seeded rules and keeps their spacing as offsets (e.g. the roof vent opens 1 °C above the fan). | Climate Control → Automation Rules (Condition shows the effective value) |
+| Irrigation decisions | A scheduled run is skipped when nothing is growing (`irrigation.skip_empty`) or substrate moisture is at the top of the band, scaled by the crop's growth (50 % for young crops up to 100 % at 40 % of the cycle, `irrigation.stage_scaling`), lengthened 25 % when the substrate is dry, and stopped early when moisture passes the band by 5 points. The band comes from the crop (`crops.soil_moisture_min/max`) or the site default. Each run stores its reason in `irrigation_runs.decision`. | Irrigation → schedule (Decision column) |
+| Pest risk → action | Hourly, a pest or disease at or above `ai.action_risk_pct` on a host crop creates a scouting task for the next morning (one open task per pest and greenhouse). A humidity-driven disease also lowers the humidity ceiling by `ai.disease_hum_delta` for 48 h (`climate_adjustments`; corrections from several diseases do not add up). | Operations (tasks); Climate Control (corrections) |
+| Anti-short-cycling | After the rules switch an actuator group, it is not switched again automatically for `control.min_dwell_s` seconds (default 300, 0–3600; 0 turns it off). Without it, grow lamps whose own light lifts the reading past the release threshold switched every cycle. Manual commands, interlocks and irrigation protections are not delayed. | Settings → Costs & Budgets → Closed-Loop Automation |
+| Supply automation | The supply check counts batches already growing at their forecast yield and ready date. Confirming an order that is still short plans production orders at once (`erp.auto_plan_production`). Hourly at :05, materials short for production are drafted into one purchase order per supplier (`erp.auto_purchase_drafts`); drafts are never sent automatically. | Value Chain (From growing crop); Sales (toast); Purchasing → Reorder Suggestions → Auto-draft |
+
+API: `GET /climate-targets[?refresh=1]`, `POST /ai/pest-actions`, `POST /purchasing/auto-drafts`.
+
+### Appearance
+
+Settings → Appearance, or the palette button in the top bar: eight colour themes (Ocean, Forest, Lagoon, Violet, Harvest, Ruby, Graphite, Sakura), each with a dark and a light variant; dark, light or follow the system; side navigation left, right, icons only or hidden behind a menu button; module bar with icons, labels or both; compact, comfortable or spacious density; full, wide or centred content; sharp, rounded or extra-round corners; four text sizes. Choices apply at once and are kept on the computer (`localStorage`); dark/light is also saved to the user account.
+
 ### Recommended technologies
 
-The libraries are installed and verified (§1). Only the device-integration libraries are used by the code so far; the ⛔/🟡 rows above still apply to the rest.
+The libraries are installed and verified (§1). The device-integration libraries, three and leaflet are used by the code; the ⛔/🟡 rows above still apply to the rest.
 
 | Recommended | Library | Used by the code yet? |
 |---|---|---|
@@ -244,8 +319,8 @@ The libraries are installed and verified (§1). Only the device-integration libr
 | WebSocket | ws 8.14.2 | No (SSE) |
 | MQTT | mqtt 4.3.8 | Yes — `backend/src/cps/mqttAdapter.js`. Needs a broker on the site network (none bundled) |
 | SQLite / InfluxDB | better-sqlite3 7.6.2, influxdb-client 1.33.2 | No — InfluxDB also needs its server |
-| Three.js / R3F | three 0.152.2, @react-three/fiber 8.13.7 | three: yes (`frontend/components/twin/GreenhouseScene.ts`, plain three.js for explicit lifecycles). R3F: not used |
-| Leaflet map | leaflet 1.9.4, react-leaflet 4.2.1 | No |
+| Three.js / R3F | three 0.152.2, @react-three/fiber 8.13.7 | three: yes (digital twin, irrigation 3D view, 3D crop growth; plain three.js for explicit lifecycles). R3F: not used |
+| Leaflet map | leaflet 1.9.4, react-leaflet 4.2.1 | leaflet: yes (dashboard site map, irrigation plan), with `CRS.Simple` in metres so no map tiles or internet are needed. react-leaflet: not used |
 | OpenCV / ONNX | opencv 4.8.1, onnxruntime (Node 1.14.0, Python 1.14.1) | No — models must be supplied |
 | NumPy / SciPy | numpy 1.21.6, scipy 1.7.3 | No (forecast uses stdlib) |
 | Node-RED | node-red 2.2.3 | No |
@@ -274,10 +349,10 @@ The libraries are installed and verified (§1). Only the device-integration libr
 
 ```
 backend/src        API, CPS engine, adapters, simulator
-backend/scripts    init-db, seed, smoke-test (incl. ERP flows)
+backend/scripts    init-db, seed, smoke-test (incl. ERP, value chain and ISO 9001 flows)
 frontend/          Next.js UI (pages, components, lib)
 analytics/         forecast.py (Python 3.7, stdlib)
-database/          schema.sql
+database/          schema.sql; greenhouse.sql (demo database dump, import with mysql < greenhouse.sql); crop-photos/ (starter crop photos)
 scripts/dev.js     runs API + UI together
 data/              backups/, reports/, logs, generated JWT secret (keep private)
 ```

@@ -8,13 +8,14 @@ import { BarChart } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { useGreenhouses, GhSelect, EnvVal } from '../components/common';
 import { DeviceControl, subtypeLabel, stateText, isActive } from '../components/DeviceControl';
+import IrrigationMap from '../components/irrigation/IrrigationMap';
 
 export default function Irrigation() {
   const { L, lang, can, units, toast } = useApp();
   const ghs = useGreenhouses(); const gid = ghs.sel;
   const q = useApi<any>(gid ? '/irrigation/' + gid : null, { refreshMs: 15000 });
   useLive((type) => { if (type === 'irrigation' || type === 'device') q.reload(true); });
-  const [form, setForm] = useState<any>(null); const [manual, setManual] = useState(false); const [stop, setStop] = useState<any>(null);
+  const [form, setForm] = useState<any>(null); const [manual, setManual] = useState<any>(false); const [stop, setStop] = useState<any>(null);
   const w = can('irrigation:write'); const op = can('control:operate');
   const planFields: FieldDef[] = [
     { name: 'zone_id', label: L('Zone', '区域'), type: 'select', required: true, optionsFrom: { path: '/zones?pageSize=100&greenhouse_id=' + gid, label: (r) => r.code + ' · ' + r.name } },
@@ -27,7 +28,7 @@ export default function Irrigation() {
   return (
     <>
       <div className="page-head"><h1 className="page-title">{L('Irrigation Management', '灌溉管理')}</h1><div className="spacer" /><GhSelect list={ghs.list} value={gid} onChange={ghs.setSel} />
-        {op && <Btn kind="accent" icon={<Play size={16} />} onClick={() => setManual(true)}>{L('Manual Run', '手动灌溉')}</Btn>}
+        {op && <Btn kind="accent" icon={<Play size={16} />} onClick={() => setManual({ duration_min: 10 })}>{L('Manual Run', '手动灌溉')}</Btn>}
       </div>
       <DemoBanner />
       <Async q={q}>{(x) => {
@@ -43,6 +44,7 @@ export default function Irrigation() {
             <Kpi icon={<LayoutGrid size={24} />} color="var(--s4)" label={L('Area Irrigated', '灌溉面积')} value={fmtUnit(t.area_m2, 'm²', units, 0)} />
             <Kpi icon={<Percent size={24} />} color="var(--good)" label={L('Completion', '完成率')} value={t.efficiency === null ? '—' : num(t.efficiency, 1)} unit={t.efficiency === null ? undefined : '%'} title={L('Completed runs / runs started today', '今日完成次数 / 启动次数')} />
           </div>
+          {x.map && <div className="mt" style={{ marginBottom: 16 }}><IrrigationMap data={x.map} ghId={Number(gid)} plans={x.plans} onGreenhouse={(id) => ghs.setSel(id)} onRun={op ? (zid) => setManual({ zone_id: zid, duration_min: 10 }) : undefined} /></div>}
           <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.8fr) minmax(0,1fr)', alignItems: 'start' }}>
             <Panel title={L("Today's Irrigation Schedule", '今日灌溉计划')} right={<><Pill status={x.greenhouse.irrigation_mode === 'manual' ? 'warning' : 'active'} label={L('Mode', '模式') + ': ' + x.greenhouse.irrigation_mode} />{w && <Btn size="sm" icon={<Plus size={14} />} onClick={() => setForm({ enabled: 1, duration_min: 15, flow_l_per_min: 20 })}>{L('Add Plan', '新增计划')}</Btn>}</>}>
               <Table rows={x.plans} columns={[
@@ -52,11 +54,12 @@ export default function Irrigation() {
                 { key: 'nut', label: 'A / B (L)', num: true, render: (r: any) => num(r.nutrient_a_l, 1) + ' / ' + num(r.nutrient_b_l, 1) },
                 { key: 'water_l', label: L('Water', '水量'), num: true, render: (r: any) => r.water_l === null || r.water_l === undefined ? '—' : fmtUnit(r.water_l, 'L', units, 0) },
                 { key: 'status', label: L('Today', '今日'), render: (r: any) => <span title={r.abort_reason || ''}><Pill status={runStatus(r)} /></span> },
+                { key: 'decision', label: L('Decision', '决策'), render: (r: any) => r.decision ? <span className="dim" style={{ whiteSpace: 'normal', fontSize: 12.5 }}>{r.decision}</span> : <span className="muted">—</span> },
                 { key: 'enabled', label: L('Enabled', '启用'), render: (r: any) => <Toggle on={!!r.enabled} disabled={!w} onChange={() => togglePlan(r)} /> },
                 { key: 'a', label: '', render: (r: any) => <span className="actions">{op && r.run_status === 'running' && <button className="act del" title={L('Stop', '停止')} onClick={() => setStop({ id: r.run_id, zone: r.zone_code })}><Square size={15} /></button>}{w && <button className="act" title={L('Edit', '编辑')} onClick={() => setForm(r)}><Pencil size={15} /></button>}</span> }
               ]} empty={L('No irrigation plans', '无灌溉计划')} />
               {x.manual_runs.length > 0 && <><h3 style={{ fontSize: 14.5, margin: '14px 0 6px' }}>{L('Manual runs today', '今日手动灌溉')}</h3>
-                <Table rows={x.manual_runs} columns={[{ key: 'started_at', label: L('Start', '开始'), render: (r: any) => time(r.started_at) }, { key: 'zone_code', label: L('Zone', '区域') }, { key: 'planned_duration_min', label: L('Planned', '计划'), num: true, render: (r: any) => r.planned_duration_min + ' ' + L('min', '分钟') }, { key: 'water_l', label: L('Water', '水量'), num: true, render: (r: any) => fmtUnit(r.water_l, 'L', units, 0) }, { key: 'status', label: L('Status', '状态'), render: (r: any) => <span title={r.abort_reason || ''}><Pill status={r.status} /></span> }, { key: 'abort_reason', label: L('Note', '说明'), render: (r: any) => <span className="dim" style={{ whiteSpace: 'normal' }}>{r.abort_reason || ''}</span> }, { key: 'a', label: '', render: (r: any) => op && r.status === 'running' && <button className="act del" title={L('Stop', '停止')} onClick={() => setStop({ id: r.id, zone: r.zone_code })}><Square size={15} /></button> }]} /></>}
+                <Table rows={x.manual_runs} columns={[{ key: 'started_at', label: L('Start', '开始'), render: (r: any) => time(r.started_at) }, { key: 'zone_code', label: L('Zone', '区域') }, { key: 'planned_duration_min', label: L('Planned', '计划'), num: true, render: (r: any) => r.planned_duration_min + ' ' + L('min', '分钟') }, { key: 'water_l', label: L('Water', '水量'), num: true, render: (r: any) => fmtUnit(r.water_l, 'L', units, 0) }, { key: 'status', label: L('Status', '状态'), render: (r: any) => <span title={r.abort_reason || ''}><Pill status={r.status} /></span> }, { key: 'abort_reason', label: L('Note', '说明'), render: (r: any) => <span className="dim" style={{ whiteSpace: 'normal' }}>{r.abort_reason || r.decision || ''}</span> }, { key: 'a', label: '', render: (r: any) => op && r.status === 'running' && <button className="act del" title={L('Stop', '停止')} onClick={() => setStop({ id: r.id, zone: r.zone_code })}><Square size={15} /></button> }]} /></>}
             </Panel>
             <div className="grid">
               <Panel title={L('Tanks & Hydraulics', '水箱与管路')}>
@@ -78,7 +81,7 @@ export default function Irrigation() {
         </>;
       }}</Async>
       {form && <ResourceForm title={L('Irrigation Plan', '灌溉计划')} path="/irrigation-plans" id={form.id} fields={planFields} initial={form} transform={(b) => Object.assign(b, { greenhouse_id: gid })} onClose={() => setForm(null)} onSaved={() => q.reload()} />}
-      {manual && <ResourceForm title={L('Start Manual Irrigation', '启动手动灌溉')} path="/irrigation/runs" method="POST" initial={{ duration_min: 10 }} fields={[
+      {manual && <ResourceForm title={L('Start Manual Irrigation', '启动手动灌溉')} path="/irrigation/runs" method="POST" initial={manual} fields={[
         { name: 'zone_id', label: L('Zone', '区域'), type: 'select', required: true, optionsFrom: { path: '/zones?pageSize=100&greenhouse_id=' + gid, label: (r) => r.code + ' · ' + r.name } },
         { name: 'duration_min', label: L('Duration (min, ≤120)', '时长（分钟，≤120）'), type: 'number', required: true, hint: L('The pump is interlocked against an empty tank; protections stop the run automatically.', '水泵与空水箱联锁；保护机制会自动停止灌溉。') }
       ]} onClose={() => setManual(false)} onSaved={() => q.reload()} />}

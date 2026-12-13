@@ -119,7 +119,9 @@ r.del('/reports/:id', requirePerm('reports:write'), async function (req) {
 });
 
 // ---------------- Settings & system ----------------
-const SETTING_KEYS = /^(system\.name|system\.timezone|system\.date_format|backup\.auto|backup\.time|retention\.days|notify\.alarm|notify\.email|notify\.system_log|auth\.face_login|cost\.[a-z_]+|budget\.[a-z_]+|carbon\.[a-z_]+|erp\.[a-z_]+|sim\.outdoor)$/;
+const SETTING_KEYS = /^(system\.name|system\.timezone|system\.date_format|backup\.auto|backup\.time|retention\.days|notify\.alarm|notify\.email|notify\.system_log|auth\.face_login|cost\.[a-z_]+|budget\.[a-z_]+|carbon\.[a-z_]+|erp\.[a-z_]+|cps\.climate_tolerance_(?:temp|hum)|cps\.climate_(?:good|watch)_pct|cps\.valid_ranges|ai\.(?:auto_retrain|min_new_batches|min_new_scouting|promote_margin|drift_factor|action_risk_pct|disease_hum_delta)|irrigation\.(?:moisture_min|moisture_max|skip_empty|stage_scaling)|control\.min_dwell_s|sim\.outdoor)$/;
+/** On/off settings (stored as 'true' / 'false'). */
+const BOOL_KEYS = ['ai.auto_retrain', 'auth.face_login', 'erp.auto_plan_production', 'erp.auto_purchase_drafts', 'irrigation.skip_empty', 'irrigation.stage_scaling'];
 
 r.get('/settings', requirePerm('settings:read'), async function () {
   const rows = await db.query('SELECT skey, svalue FROM settings ORDER BY skey');
@@ -129,12 +131,28 @@ r.put('/settings', requirePerm('settings:write'), async function (req) {
   const b = req.body || {};
   const keys = Object.keys(b);
   keys.forEach(function (k) { if (!SETTING_KEYS.test(k)) throw bad('Setting not allowed: ' + k); if (String(b[k]).length > 4000) throw bad('Value too long: ' + k); });
-  if (b['sim.outdoor'] !== undefined) { try { JSON.parse(b['sim.outdoor']); } catch (e) { throw bad('sim.outdoor must be JSON'); } }
+  if (b['sim.outdoor'] !== undefined) { try { b['sim.outdoor'] = JSON.stringify(require('../cps/simModel').normalizeOutdoor(b['sim.outdoor'], true)); } catch (e) { throw bad(e.message); } }
   if (b['retention.days'] !== undefined && !(Number(b['retention.days']) >= 30)) throw bad('retention.days must be >= 30');
-  keys.forEach(function (k) { if (/^erp\./.test(k) && (String(b[k]).trim() === '' || !(Number(b[k]) >= 0))) throw bad(k + ' must be a number >= 0'); });
+  if (b['cps.valid_ranges'] !== undefined) { try { b['cps.valid_ranges'] = JSON.stringify(require('../catalogs').parseRanges(String(b['cps.valid_ranges']), 'cps.valid_ranges')); } catch (e) { throw bad(e.message); } }
+  keys.forEach(function (k) { if (BOOL_KEYS.indexOf(k) >= 0 && ['true', 'false'].indexOf(String(b[k])) < 0) throw bad(k + ' must be true or false'); });
+  if (b['irrigation.moisture_min'] !== undefined || b['irrigation.moisture_max'] !== undefined) {
+    const cur = {}; (await db.query("SELECT skey, svalue FROM settings WHERE skey IN ('irrigation.moisture_min','irrigation.moisture_max')")).forEach(function (x) { cur[x.skey] = Number(x.svalue); });
+    const lo = Number(b['irrigation.moisture_min'] !== undefined ? b['irrigation.moisture_min'] : cur['irrigation.moisture_min']), hi = Number(b['irrigation.moisture_max'] !== undefined ? b['irrigation.moisture_max'] : cur['irrigation.moisture_max']);
+    if (!(lo >= 0 && hi <= 100 && lo < hi)) throw bad('Irrigation moisture band needs 0 <= min < max <= 100 %');
+  }
+  keys.forEach(function (k) { if (BOOL_KEYS.indexOf(k) < 0 && k !== 'cps.valid_ranges' && (/^(erp|cps|irrigation)\./.test(k) || /^ai\./.test(k)) &&(String(b[k]).trim() === '' || !(Number(b[k]) >= 0))) throw bad(k + ' must be a number >= 0'); });
+  if (b['control.min_dwell_s'] !== undefined && !(String(b['control.min_dwell_s']).trim() !== '' && Number(b['control.min_dwell_s']) >= 0 && Number(b['control.min_dwell_s']) <= 3600)) throw bad('control.min_dwell_s must be a number of seconds from 0 to 3600');
+  if (b['cps.climate_good_pct'] !== undefined || b['cps.climate_watch_pct'] !== undefined) {
+    const cut = await require('../lib/chain').climateThresholds(db.query);
+    const good = b['cps.climate_good_pct'] !== undefined ? Number(b['cps.climate_good_pct']) : cut.good, watch = b['cps.climate_watch_pct'] !== undefined ? Number(b['cps.climate_watch_pct']) : cut.watch;
+    if (good > 100 || watch >= good) throw bad('Climate compliance cut-offs need 0 <= watch < good <= 100 %');
+  }
+  if (b['ai.auto_retrain'] !== undefined && ['true', 'false'].indexOf(String(b['ai.auto_retrain'])) < 0) throw bad('ai.auto_retrain must be true or false');
   if (b['auth.face_login'] !== undefined && ['true', 'false'].indexOf(String(b['auth.face_login'])) < 0) throw bad('auth.face_login must be true or false');
   for (const k of keys) await db.query('INSERT INTO settings (skey, svalue, updated_at) VALUES (?,?,NOW()) ON DUPLICATE KEY UPDATE svalue=VALUES(svalue), updated_at=NOW()', [k, String(b[k])]);
-  if (b['sim.outdoor'] !== undefined) await engine.loadSettings();
+  if (b['sim.outdoor'] !== undefined || b['control.min_dwell_s'] !== undefined) await engine.loadSettings();
+  if (b['cps.valid_ranges'] !== undefined) engine.invalidateRanges();
+  if (keys.some(function (k) { return k.indexOf('irrigation.') === 0 || k === 'ai.disease_hum_delta'; })) engine.requestTargets();
   await audit(req, 'update', 'settings', null, b);
   return { ok: true };
 });
