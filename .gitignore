@@ -1,0 +1,36 @@
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+
+# Runtime data: JWT secret, backups, reports, logs, PKI, local MariaDB data
+data/
+.dbdata/
+
+# Dependencies (shared node_modules; Python libraries installed with pip --target)
+node_modules/
+analytics/pylib/
+__pycache__/
+*.pyc
+
+# Build output
+frontend/.next/
+frontend/.next-desktop/
+frontend/out/
+frontend/tsconfig.tsbuildinfo
+*.tsbuildinfo
+build/
+release/
+
+# Kept on this machine only (documents, database dumps)
+*.docx
+*.sql
+!database/schema.sql
+
+# Editor / tooling
+.claude/
+.vscode/
+.idea/
+*.log
+.DS_Store
+Thumbs.db

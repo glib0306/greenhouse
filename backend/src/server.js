@@ -1,0 +1,90 @@
+'use strict';
+/**
+ * Greenhouse IIMS (Greenhouse Intelligent Integrated Management System) API server, Node.js 12.
+ * Local-first: no cloud services are used.
+ */
+const http = require('http');
+const config = require('./config');
+const db = require('./db');
+const { Router, createHandler } = require('./lib/http');
+const { authenticate } = require('./lib/auth');
+const sse = require('./lib/sse');
+const engine = require('./cps/engine');
+
+const api = new Router();
+function mountPrivate(router) {
+  router.routes.forEach(function (r) { r.handlers = [authenticate].concat(r.handlers); });
+  api.use('/api', router);
+}
+
+const authRoutes = require('./routes/auth');
+api.use('/api', authRoutes.pub);
+api.use('/api', require('./routes/cps').ingest);
+
+const stream = new Router();
+stream.get('/stream', function (req, res) { sse.subscribe(req, res); });
+mountPrivate(stream);
+mountPrivate(authRoutes.priv);
+// Specific routes before generic resource routes (/:id would otherwise capture them)
+mountPrivate(require('./routes/mes').router);
+mountPrivate(require('./routes/cps').router);
+mountPrivate(require('./routes/analytics').router);
+mountPrivate(require('./routes/erp').router);
+const system = require('./routes/system');
+mountPrivate(system.router);
+mountPrivate(require('./routes/resources').router);
+
+const apiHandler = createHandler(api, { corsOrigins: config.corsOrigins });
+// Desktop build: the same port also serves the exported UI, so the UI calls the API on its own origin.
+const serveUi = config.uiDir ? require('./lib/static').createStatic(config.uiDir) : null;
+const server = http.createServer(function (req, res) {
+  if (serveUi && !/^\/api(\/|$)/.test(req.url)) return serveUi(req, res);
+  return apiHandler(req, res);
+});
+server.keepAliveTimeout = 65000;
+
+async function scheduler() {
+  try {
+    const rows = await db.query("SELECT skey, svalue FROM settings WHERE skey IN ('backup.auto','backup.time','retention.days')");
+    const s = {}; rows.forEach(function (x) { s[x.skey] = x.svalue; });
+    const now = db.now();
+    if (s['backup.auto'] === 'true' && s['backup.time'] && now.slice(11, 16) >= s['backup.time']) {
+      const done = system.listBackupFiles().some(function (b) { return b.sha256 && b.created_at.slice(0, 10) === now.slice(0, 10); });
+      if (!done) { await system.runBackup(null).then(function (b) { console.log('[backup] automatic backup', b.file_name); }, function (e) { console.error('[backup]', e.message); }); }
+    }
+    if (now.slice(11, 16) === '03:00') {
+      const days = Math.max(30, Number(s['retention.days'] || 90));
+      await db.query('DELETE FROM sensor_readings WHERE recorded_at < DATE_SUB(NOW(), INTERVAL ? DAY)', [days]);
+    }
+  } catch (e) { console.error('[scheduler]', e.message); }
+}
+
+async function main() {
+  try { await db.query('SELECT 1 FROM settings LIMIT 1'); }
+  catch (e) {
+    console.error('[startup] database not ready: ' + e.message + '\nRun: npm run db:init && npm run db:seed');
+    process.exit(1);
+  }
+  const added = await require('./migrate').migrate(db.query, config.db.database);
+  if (added.length) console.log('[db] migrated: ' + added.join(', '));
+  server.listen(config.port, config.host, function () { console.log('[api] ' + require('./brand').short + ' API listening on http://' + config.host + ':' + config.port); });
+  await engine.start();
+  setInterval(scheduler, 60000);
+}
+
+process.on('unhandledRejection', function (e) { console.error('[unhandled]', e); });
+let stopping = false;
+function shutdown() {
+  if (stopping) return; stopping = true;
+  console.log('[api] shutting down'); server.close(); db.pool.end();
+  // Close field-bus / broker / OPC UA sessions, but never wait more than 2 s for them.
+  const done = function () { process.exit(0); };
+  setTimeout(done, 2000).unref();
+  require('./cps/adapters').closeAll(engine.adapters).then(done, done);
+}
+process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
+// When started by the desktop app (IPC channel), it asks for a clean shutdown; Windows has no SIGTERM.
+if (process.send) process.on('message', function (m) { if (m === 'shutdown') shutdown(); });
+process.on('disconnect', function () { if (process.env.GHN_DESKTOP === '1') shutdown(); });
+
+main();

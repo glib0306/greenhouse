@@ -1,0 +1,477 @@
+'use strict';
+/**
+ * GreenHouse CPS engine (supervisory layer).
+ *
+ * IMPORTANT: this engine is SUPERVISORY. Critical climate, irrigation and safety control must run
+ * locally on PLCs / edge controllers (see firmware/ and docs/). If this server stops, field
+ * controllers keep their last safe behaviour. Nothing here is a certified safety function.
+ *
+ * Each tick: poll devices -> validate -> store -> evaluate alarms -> automatic control (auto mode)
+ * -> irrigation scheduling & protections -> resource accounting -> publish live state.
+ */
+const db = require('../db');
+const config = require('../config');
+const sse = require('../lib/sse');
+const { GreenhouseSim, VALID_RANGE } = require('./simModel');
+const { createAdapters } = require('./adapters');
+
+const ACTUATOR_SUBTYPES = ['ventilation_fan', 'circulation_fan', 'heater', 'cooling_pad', 'roof_vent', 'side_window', 'shade_curtain', 'grow_light', 'dehumidifier', 'co2_doser', 'irrigation_pump', 'fertigation_pump', 'valve'];
+const REVERSE = { on: 'off', off: 'on', open: 'close', close: 'open' };
+const HISTORY_EVERY_MS = 60000;
+const FAILS_BEFORE_OFFLINE = 3;
+
+const state = {
+  started: false, lastTick: null, tickCount: 0,
+  greenhouses: {}, devices: {}, sims: {},
+  env: {},            // ghId -> { metric: {value, unit, quality, source, at} }
+  fails: {},          // deviceId -> consecutive failures
+  lastHistory: 0, lastMinute: 0,
+  runWater: {},       // runId -> liters accumulated
+  noFlowSince: {},    // runId -> ms
+  outdoor: null,
+  byType: {},         // 'ghId:subtype' -> [device]  (rebuilt with the topology)
+  openAlarms: new Map(), // alarm_key -> last value written (reloaded every tick; avoids per-tick no-op UPDATEs)
+  inflight: {},       // deviceId -> true while a field read is outstanding
+  tickMs: null, tickQueries: null
+};
+const sims = state.sims;
+const adapters = createAdapters(function (ghId) { return sims[ghId]; });
+
+function levelOf(stateStr) {
+  if (stateStr === null || stateStr === undefined) return 0;
+  const s = String(stateStr).toLowerCase();
+  if (s === 'on' || s === 'open' || s === 'running') return 1;
+  if (s === 'off' || s === 'close' || s === 'closed') return 0;
+  const n = parseFloat(s); return isFinite(n) ? Math.max(0, Math.min(1, n / 100)) : 0;
+}
+
+async function loadSettings() {
+  const row = await db.one("SELECT svalue FROM settings WHERE skey='sim.outdoor'");
+  state.outdoor = row ? JSON.parse(row.svalue) : { mean: 8.5, amplitude: 16, coldest_doy: 15, diurnal: 5, humidity: 65, daylen_amp: 2.7, lux_winter: 35000, lux_summer: 85000, snow: true };
+}
+
+async function refreshTopology() {
+  const ghs = await db.query('SELECT g.*, cp.temp_min, cp.temp_max, cp.hum_min, cp.hum_max, cp.co2_min, cp.co2_max, cp.light_min, cp.light_max, cp.frost_protect_temp FROM greenhouses g LEFT JOIN climate_profiles cp ON cp.id=g.climate_profile_id');
+  const gmap = {};
+  ghs.forEach(function (g) { gmap[g.id] = g; if (!sims[g.id]) sims[g.id] = new GreenhouseSim(g, state.outdoor); sims[g.id].outdoor = state.outdoor; });
+  state.greenhouses = gmap;
+  const devs = await db.query('SELECT id, code, name, device_type, subtype, greenhouse_id, zone_id, protocol, address, ip_address, register_map, status, state, last_seen_at, is_critical FROM devices');
+  const dmap = {}; const byType = {};
+  devs.forEach(function (d) { dmap[d.id] = d; (byType[d.greenhouse_id + ':' + d.subtype] = byType[d.greenhouse_id + ':' + d.subtype] || []).push(d); });
+  state.devices = dmap; state.byType = byType;
+}
+
+async function loadOpenAlarms() {
+  const rows = await db.query("SELECT alarm_key, value FROM alarms WHERE status IN ('active','acknowledged')");
+  const m = new Map(); rows.forEach(function (r) { m.set(r.alarm_key, r.value); });
+  state.openAlarms = m;
+}
+
+function actuatorLevels(ghId) {
+  const act = {};
+  Object.keys(state.devices).forEach(function (id) {
+    const d = state.devices[id];
+    if (d.greenhouse_id !== ghId || ACTUATOR_SUBTYPES.indexOf(d.subtype) < 0 || d.status !== 'online') return;
+    act[d.subtype] = Math.max(act[d.subtype] || 0, levelOf(d.state));
+  });
+  return act;
+}
+
+async function logEvent(ghId, deviceId, category, severity, en, zh) {
+  await db.query('INSERT INTO events (greenhouse_id, device_id, category, severity, message_en, message_zh) VALUES (?,?,?,?,?,?)', [ghId || null, deviceId || null, category, severity, en, zh || null]);
+  sse.publish('event', { greenhouse_id: ghId, category: category, severity: severity, message_en: en, message_zh: zh });
+}
+
+/**
+ * Open alarms are mirrored in state.openAlarms (reloaded every tick), so a persisting condition costs no query
+ * unless its value changes, and clearing a key that is not open costs nothing. If the cache is stale (an alarm
+ * was cleared through the API since the last reload), the UPDATE affects no row and a new alarm is raised.
+ */
+async function raiseAlarm(key, o) {
+  const value = o.value === undefined ? null : o.value;
+  if (state.openAlarms.has(key)) {
+    if (state.openAlarms.get(key) === value) return;
+    const u = await db.query("UPDATE alarms SET value=? WHERE alarm_key=? AND status IN ('active','acknowledged')", [value, key]);
+    if (u.affectedRows) { state.openAlarms.set(key, value); return; }
+  } else {
+    const existing = await db.one("SELECT id FROM alarms WHERE alarm_key=? AND status IN ('active','acknowledged')", [key]);
+    if (existing) { await db.query('UPDATE alarms SET value=? WHERE id=?', [value, existing.id]); state.openAlarms.set(key, value); return; }
+  }
+  const r = await db.query('INSERT INTO alarms (rule_id, alarm_key, greenhouse_id, device_id, level, metric, value, message_en, message_zh, status, raised_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
+    [o.rule_id || null, key, o.greenhouse_id || null, o.device_id || null, o.level, o.metric || null, value, o.message_en, o.message_zh || null, 'active', db.now()]);
+  state.openAlarms.set(key, value);
+  sse.publish('alarm', { id: r.insertId, level: o.level, message_en: o.message_en, message_zh: o.message_zh, greenhouse_id: o.greenhouse_id });
+}
+async function clearAlarm(key, ghId, en, zh) {
+  if (!state.openAlarms.has(key)) return;
+  state.openAlarms.delete(key);
+  const r = await db.query("UPDATE alarms SET status='cleared', cleared_at=? WHERE alarm_key=? AND status IN ('active','acknowledged')", [db.now(), key]);
+  if (r.affectedRows && en) await logEvent(ghId, null, 'alarm', 'success', en, zh);
+  if (r.affectedRows) sse.publish('alarm', { cleared: key });
+}
+
+/**
+ * Write buffer for one poll pass: current values, history rows and last-seen device ids are collected and
+ * written with three statements instead of 2-3 per reading. Reads that finish after the pass was flushed
+ * (slow field devices) and HTTP ingest write immediately.
+ */
+function newBatch() { return { latest: [], hist: [], seen: [], flushed: false }; }
+function rowsSql(n, cols) { const one = '(' + new Array(cols + 1).join('?,').slice(0, -1) + ')'; return new Array(n + 1).join(one + ',').slice(0, -1); }
+const CHUNK = 400; // rows per statement, well below max_allowed_packet
+async function insertRows(prefix, suffix, rows, cols) {
+  for (let i = 0; i < rows.length; i += CHUNK) {
+    const part = rows.slice(i, i + CHUNK);
+    await db.query(prefix + rowsSql(part.length, cols) + suffix, [].concat.apply([], part));
+  }
+}
+async function flushBatch(b) {
+  b.flushed = true;
+  const at = db.now();
+  if (b.latest.length) await insertRows('INSERT INTO sensor_latest (device_id, metric, greenhouse_id, value, unit, quality, source, recorded_at) VALUES ', ' ON DUPLICATE KEY UPDATE value=VALUES(value), unit=VALUES(unit), quality=VALUES(quality), source=VALUES(source), recorded_at=VALUES(recorded_at), greenhouse_id=VALUES(greenhouse_id)', b.latest, 8);
+  if (b.hist.length) await insertRows('INSERT INTO sensor_readings (device_id, greenhouse_id, metric, value, unit, quality, source, recorded_at) VALUES ', '', b.hist, 8);
+  if (b.seen.length) await db.query("UPDATE devices SET last_seen_at=?, status=IF(status='maintenance','maintenance','online') WHERE id IN (" + b.seen.map(function () { return '?'; }).join(',') + ')', [at].concat(b.seen));
+}
+
+/** Validate & persist readings for a device (used by polling and by HTTP ingest). */
+async function acceptReadings(d, readings, source, history, batch) {
+  const b = newBatch();
+  const at = db.now();
+  for (const rd of readings) {
+    if (typeof rd.value !== 'number' || !isFinite(rd.value)) continue;
+    const range = VALID_RANGE[rd.metric];
+    const quality = range && (rd.value < range[0] || rd.value > range[1]) ? 'bad' : 'good';
+    const value = Math.round(rd.value * 1000) / 1000;
+    b.latest.push([d.id, rd.metric, d.greenhouse_id, value, rd.unit, quality, source, at]);
+    if (history) b.hist.push([d.id, d.greenhouse_id, rd.metric, value, rd.unit, quality, source, at]);
+    if (quality === 'bad') await raiseAlarm('quality:' + d.id + ':' + rd.metric, { greenhouse_id: d.greenhouse_id, device_id: d.id, level: 'minor', metric: rd.metric, value: value, message_en: d.code + ': implausible ' + rd.metric + ' reading (' + value + ')', message_zh: d.code + '：' + rd.metric + ' 读数异常 (' + value + ')' });
+    else await clearAlarm('quality:' + d.id + ':' + rd.metric);
+  }
+  b.seen.push(d.id);
+  // Decide only now (after the awaits above) whether the poll pass is still collecting.
+  if (batch && !batch.flushed) { Array.prototype.push.apply(batch.latest, b.latest); Array.prototype.push.apply(batch.hist, b.hist); batch.seen.push(d.id); }
+  else await flushBatch(b);
+}
+
+async function markDeviceOk(d) {
+  state.fails[d.id] = 0;
+  if (d.status === 'offline' || d.status === 'fault') {
+    await db.query("UPDATE devices SET status='online', last_seen_at=? WHERE id=?", [db.now(), d.id]);
+    d.status = 'online';
+    await clearAlarm('comm:' + d.id, d.greenhouse_id, d.code + ': communication restored', d.code + '：通信已恢复');
+  }
+}
+async function markDeviceFail(d, err) {
+  state.fails[d.id] = (state.fails[d.id] || 0) + 1;
+  if (state.fails[d.id] === FAILS_BEFORE_OFFLINE && d.status !== 'offline') {
+    await db.query("UPDATE devices SET status='offline' WHERE id=?", [d.id]);
+    d.status = 'offline';
+    await db.query('DELETE FROM sensor_latest WHERE device_id=?', [d.id]); // never present stale data as live
+    await raiseAlarm('comm:' + d.id, { greenhouse_id: d.greenhouse_id, device_id: d.id, level: d.is_critical ? 'critical' : 'major', message_en: d.code + ' (' + d.name + '): communication lost - ' + err.message, message_zh: d.code + '（' + d.name + '）：通信中断' });
+    await logEvent(d.greenhouse_id, d.id, 'device', 'warning', d.code + ' went offline', d.code + ' 离线');
+  }
+}
+
+const FIELD_READ_DEADLINE_MS = 8000;
+function withDeadline(p, ms) {
+  let timer;
+  return Promise.race([p, new Promise(function (res, rej) { timer = setTimeout(function () { rej(new Error('no answer within ' + ms / 1000 + ' s')); }, ms); })])
+    .then(function (v) { clearTimeout(timer); return v; }, function (e) { clearTimeout(timer); throw e; });
+}
+
+async function pollOne(d, history, batch) {
+  const adapter = adapters[d.protocol];
+  try {
+    if (d.protocol === 'simulated' && !config.simulator) throw new Error('simulator disabled (GHN_SIMULATOR=off)');
+    const readings = d.protocol === 'simulated' ? await adapter.read(d) : await withDeadline(adapter.read(d), FIELD_READ_DEADLINE_MS);
+    await markDeviceOk(d);
+    if (readings && readings.length) await acceptReadings(d, readings, d.protocol === 'simulated' ? 'simulated' : 'measured', history, batch);
+    else if (d.protocol === 'simulated') { if (batch && !batch.flushed) batch.seen.push(d.id); else await db.query('UPDATE devices SET last_seen_at=? WHERE id=?', [db.now(), d.id]); }
+  } catch (e) { await markDeviceFail(d, e instanceof Error ? e : new Error(String((e && e.message) || e))); }
+}
+
+/**
+ * How long a tick waits for field reads before it aggregates and evaluates rules. Responsive devices answer
+ * well within it, so their values are used in the same tick; a slow or unreachable device keeps running in the
+ * background (bounded by FIELD_READ_DEADLINE_MS), writes its result when it arrives and is not polled again
+ * while its read is outstanding. One dead PLC therefore no longer stretches the supervisory cycle.
+ */
+const FIELD_GRACE_MS = 1500;
+
+/**
+ * Simulated devices are read in sequence (instant). Field devices (Modbus, MQTT, OPC UA) are read concurrently
+ * with a deadline; RS485 buses queue their own requests.
+ */
+async function pollDevices(history) {
+  const batch = newBatch();
+  const field = [];
+  for (const k of Object.keys(state.devices)) {
+    const d = state.devices[k];
+    if (d.status === 'maintenance' || !adapters[d.protocol]) continue;
+    if (d.protocol === 'http') { // push devices: offline after 60 s of silence
+      if (d.status === 'online' && d.last_seen_at && Date.now() - new Date(String(d.last_seen_at).replace(' ', 'T')).getTime() > 60000) { state.fails[d.id] = FAILS_BEFORE_OFFLINE - 1; await markDeviceFail(d, new Error('no data for 60 s')); }
+      continue;
+    }
+    if (d.protocol === 'simulated') { await pollOne(d, history, batch); continue; }
+    if (state.inflight[d.id]) continue; // previous read still outstanding
+    state.inflight[d.id] = true;
+    field.push(pollOne(d, history, batch).then(function () { delete state.inflight[d.id]; }, function () { delete state.inflight[d.id]; }));
+  }
+  if (field.length) {
+    let timer;
+    await Promise.race([Promise.all(field), new Promise(function (r) { timer = setTimeout(r, FIELD_GRACE_MS); })]);
+    clearTimeout(timer);
+  }
+  await flushBatch(batch);
+}
+
+async function aggregateEnv() {
+  const rows = await db.query("SELECT sl.greenhouse_id, sl.metric, AVG(sl.value) AS value, MAX(sl.unit) AS unit, MIN(sl.source) AS source, MAX(sl.recorded_at) AS at, COUNT(*) AS n FROM sensor_latest sl JOIN devices d ON d.id=sl.device_id WHERE sl.quality='good' AND d.status='online' AND sl.recorded_at > DATE_SUB(NOW(), INTERVAL 2 MINUTE) GROUP BY sl.greenhouse_id, sl.metric");
+  const env = {};
+  rows.forEach(function (r) { (env[r.greenhouse_id] = env[r.greenhouse_id] || {})[r.metric] = { value: Math.round(r.value * 100) / 100, unit: r.unit, source: r.source, at: r.at, sensors: r.n }; });
+  state.env = env;
+}
+
+async function evaluateAlarmRules() {
+  const rules = await db.query('SELECT * FROM alarm_rules WHERE enabled=1');
+  for (const r of rules) {
+    const ghIds = r.greenhouse_id ? [r.greenhouse_id] : Object.keys(state.greenhouses).map(Number);
+    for (const gid of ghIds) {
+      const m = state.env[gid] && state.env[gid][r.metric];
+      const key = 'rule:' + r.id + ':gh:' + gid;
+      const gh = state.greenhouses[gid];
+      if (!m) continue; // no valid data -> handled by communication alarms, never guessed
+      const hit = r.operator === '>' ? m.value > r.threshold : m.value < r.threshold;
+      if (hit) await raiseAlarm(key, { rule_id: r.id, greenhouse_id: gid, level: r.level, metric: r.metric, value: m.value, message_en: (gh ? gh.code + ': ' : '') + r.message_en + ' (' + m.value + ' ' + m.unit + ')', message_zh: (gh ? gh.code + '：' : '') + (r.message_zh || r.message_en) + '（' + m.value + ' ' + m.unit + '）' });
+      else {
+        const band = Math.abs(r.threshold) * 0.02;
+        const clear = r.operator === '>' ? m.value < r.threshold - band : m.value > r.threshold + band;
+        if (clear) await clearAlarm(key, gid, (gh ? gh.code + ' - ' : '') + 'Alarm cleared (' + r.metric + ')', (gh ? gh.code + ' - ' : '') + '报警已清除（' + r.metric + '）');
+      }
+    }
+  }
+}
+
+function devicesOf(ghId, subtype, zoneId) {
+  const list = state.byType[ghId + ':' + subtype] || [];
+  return zoneId === undefined ? list.slice() : list.filter(function (d) { return d.zone_id === zoneId; });
+}
+
+/**
+ * Issue a command to an actuator with authorization, mode checks and interlocks.
+ * origin: manual | auto | schedule | safety. Returns the device_commands row id.
+ */
+async function issueCommand(o) {
+  const d = state.devices[o.deviceId] || await db.one('SELECT * FROM devices WHERE id=?', [o.deviceId]);
+  if (!d) throw Object.assign(new Error('Device not found'), { status: 404 });
+  const reject = async function (reason) {
+    await db.query('INSERT INTO device_commands (device_id, command, value, origin, requested_by, status, reason, completed_at) VALUES (?,?,?,?,?,?,?,?)', [d.id, o.command, o.value || null, o.origin, o.userId || null, 'rejected', reason, db.now()]);
+    const e = new Error(reason); e.status = 409; e.code = 'command_rejected'; throw e;
+  };
+  if (ACTUATOR_SUBTYPES.indexOf(d.subtype) < 0) await reject('Device is not a controllable actuator');
+  if (d.status !== 'online') await reject('Device is ' + d.status + '; command not sent');
+  const gh = state.greenhouses[d.greenhouse_id];
+  if (o.origin === 'manual' && gh && gh.control_mode === 'auto' && ['irrigation_pump', 'fertigation_pump', 'valve'].indexOf(d.subtype) < 0) await reject('Greenhouse is in Automatic mode - switch to Manual or Maintenance mode for manual control');
+  if (o.origin === 'auto' && gh && gh.control_mode !== 'auto') await reject('Automatic control suspended (mode: ' + gh.control_mode + ')');
+  const turningOn = o.command === 'on' || o.command === 'open' || (o.command === 'set' && Number(o.value) > 0);
+  if (o.command === 'set' && (!isFinite(Number(o.value)) || Number(o.value) < 0 || Number(o.value) > 100)) await reject('Set value must be 0-100');
+  // Interlocks
+  if (turningOn && o.origin !== 'safety') {
+    if (d.subtype === 'heater' && devicesOf(d.greenhouse_id, 'cooling_pad').some(function (x) { return levelOf(x.state) > 0; })) await reject('Interlock: cooling pad is running - heater blocked');
+    if (d.subtype === 'cooling_pad' && devicesOf(d.greenhouse_id, 'heater').some(function (x) { return levelOf(x.state) > 0; })) await reject('Interlock: heater is running - cooling pad blocked');
+    if (d.subtype === 'irrigation_pump') {
+      const tank = state.env[d.greenhouse_id] && state.env[d.greenhouse_id].tank_level;
+      if (!tank) await reject('Interlock: no valid water-tank level reading - pump blocked (dry-run protection)');
+      if (tank.value < 10) await reject('Interlock: water tank below 10% - pump blocked (dry-run protection)');
+    }
+    if (d.subtype === 'fertigation_pump' && !devicesOf(d.greenhouse_id, 'irrigation_pump').some(function (x) { return levelOf(x.state) > 0; })) await reject('Interlock: irrigation pump must be running before fertigation');
+  }
+  const newState = o.command === 'set' ? String(Number(o.value)) : (o.command === 'open' ? 'open' : o.command === 'close' ? 'closed' : o.command);
+  const ins = await db.query('INSERT INTO device_commands (device_id, command, value, origin, requested_by, status, reason) VALUES (?,?,?,?,?,?,?)', [d.id, o.command, o.value || null, o.origin, o.userId || null, 'sent', o.reason || null]);
+  try {
+    const adapter = adapters[d.protocol];
+    if (!adapter) throw new Error('no adapter for protocol ' + d.protocol);
+    await withDeadline(adapter.write(d, o.command, o.value), FIELD_READ_DEADLINE_MS);
+  } catch (raw) {
+    const e = raw instanceof Error ? raw : new Error(String((raw && raw.message) || raw));
+    await db.query("UPDATE device_commands SET status='failed', reason=?, completed_at=? WHERE id=?", [e.message.slice(0, 250), db.now(), ins.insertId]);
+    const err = new Error('Command failed: ' + e.message); err.status = 502; throw err;
+  }
+  await db.query("UPDATE device_commands SET status='acknowledged', completed_at=? WHERE id=?", [db.now(), ins.insertId]);
+  await db.query('UPDATE devices SET state=? WHERE id=?', [newState, d.id]);
+  if (state.devices[d.id]) state.devices[d.id].state = newState;
+  sse.publish('device', { id: d.id, state: newState });
+  if (o.origin !== 'auto') await logEvent(d.greenhouse_id, d.id, 'control', 'info', d.code + ' ' + o.command + (o.value ? ' ' + o.value : '') + ' (' + o.origin + ')', d.code + ' ' + o.command + (o.value ? ' ' + o.value : '') + '（' + o.origin + '）');
+  return ins.insertId;
+}
+
+async function runAutomation() {
+  const rules = await db.query('SELECT * FROM automation_rules WHERE enabled=1 ORDER BY priority, id');
+  // Group rules by (greenhouse, actuator type): any active rule wins; the actuator is released
+  // only when every rule driving it is released (outside its hysteresis band).
+  const groups = {};
+  for (const r of rules) {
+    const gh = state.greenhouses[r.greenhouse_id];
+    if (!gh || gh.control_mode !== 'auto') continue;
+    const m = state.env[r.greenhouse_id] && state.env[r.greenhouse_id][r.metric];
+    const g = groups[r.greenhouse_id + ':' + r.target_subtype] = groups[r.greenhouse_id + ':' + r.target_subtype] || { active: null, allReleased: true, rule: r };
+    if (!m) { g.allReleased = false; continue; } // no valid measurement -> keep current state (field controller owns fallback)
+    const active = r.operator === '>' ? m.value > r.threshold : m.value < r.threshold;
+    const released = r.operator === '>' ? m.value < r.threshold - r.hysteresis : m.value > r.threshold + r.hysteresis;
+    if (active && !g.active) g.active = r;
+    if (!released) g.allReleased = false;
+  }
+  for (const key of Object.keys(groups)) {
+    const g = groups[key];
+    if (!g.active && !g.allReleased) continue;
+    const r = g.active || g.rule; const active = !!g.active;
+    const cmd = active ? r.command : (r.command === 'set' ? 'set' : REVERSE[r.command]);
+    const val = r.command === 'set' ? (active ? r.command_value : '0') : null;
+    const target = cmd === 'set' ? String(Number(val)) : (cmd === 'open' ? 'open' : cmd === 'close' ? 'closed' : cmd);
+    for (const d of devicesOf(r.greenhouse_id, r.target_subtype)) {
+      if (d.status !== 'online' || String(d.state) === target) continue;
+      try { await issueCommand({ deviceId: d.id, command: cmd, value: val, origin: 'auto', reason: 'Rule #' + r.id + ': ' + r.name }); }
+      catch (e) { /* rejection is recorded in device_commands */ }
+    }
+  }
+}
+
+// ---------------- Irrigation ----------------
+function hhmm(now) { return String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0') + ':' + String(now.getSeconds()).padStart(2, '0'); }
+
+async function startRun(run) {
+  const pumps = devicesOf(run.greenhouse_id, 'irrigation_pump');
+  const valves = devicesOf(run.greenhouse_id, 'valve', run.zone_id);
+  if (!pumps.length || !valves.length) throw new Error('Zone has no registered pump/valve');
+  for (const v of valves) await issueCommand({ deviceId: v.id, command: 'open', origin: 'schedule', reason: 'Irrigation run #' + run.id });
+  for (const p of pumps) if (levelOf(p.state) === 0) await issueCommand({ deviceId: p.id, command: 'on', origin: 'schedule', reason: 'Irrigation run #' + run.id });
+  if (Number(run.nutrient_a_l) > 0 || Number(run.nutrient_b_l) > 0) for (const f of devicesOf(run.greenhouse_id, 'fertigation_pump')) await issueCommand({ deviceId: f.id, command: 'on', origin: 'schedule', reason: 'Fertigation run #' + run.id });
+}
+async function stopRun(run, status, reason) {
+  const others = await db.query("SELECT id FROM irrigation_runs WHERE greenhouse_id=? AND status='running' AND id<>?", [run.greenhouse_id, run.id]);
+  for (const v of devicesOf(run.greenhouse_id, 'valve', run.zone_id)) if (levelOf(v.state) > 0) await issueCommand({ deviceId: v.id, command: 'close', origin: status === 'aborted' ? 'safety' : 'schedule', reason: 'Run #' + run.id + ' ' + status }).catch(function () {});
+  if (!others.length) {
+    for (const f of devicesOf(run.greenhouse_id, 'fertigation_pump')) if (levelOf(f.state) > 0) await issueCommand({ deviceId: f.id, command: 'off', origin: 'safety', reason: 'Run #' + run.id + ' ' + status }).catch(function () {});
+    for (const p of devicesOf(run.greenhouse_id, 'irrigation_pump')) if (levelOf(p.state) > 0) await issueCommand({ deviceId: p.id, command: 'off', origin: 'safety', reason: 'Run #' + run.id + ' ' + status }).catch(function () {});
+  }
+  const water = Math.round((state.runWater[run.id] || 0) * 10) / 10;
+  const frac = Math.min(1, water / Math.max(1, run.planned_duration_min * 20));
+  await db.query('UPDATE irrigation_runs SET status=?, ended_at=?, water_l=?, nutrient_a_l=?, nutrient_b_l=?, abort_reason=? WHERE id=?', [status, db.now(), water, Math.round(Number(run.plan_a || 0) * frac * 100) / 100, Math.round(Number(run.plan_b || 0) * frac * 100) / 100, reason || null, run.id]);
+  delete state.runWater[run.id]; delete state.noFlowSince[run.id];
+  const gh = state.greenhouses[run.greenhouse_id];
+  if (status === 'aborted') {
+    await raiseAlarm('irrigation:' + run.id, { greenhouse_id: run.greenhouse_id, level: 'major', message_en: (gh ? gh.code : '') + ': irrigation run aborted - ' + reason, message_zh: (gh ? gh.code : '') + '：灌溉中止 - ' + reason });
+  } else await logEvent(run.greenhouse_id, null, 'irrigation', 'success', (gh ? gh.code : '') + ': irrigation cycle completed (' + water + ' L)', (gh ? gh.code : '') + '：灌溉完成（' + water + ' L）');
+  sse.publish('irrigation', { id: run.id, status: status });
+}
+
+async function irrigationTick(dtSec) {
+  const now = new Date(); const today = db.today(); const t = hhmm(now);
+  // 1) Start due scheduled runs
+  const due = await db.query("SELECT p.* FROM irrigation_plans p JOIN greenhouses g ON g.id=p.greenhouse_id WHERE p.enabled=1 AND g.irrigation_mode IN ('auto','schedule') AND p.start_time <= ? AND ADDTIME(p.start_time, SEC_TO_TIME(p.duration_min*60)) > ? AND NOT EXISTS (SELECT 1 FROM irrigation_runs r WHERE r.plan_id=p.id AND r.run_date=?)", [t, t, today]);
+  for (const p of due) {
+    const ins = await db.query("INSERT INTO irrigation_runs (plan_id, greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, started_at, nutrient_a_l, nutrient_b_l, status, source) VALUES (?,?,?,?,?,?,?,?,?,'running',?)", [p.id, p.greenhouse_id, p.zone_id, today, 'schedule', p.duration_min, db.now(), 0, 0, 'simulated']);
+    const run = { id: ins.insertId, greenhouse_id: p.greenhouse_id, zone_id: p.zone_id, nutrient_a_l: p.nutrient_a_l, nutrient_b_l: p.nutrient_b_l, planned_duration_min: p.duration_min, plan_a: p.nutrient_a_l, plan_b: p.nutrient_b_l };
+    try { await startRun(run); await logEvent(p.greenhouse_id, null, 'irrigation', 'info', 'Irrigation started (plan #' + p.id + ')', '灌溉开始（计划 #' + p.id + '）'); }
+    catch (e) { await stopRun(run, 'aborted', e.message); }
+  }
+  // 2) Supervise running runs
+  const running = await db.query("SELECT r.*, p.nutrient_a_l AS plan_a, p.nutrient_b_l AS plan_b, TIMESTAMPDIFF(SECOND, r.started_at, NOW()) AS elapsed FROM irrigation_runs r LEFT JOIN irrigation_plans p ON p.id=r.plan_id WHERE r.status='running'");
+  for (const r of running) {
+    const env = state.env[r.greenhouse_id] || {};
+    const flow = env.water_flow ? env.water_flow.value : null;
+    if (flow !== null) state.runWater[r.id] = (state.runWater[r.id] || 0) + flow * dtSec / 60;
+    if (r.elapsed >= r.planned_duration_min * 60) { await stopRun(r, 'completed'); continue; }
+    if (r.elapsed >= r.planned_duration_min * 60 + 600) { await stopRun(r, 'aborted', 'Irrigation timeout'); continue; }
+    if (env.tank_level && env.tank_level.value < 10) { await stopRun(r, 'aborted', 'Water tank low - dry-run protection'); continue; }
+    if (env.irrigation_pressure && env.irrigation_pressure.value > 3.5) { await stopRun(r, 'aborted', 'Over-pressure (' + env.irrigation_pressure.value + ' bar)'); continue; }
+    if (!env.tank_level) { await stopRun(r, 'aborted', 'Tank level sensor unavailable'); continue; }
+    if (flow === null || flow < 1) {
+      state.noFlowSince[r.id] = state.noFlowSince[r.id] || Date.now();
+      if (Date.now() - state.noFlowSince[r.id] > 60000) { await stopRun(r, 'aborted', 'No flow detected for 60 s (pump/valve/sensor failure)'); continue; }
+    } else delete state.noFlowSince[r.id];
+  }
+  // 3) Leak detection: flow while nothing is irrigating
+  for (const gid of Object.keys(state.greenhouses)) {
+    const env = state.env[gid] || {};
+    const isRunning = running.some(function (r) { return String(r.greenhouse_id) === gid && r.status === 'running'; });
+    const key = 'leak:' + gid;
+    if (env.water_flow && env.water_flow.value > 1 && !isRunning) await raiseAlarm(key, { greenhouse_id: Number(gid), level: 'major', metric: 'water_flow', value: env.water_flow.value, message_en: state.greenhouses[gid].code + ': water flow with no active irrigation - possible leak', message_zh: state.greenhouses[gid].code + '：无灌溉时检测到水流 - 可能泄漏' });
+    else if (env.water_flow && env.water_flow.value <= 0.2) await clearAlarm(key);
+  }
+}
+
+/** Emergency stop for irrigation in a greenhouse: closes valves, stops pumps, aborts runs. Allowed in every mode. */
+async function emergencyStop(ghId, userId) {
+  const runs = await db.query("SELECT r.*, p.nutrient_a_l AS plan_a, p.nutrient_b_l AS plan_b FROM irrigation_runs r LEFT JOIN irrigation_plans p ON p.id=r.plan_id WHERE r.greenhouse_id=? AND r.status='running'", [ghId]);
+  for (const r of runs) await stopRun(r, 'aborted', 'Emergency stop by operator');
+  for (const st of ['fertigation_pump', 'irrigation_pump', 'valve']) for (const d of devicesOf(ghId, st)) if (d.status === 'online' && levelOf(d.state) > 0) await issueCommand({ deviceId: d.id, command: st === 'valve' ? 'close' : 'off', origin: 'safety', userId: userId, reason: 'Emergency stop' }).catch(function () {});
+  await logEvent(ghId, null, 'safety', 'warning', 'Irrigation emergency stop executed', '灌溉紧急停止已执行');
+}
+
+async function accountResources(dtSec) {
+  const date = db.today();
+  for (const gid of Object.keys(sims)) {
+    const s = sims[gid];
+    const hasSimDevices = Object.keys(state.devices).some(function (k) { const d = state.devices[k]; return String(d.greenhouse_id) === gid && d.protocol === 'simulated'; });
+    if (!hasSimDevices) continue;
+    const add = { energy_kwh: [s.energyKwh, 'kWh'], heating_kwh: [s.heatingKwh, 'kWh'], water_l: [s.waterL, 'L'], nutrient_l: [s.nutrientL, 'L'] };
+    for (const k of Object.keys(add)) if (add[k][0] > 0) await db.query("INSERT INTO resource_usage (greenhouse_id, usage_date, resource, amount, unit, source) VALUES (?,?,?,?,?,'simulated') ON DUPLICATE KEY UPDATE amount = amount + VALUES(amount)", [gid, date, k, add[k][0], add[k][1]]);
+    s.energyKwh = 0; s.heatingKwh = 0; s.waterL = 0; s.nutrientL = 0;
+  }
+  // operating hours for running actuators
+  await db.query("UPDATE devices SET operating_hours = operating_hours + ? WHERE status='online' AND (state IN ('on','open','running') OR (state REGEXP '^[0-9.]+$' AND state+0 > 0))", [dtSec / 3600]);
+}
+
+async function updateGreenhouseStatus() {
+  const rows = await db.query("SELECT greenhouse_id, MAX(CASE level WHEN 'critical' THEN 3 WHEN 'major' THEN 2 ELSE 1 END) AS sev FROM alarms WHERE status IN ('active','acknowledged') AND greenhouse_id IS NOT NULL GROUP BY greenhouse_id");
+  const sev = {}; rows.forEach(function (r) { sev[r.greenhouse_id] = r.sev; });
+  for (const gid of Object.keys(state.greenhouses)) {
+    const online = Object.keys(state.devices).some(function (k) { const d = state.devices[k]; return String(d.greenhouse_id) === gid && d.device_type === 'sensor' && d.status === 'online'; });
+    const st = !online ? 'offline' : sev[gid] >= 2 ? 'alarm' : sev[gid] === 1 ? 'warning' : 'normal';
+    if (state.greenhouses[gid].status !== st) { await db.query('UPDATE greenhouses SET status=? WHERE id=?', [st, gid]); state.greenhouses[gid].status = st; }
+  }
+}
+
+let lastTickAt = Date.now();
+let busy = false;
+async function tick() {
+  if (busy) return; busy = true;
+  const nowMs = Date.now(); const dt = Math.min(60, (nowMs - lastTickAt) / 1000); lastTickAt = nowMs;
+  try {
+    await refreshTopology();
+    await loadOpenAlarms();
+    const now = new Date();
+    Object.keys(sims).forEach(function (gid) { sims[gid].step(dt, actuatorLevels(Number(gid)), now); });
+    const history = nowMs - state.lastHistory >= HISTORY_EVERY_MS;
+    if (history) state.lastHistory = nowMs;
+    await pollDevices(history);
+    await aggregateEnv();
+    await evaluateAlarmRules();
+    await runAutomation();
+    await irrigationTick(dt);
+    if (nowMs - state.lastMinute >= 60000) { const span = state.lastMinute ? (nowMs - state.lastMinute) / 1000 : 60; state.lastMinute = nowMs; await accountResources(span); }
+    await updateGreenhouseStatus();
+    state.lastTick = db.now(); state.tickCount++; state.tickMs = Date.now() - nowMs;
+    sse.publish('tick', { at: state.lastTick, env: state.env, devices: Object.keys(state.devices).map(function (k) { const d = state.devices[k]; return { id: d.id, status: d.status, state: d.state }; }) });
+  } catch (e) {
+    console.error('[cps] tick failed:', e.message);
+  } finally { busy = false; }
+}
+
+async function start() {
+  if (state.started) return;
+  state.started = true;
+  await loadSettings();
+  await refreshTopology();
+  await loadOpenAlarms();
+  // Warm the simulation so the first readings are not cold-start artefacts
+  Object.keys(sims).forEach(function (gid) { for (let i = 0; i < 120; i++) sims[gid].step(30, actuatorLevels(Number(gid)), new Date(Date.now() - (120 - i) * 30000)); });
+  setInterval(tick, config.tickMs);
+  tick();
+  console.log('[cps] engine started, tick ' + config.tickMs + ' ms, simulator ' + (config.simulator ? 'on' : 'off'));
+}
+
+module.exports = {
+  start: start, tick: tick, state: state, issueCommand: issueCommand, emergencyStop: emergencyStop, acceptReadings: acceptReadings,
+  startRun: startRun, stopRun: stopRun, adapters: adapters, levelOf: levelOf, loadSettings: loadSettings, logEvent: logEvent, ACTUATOR_SUBTYPES: ACTUATOR_SUBTYPES
+};

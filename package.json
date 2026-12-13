@@ -1,0 +1,21 @@
+{
+  "name": "greenhouse-nexus",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Greenhouse IIMS - Greenhouse Intelligent Integrated Management System (MES + CPS, offline). Backend and frontend share this folder's node_modules.",
+  "engines": { "node": ">=12.22 <13" },
+  "scripts": {
+    "dev": "node scripts/dev.js",
+    "start": "node scripts/dev.js --prod",
+    "backend": "node backend/src/server.js",
+    "frontend": "next dev frontend -p 3100",
+    "build": "next build frontend",
+    "typecheck": "tsc -p frontend --noEmit",
+    "db:init": "node backend/scripts/init-db.js",
+    "db:seed": "node backend/scripts/seed.js",
+    "db:reset": "node backend/scripts/init-db.js --drop && node backend/scripts/seed.js",
+    "test": "node backend/scripts/smoke-test.js",
+    "test:adapters": "node backend/scripts/adapter-test.js",
+    "build:desktop": "node scripts/build-desktop.js"
+  }
+}

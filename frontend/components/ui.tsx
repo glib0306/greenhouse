@@ -1,0 +1,191 @@
+import React, { useContext, useEffect, useRef, useState } from 'react';
+import { Search, X, ChevronLeft, ChevronRight, AlertTriangle, CheckCircle2, Info, Loader2, Maximize2, Minimize2 } from 'lucide-react';
+import { useApp } from '../lib/app';
+import { ApiError } from '../lib/api';
+
+/** True inside a panel that is shown full screen. */
+const FullCtx = React.createContext(false);
+/**
+ * Height for a chart or 3D view: its normal height, or most of the screen when its panel is full screen.
+ * `share` divides the space when a panel shows several visuals stacked (e.g. 2 = half the screen each).
+ */
+export function useFullHeight(normal: number, share = 1) {
+  const full = useContext(FullCtx);
+  const [vh, setVh] = useState(typeof window === 'undefined' ? 900 : window.innerHeight);
+  useEffect(() => { if (!full) return; const f = () => setVh(window.innerHeight); f(); window.addEventListener('resize', f); return () => window.removeEventListener('resize', f); }, [full]);
+  return full ? Math.max(normal, Math.floor((vh - 150) / share)) : normal;
+}
+
+export function Panel(p: { title?: React.ReactNode; right?: React.ReactNode; children: React.ReactNode; style?: React.CSSProperties; className?: string; noFullscreen?: boolean }) {
+  const { L } = useApp();
+  const ref = useRef<HTMLElement>(null);
+  const [full, setFull] = useState(false);
+  useEffect(() => {
+    const f = () => setFull(!!ref.current && document.fullscreenElement === ref.current);
+    document.addEventListener('fullscreenchange', f);
+    return () => document.removeEventListener('fullscreenchange', f);
+  }, []);
+  const toggle = () => {
+    if (full) { document.exitFullscreen().catch(() => {}); return; }
+    if (ref.current && ref.current.requestFullscreen) ref.current.requestFullscreen().catch(() => {});
+  };
+  const fsBtn = p.noFullscreen ? null : (
+    <button type="button" className="act fs-btn" onClick={toggle} title={full ? L('Exit full screen (Esc)', '退出全屏 (Esc)') : L('Full screen', '全屏')} aria-label={full ? L('Exit full screen', '退出全屏') : L('Full screen', '全屏')}>
+      {full ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+    </button>
+  );
+  return (
+    <section ref={ref} className={'panel ' + (full ? 'is-full ' : '') + (p.className || '')} style={full ? undefined : p.style}>
+      {(p.title || p.right) ? <div className="panel-head"><h2 className="panel-title">{p.title}</h2><div className="spacer" />{p.right}{fsBtn}</div> : fsBtn && <div className="fs-float">{fsBtn}</div>}
+      <FullCtx.Provider value={full}><div className="panel-body">{p.children}</div></FullCtx.Provider>
+    </section>
+  );
+}
+
+export function Kpi(p: { icon: React.ReactNode; color: string; label: string; value: React.ReactNode; unit?: string; sub?: React.ReactNode; title?: string }) {
+  return (
+    <div className="kpi" title={p.title}>
+      <div className="ico" style={{ background: 'color-mix(in srgb, ' + p.color + ' 18%, transparent)', color: p.color, boxShadow: '0 0 18px color-mix(in srgb, ' + p.color + ' 25%, transparent)' }}>{p.icon}</div>
+      <div style={{ minWidth: 0 }}>
+        <div className="lbl">{p.label}</div>
+        <div className="val">{p.value}{p.unit && <small>{p.unit}</small>}</div>
+        {p.sub && <div className="sub">{p.sub}</div>}
+      </div>
+    </div>
+  );
+}
+
+export function Tabs(p: { tabs: { key: string; label: string }[]; value: string; onChange: (k: string) => void }) {
+  return <div className="tabs" role="tablist">{p.tabs.map((t) => <button key={t.key} role="tab" aria-selected={p.value === t.key} className={p.value === t.key ? 'on' : ''} onClick={() => p.onChange(t.key)}>{t.label}</button>)}</div>;
+}
+
+/** Status → reserved status colour + label (never colour alone: always text + dot). */
+const STATUS: Record<string, [string, string, string]> = {
+  online: ['good', 'Online', '在线'], offline: ['neutral', 'Offline', '离线'], fault: ['critical', 'Fault', '故障'], maintenance: ['warning', 'Maintenance', '维护中'],
+  normal: ['good', 'Normal', '正常'], warning: ['warning', 'Warning', '警告'], alarm: ['critical', 'Alarm', '报警'],
+  active: ['good', 'Active', '启用'], inactive: ['neutral', 'Inactive', '停用'],
+  planned: ['warning', 'Planned', '已计划'], in_progress: ['good', 'In Progress', '进行中'], completed: ['info', 'Completed', '已完成'], delayed: ['critical', 'Delayed', '延误'], cancelled: ['neutral', 'Cancelled', '已取消'],
+  pending: ['warning', 'Pending', '待开始'], on_hold: ['serious', 'On Hold', '暂停'],
+  passed: ['good', 'Passed', '合格'], failed: ['critical', 'Failed', '不合格'],
+  open: ['info', 'Open', '待处理'], closed: ['neutral', 'Closed', '已关闭'],
+  low_stock: ['critical', 'Low Stock', '库存不足'], expiring: ['warning', 'Expiring', '即将过期'],
+  critical: ['critical', 'Critical', '严重'], major: ['serious', 'Major', '重要'], minor: ['warning', 'Minor', '次要'],
+  acknowledged: ['info', 'Acknowledged', '已确认'], cleared: ['good', 'Cleared', '已清除'],
+  running: ['good', 'Running', '运行中'], scheduled: ['info', 'Scheduled', '已排程'], aborted: ['critical', 'Aborted', '已中止'],
+  high: ['critical', 'High', '高'], medium: ['warning', 'Medium', '中'], low: ['neutral', 'Low', '低'],
+  ok: ['good', 'OK', '正常'], unverified: ['warning', 'Unverified', '未校验'], sent: ['info', 'Sent', '已发送'], rejected: ['critical', 'Rejected', '已拒绝'],
+  draft: ['neutral', 'Draft', '草稿'], confirmed: ['info', 'Confirmed', '已确认'], delivered: ['warning', 'Delivered', '已交货'], invoiced: ['good', 'Invoiced', '已开票'],
+  ordered: ['info', 'Ordered', '已下单'], partial: ['warning', 'Partial', '部分'], received: ['good', 'Received', '已收货'], paid: ['good', 'Paid', '已付清'], approved: ['info', 'Approved', '已审批'], overdue: ['critical', 'Overdue', '逾期'],
+  present: ['good', 'Present', '出勤'], absent: ['critical', 'Absent', '缺勤'], leave: ['info', 'Leave', '请假'], sick: ['warning', 'Sick', '病假']
+};
+export function Pill({ status, label }: { status: string; label?: string }) {
+  const { lang } = useApp();
+  const s = STATUS[status] || ['neutral', status, status];
+  return <span className={'pill ' + s[0]}><span className="dot" />{label || (lang === 'zh' ? s[2] : s[1])}</span>;
+}
+export function statusLabel(status: string, lang: string) { const s = STATUS[status]; return s ? (lang === 'zh' ? s[2] : s[1]) : status; }
+
+/** Marks where a value came from: simulator, field measurement or derived calculation. */
+export function Src({ source }: { source?: string | null }) {
+  const { L } = useApp();
+  if (!source) return null;
+  if (String(source).indexOf('simulated') >= 0) return <span className="src sim" title={L('Value produced by the simulator, not a field measurement', '模拟器生成的数值，非现场实测')}>SIM</span>;
+  if (source === 'derived') return <span className="src derived" title={L('Calculated from measured values', '由测量值计算得出')}>CALC</span>;
+  return <span className="src meas" title={L('Field measurement', '现场实测')}>LIVE</span>;
+}
+
+export function Btn(p: React.ButtonHTMLAttributes<HTMLButtonElement> & { kind?: 'primary' | 'accent' | 'danger' | 'default'; size?: 'sm'; icon?: React.ReactNode; busy?: boolean }) {
+  const { kind, size, icon, busy, className, children, ...rest } = p;
+  return <button {...rest} disabled={rest.disabled || busy} className={'btn ' + (kind && kind !== 'default' ? kind : '') + (size ? ' ' + size : '') + ' ' + (className || '')}>{busy ? <Loader2 size={15} className="spin" /> : icon}{children}</button>;
+}
+
+export function SearchBox({ value, onChange, placeholder }: { value: string; onChange: (v: string) => void; placeholder: string }) {
+  const [v, setV] = useState(value);
+  useEffect(() => setV(value), [value]);
+  useEffect(() => { const t = setTimeout(() => { if (v !== value) onChange(v); }, 300); return () => clearTimeout(t); }, [v]);
+  return <div className="search"><Search size={15} /><input className="input" value={v} placeholder={placeholder} onChange={(e) => setV(e.target.value)} aria-label={placeholder} />{v && <button className="act" style={{ position: 'absolute', right: 2 }} onClick={() => { setV(''); onChange(''); }} aria-label="clear"><X size={14} /></button>}</div>;
+}
+
+export function Select(p: { value: any; onChange: (v: string) => void; options: { value: any; label: string }[]; style?: React.CSSProperties; ariaLabel?: string }) {
+  return <select className="input" value={p.value === null || p.value === undefined ? '' : p.value} onChange={(e) => p.onChange(e.target.value)} style={p.style} aria-label={p.ariaLabel}>{p.options.map((o) => <option key={String(o.value)} value={o.value}>{o.label}</option>)}</select>;
+}
+
+export function Toggle({ on, onChange, disabled, label }: { on: boolean; onChange: (v: boolean) => void; disabled?: boolean; label?: string }) {
+  return <button type="button" className={'toggle' + (on ? ' on' : '')} onClick={() => onChange(!on)} disabled={disabled} role="switch" aria-checked={on} aria-label={label} />;
+}
+
+export function Modal(p: { title: React.ReactNode; onClose: () => void; children: React.ReactNode; footer?: React.ReactNode; wide?: boolean }) {
+  useEffect(() => { const k = (e: KeyboardEvent) => { if (e.key === 'Escape') p.onClose(); }; window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k); }, [p.onClose]);
+  return (
+    <div className="modal-back" onMouseDown={(e) => { if (e.target === e.currentTarget) p.onClose(); }}>
+      <div className={'modal' + (p.wide ? ' wide' : '')} role="dialog" aria-modal="true">
+        <div className="modal-head"><h3>{p.title}</h3><div className="spacer" /><button className="act" onClick={p.onClose} aria-label="close"><X size={18} /></button></div>
+        <div className="modal-body">{p.children}</div>
+        {p.footer && <div className="modal-foot">{p.footer}</div>}
+      </div>
+    </div>
+  );
+}
+
+export function Confirm(p: { title: string; message: React.ReactNode; onConfirm: () => Promise<any> | void; onClose: () => void; danger?: boolean; confirmLabel?: string }) {
+  const { L, toast } = useApp(); const [busy, setBusy] = useState(false);
+  return <Modal title={p.title} onClose={p.onClose} footer={<><Btn onClick={p.onClose}>{L('Cancel', '取消')}</Btn><Btn kind={p.danger ? 'danger' : 'primary'} busy={busy} onClick={async () => { setBusy(true); try { await p.onConfirm(); p.onClose(); } catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); } }}>{p.confirmLabel || L('Confirm', '确认')}</Btn></>}>{p.message}</Modal>;
+}
+
+export function Empty({ children }: { children?: React.ReactNode }) { const { L } = useApp(); return <div className="empty"><Info size={20} />{children || L('No data', '暂无数据')}</div>; }
+export function Loading() { const { L } = useApp(); return <div className="empty"><Loader2 size={20} className="spin" />{L('Loading…', '加载中…')}</div>; }
+export function ErrorBox({ error, onRetry }: { error: ApiError | Error | null; onRetry?: () => void }) {
+  const { L } = useApp();
+  if (!error) return null;
+  return <div className="empty" style={{ color: 'var(--critical)' }}><AlertTriangle size={20} />{error.message}{onRetry && <Btn size="sm" onClick={onRetry}>{L('Retry', '重试')}</Btn>}</div>;
+}
+/** Renders loading / error / content for a useApi result. */
+export function Async<T>({ q, children }: { q: { data: T | null; error: any; loading: boolean; reload: () => void }; children: (d: T) => React.ReactNode }) {
+  if (q.error && !q.data) return <ErrorBox error={q.error} onRetry={() => q.reload()} />;
+  if (!q.data) return <Loading />;
+  return <>{children(q.data)}</>;
+}
+
+export type Column<T> = { key: string; label: React.ReactNode; render?: (r: T) => React.ReactNode; num?: boolean; width?: number | string };
+export function Table<T extends { id?: any }>(p: { columns: Column<T>[]; rows: T[]; onRowClick?: (r: T) => void; selectedId?: any; empty?: React.ReactNode; rowKey?: (r: T, i: number) => any }) {
+  if (!p.rows.length) return <Empty>{p.empty}</Empty>;
+  return (
+    <div className="table-wrap">
+      <table className="tbl">
+        <thead><tr>{p.columns.map((c) => <th key={c.key} className={c.num ? 'num' : ''} style={{ width: c.width }}>{c.label}</th>)}</tr></thead>
+        <tbody>{p.rows.map((r, i) => <tr key={p.rowKey ? p.rowKey(r, i) : (r.id !== undefined ? r.id : i)} className={p.selectedId !== undefined && r.id === p.selectedId ? 'sel' : ''} onClick={p.onRowClick ? () => p.onRowClick!(r) : undefined} style={p.onRowClick ? { cursor: 'pointer' } : undefined}>{p.columns.map((c) => <td key={c.key} className={c.num ? 'num' : ''}>{c.render ? c.render(r) : (r as any)[c.key] === null || (r as any)[c.key] === undefined ? '—' : String((r as any)[c.key])}</td>)}</tr>)}</tbody>
+      </table>
+    </div>
+  );
+}
+
+export function Pager(p: { page: number; pageSize: number; total: number; onPage: (n: number) => void; onPageSize?: (n: number) => void }) {
+  const { L } = useApp();
+  const pages = Math.max(1, Math.ceil(p.total / p.pageSize));
+  const list: (number | string)[] = [];
+  for (let i = 1; i <= pages; i++) { if (i === 1 || i === pages || Math.abs(i - p.page) <= 2) list.push(i); else if (list[list.length - 1] !== '…') list.push('…'); }
+  return (
+    <div className="pager">
+      <span className="dim">{L('Total', '共')} {p.total} {L('records', '条')}</span><div className="spacer" />
+      <button disabled={p.page <= 1} onClick={() => p.onPage(p.page - 1)} aria-label="previous"><ChevronLeft size={15} /></button>
+      {list.map((n, i) => typeof n === 'number' ? <button key={i} className={n === p.page ? 'on' : ''} onClick={() => p.onPage(n)}>{n}</button> : <span key={i} className="muted">…</span>)}
+      <button disabled={p.page >= pages} onClick={() => p.onPage(p.page + 1)} aria-label="next"><ChevronRight size={15} /></button>
+      {p.onPageSize && <select className="input" value={p.pageSize} onChange={(e) => p.onPageSize!(Number(e.target.value))} aria-label="page size">{[10, 20, 50, 100].map((n) => <option key={n} value={n}>{n} / {L('page', '页')}</option>)}</select>}
+    </div>
+  );
+}
+
+export function Toasts() {
+  const { toasts } = useApp();
+  return <div className="toasts" aria-live="polite">{toasts.map((t) => <div key={t.id} className={'toast ' + t.kind}>{t.kind === 'error' ? <AlertTriangle size={17} color="var(--critical)" /> : t.kind === 'success' ? <CheckCircle2 size={17} color="var(--good)" /> : <Info size={17} color="var(--info)" />}<span>{t.msg}</span></div>)}</div>;
+}
+
+export function Bar({ value, color, max = 100 }: { value: number | null; color?: string; max?: number }) {
+  const w = value === null || value === undefined ? 0 : Math.max(0, Math.min(100, (100 * value) / max));
+  return <div className="bar-track"><div className="bar-fill" style={{ width: w + '%', background: color || 'var(--good)' }} /></div>;
+}
+
+export function DemoBanner() {
+  const { L } = useApp();
+  return <div className="demo-banner"><Info size={15} />{L('Demo dataset and simulated devices. Values marked SIM come from the greenhouse simulator, not from field sensors.', '演示数据与模拟设备。标记 SIM 的数值来自温室模拟器，并非现场传感器实测。')}</div>;
+}
