@@ -1,0 +1,113 @@
+import React, { useEffect, useState } from 'react';
+import Link from 'next/link';
+import { useRouter } from 'next/router';
+import { Home, Factory, Warehouse, Thermometer, Droplets, ShieldCheck, Wrench, BarChart3, LayoutDashboard, ClipboardList, Sprout, FileText, Layers, Boxes, Cpu, Bell, Settings, Sun, Moon, LogOut, KeyRound, Ruler, ChevronDown, Leaf, Radio, Briefcase, ShoppingCart, Truck, Wallet, Users } from 'lucide-react';
+import { useApp } from '../lib/app';
+import { BRAND } from '../lib/brand';
+import { api, useApi, useLive, useLiveStatus } from '../lib/api';
+import { Btn, Modal, Toasts } from './ui';
+
+// perm 'erp': shown when the user can open any of the ERP pages, linking to the first one they can open.
+const TOP: { href: string; en: string; zh: string; icon: any; match: string[]; perm?: 'erp' }[] = [
+  { href: '/', en: 'Home', zh: '首页', icon: Home, match: ['/'] },
+  { href: '/production', en: 'Production', zh: '生产', icon: Factory, match: ['/production', '/production-orders', '/operations', '/crops', '/batches', '/inventory'] },
+  { href: '/greenhouse', en: 'Greenhouse', zh: '温室', icon: Warehouse, match: ['/greenhouse'] },
+  { href: '/climate', en: 'Climate Control', zh: '环境控制', icon: Thermometer, match: ['/climate', '/equipment'] },
+  { href: '/irrigation', en: 'Irrigation', zh: '灌溉', icon: Droplets, match: ['/irrigation'] },
+  { href: '/quality', en: 'Quality', zh: '质量', icon: ShieldCheck, match: ['/quality'] },
+  { href: '/maintenance', en: 'Maintenance', zh: '维护', icon: Wrench, match: ['/maintenance'] },
+  { href: '/sales', en: 'Business', zh: '经营', icon: Briefcase, match: ['/sales', '/purchasing', '/finance', '/hr'], perm: 'erp' },
+  { href: '/analytics', en: 'Analytics', zh: '分析', icon: BarChart3, match: ['/analytics', '/reports'] }
+];
+const SIDE: { href: string; en: string; zh: string; icon: any; perm?: string }[] = [
+  { href: '/', en: 'Dashboard', zh: '仪表盘', icon: LayoutDashboard },
+  { href: '/operations', en: 'Operations', zh: '作业管理', icon: ClipboardList },
+  { href: '/crops', en: 'Crops & Varieties', zh: '作物与品种', icon: Sprout },
+  { href: '/production-orders', en: 'Production Orders', zh: '生产订单', icon: FileText },
+  { href: '/batches', en: 'Batches & Traceability', zh: '批次与追溯', icon: Layers },
+  { href: '/inventory', en: 'Inventory & Materials', zh: '库存与物料', icon: Boxes },
+  { href: '/sales', en: 'Sales & Customers', zh: '销售与客户', icon: ShoppingCart, perm: 'sales:read' },
+  { href: '/purchasing', en: 'Purchasing', zh: '采购', icon: Truck, perm: 'purchasing:read' },
+  { href: '/finance', en: 'Finance', zh: '财务', icon: Wallet, perm: 'finance:read' },
+  { href: '/hr', en: 'HR & Payroll', zh: '人事与薪资', icon: Users, perm: 'hr:read' },
+  { href: '/equipment', en: 'Equipment & Devices', zh: '设备管理', icon: Cpu },
+  { href: '/alarms', en: 'Alarms & Events', zh: '报警与事件', icon: Bell },
+  { href: '/reports', en: 'Reports', zh: '报表', icon: FileText },
+  { href: '/settings', en: 'Settings', zh: '系统设置', icon: Settings }
+];
+
+function ChangePassword({ onClose, forced }: { onClose: () => void; forced?: boolean }) {
+  const { L, toast } = useApp();
+  const [cur, setCur] = useState(''); const [nw, setNw] = useState(''); const [cf, setCf] = useState(''); const [err, setErr] = useState(''); const [busy, setBusy] = useState(false);
+  const save = async () => {
+    setErr('');
+    if (nw !== cf) { setErr(L('Passwords do not match', '两次输入的密码不一致')); return; }
+    setBusy(true);
+    try { const r = await api<any>('/auth/change-password', { method: 'POST', body: { current_password: cur, new_password: nw } }); window.localStorage.setItem('ghn_token', r.token); window.sessionStorage.removeItem('ghn_must_change'); toast(L('Password changed', '密码已修改'), 'success'); onClose(); }
+    catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
+  };
+  return (
+    <Modal title={L('Change Password', '修改密码')} onClose={onClose} footer={<><Btn onClick={onClose}>{forced ? L('Later', '稍后') : L('Cancel', '取消')}</Btn><Btn kind="primary" busy={busy} onClick={save}>{L('Save', '保存')}</Btn></>}>
+      {forced && <p className="dim" style={{ marginTop: 0 }}>{L('You are using the initial password. Please set a personal password now.', '您正在使用初始密码，请立即设置个人密码。')}</p>}
+      <div className="form-grid">
+        <div className="field full"><label>{L('Current password', '当前密码')}</label><input className="input" type="password" autoComplete="current-password" value={cur} onChange={(e) => setCur(e.target.value)} /></div>
+        <div className="field"><label>{L('New password', '新密码')}</label><input className="input" type="password" autoComplete="new-password" value={nw} onChange={(e) => setNw(e.target.value)} /><span className="hint">{L('At least 8 characters with letters and digits', '至少 8 位，包含字母和数字')}</span></div>
+        <div className="field"><label>{L('Confirm password', '确认密码')}</label><input className="input" type="password" autoComplete="new-password" value={cf} onChange={(e) => setCf(e.target.value)} /></div>
+      </div>
+      {err && <p className="err-text">{err}</p>}
+    </Modal>
+  );
+}
+
+export default function Layout({ children }: { children: React.ReactNode }) {
+  const { user, L, lang, setLang, theme, setTheme, units, setUnits, logout, can } = useApp();
+  const router = useRouter();
+  const [menu, setMenu] = useState(false);
+  const [pw, setPw] = useState(false);
+  const alarms = useApi<any>(can('alarms:read') ? '/alarms/stats' : null, { refreshMs: 30000 });
+  const live = useLiveStatus();
+  useLive((type) => { if (type === 'alarm') alarms.reload(true); });
+  useEffect(() => { if (window.sessionStorage.getItem('ghn_must_change') === '1') setPw(true); }, []);
+  useEffect(() => { const c = () => setMenu(false); router.events.on('routeChangeStart', c); return () => router.events.off('routeChangeStart', c); }, [router]);
+  const path = router.pathname;
+  const erpHome = (SIDE.find((x) => !!x.perm && can(x.perm)) || { href: null }).href;
+  const openAlarms = alarms.data ? alarms.data.open.critical + alarms.data.open.major + alarms.data.open.minor : 0;
+
+  return (
+    <>
+      <header className="topbar">
+        <Link href="/"><a className="brand" aria-label={L(BRAND.full_en, BRAND.full_zh)} title={L(BRAND.full_en, BRAND.full_zh)}>
+          <Leaf size={34} color="#1fca63" style={{ filter: 'drop-shadow(0 0 8px rgba(31,202,99,.5))' }} />
+          <div><div className="brand-title" style={{ color: 'var(--text)' }}>{L(BRAND.short, BRAND.short_zh)}</div><div className="brand-sub">{L('Intelligent Integrated Management', '智能综合管理系统')}</div></div>
+        </a></Link>
+        <nav className="topnav" aria-label="modules">
+          {TOP.map((t) => ({ t, href: t.perm ? erpHome : t.href })).filter((x) => x.href).map(({ t, href }) => { const I = t.icon; const active = t.href === '/' ? path === '/' : t.match.indexOf(path) >= 0; return <Link key={t.href} href={href as string}><a className={active ? 'active' : ''}><I size={16} />{L(t.en, t.zh)}</a></Link>; })}
+        </nav>
+        <div className="top-actions">
+          <span title={L('Live data stream', '实时数据流') + ': ' + live} style={{ display: 'inline-flex', color: live === 'open' ? 'var(--good)' : live === 'error' ? 'var(--critical)' : 'var(--text-3)' }}><Radio size={17} /></span>
+          {can('alarms:read') && <Link href="/alarms"><a className="iconbtn" style={{ position: 'relative' }} aria-label={L('Active alarms', '活动报警')}><Bell size={17} />{openAlarms > 0 && <span style={{ position: 'absolute', top: -6, right: -6, background: 'var(--critical)', color: '#fff', borderRadius: 9, fontSize: 10.5, padding: '1px 5px', fontWeight: 700 }}>{openAlarms}</span>}</a></Link>}
+          <div className="seg" role="group" aria-label="language"><button className={lang === 'en' ? 'on' : ''} onClick={() => setLang('en')}>EN</button><button className={lang === 'zh' ? 'on' : ''} onClick={() => setLang('zh')}>中文</button></div>
+          <button className="iconbtn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label={L('Toggle theme', '切换主题')} title={L('Toggle light/dark theme', '切换浅色/深色主题')}>{theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}</button>
+          <div className="usermenu">
+            <button className="userbtn" onClick={() => setMenu(!menu)} aria-expanded={menu}><span className="avatar">{(user ? user.display_name : '?').slice(0, 1).toUpperCase()}</span><span>{user ? user.display_name : ''}</span><ChevronDown size={15} /></button>
+            {menu && <div className="dropdown" onMouseLeave={() => setMenu(false)}>
+              <div className="meta">{user && user.username} · {user && user.role}</div>
+              <button className="item" onClick={() => { setUnits(units === 'metric' ? 'imperial' : 'metric'); setMenu(false); }}><Ruler size={15} />{L('Units', '单位')}: {units === 'metric' ? L('Metric', '公制') : L('Imperial', '英制')} → {units === 'metric' ? L('Imperial', '英制') : L('Metric', '公制')}</button>
+              <button className="item" onClick={() => { setPw(true); setMenu(false); }}><KeyRound size={15} />{L('Change password', '修改密码')}</button>
+              <button className="item" onClick={async () => { await logout(); router.push('/login'); }}><LogOut size={15} />{L('Sign out', '退出登录')}</button>
+            </div>}
+          </div>
+        </div>
+      </header>
+      <div className="shell">
+        <aside className="sidebar" aria-label="navigation">
+          {SIDE.filter((s) => !s.perm || can(s.perm)).map((s) => { const I = s.icon; return <Link key={s.href} href={s.href}><a className={path === s.href ? 'active' : ''}><I size={19} />{L(s.en, s.zh)}</a></Link>; })}
+          <div className="foot">{L(BRAND.full_en, BRAND.full_zh)}<br />{L(BRAND.tagline_en, BRAND.tagline_zh)}<br />{L('Version', '版本')} {BRAND.version} · {L('Runs fully offline', '完全离线运行')}</div>
+        </aside>
+        <main className="content">{children}</main>
+      </div>
+      {pw && <ChangePassword onClose={() => { setPw(false); window.sessionStorage.removeItem('ghn_must_change'); }} forced={window.sessionStorage.getItem('ghn_must_change') === '1'} />}
+      <Toasts />
+    </>
+  );
+}

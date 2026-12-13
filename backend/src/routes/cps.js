@@ -1,0 +1,264 @@
+'use strict';
+const crypto = require('crypto');
+const { Router, HttpError, bad, notFound } = require('../lib/http');
+const { requirePerm, audit, hashPassword, verifyPassword } = require('../lib/auth');
+const { coerce } = require('../lib/resource');
+const engine = require('../cps/engine');
+const db = require('../db');
+
+const r = new Router();       // authenticated
+const ingest = new Router();  // device-authenticated (X-Device-Key)
+
+function cmdError(e) { if (e.status) return new HttpError(e.status, e.code || 'command_failed', e.message); return e; }
+
+// ---------------- Live environment & devices ----------------
+r.get('/cps/live', requirePerm('devices:read'), async function () {
+  return { at: engine.state.lastTick, env: engine.state.env, greenhouses: Object.keys(engine.state.greenhouses).map(function (k) { const g = engine.state.greenhouses[k]; return { id: g.id, code: g.code, status: g.status, control_mode: g.control_mode, irrigation_mode: g.irrigation_mode }; }) };
+});
+
+r.get('/devices-stats', requirePerm('devices:read'), async function () {
+  const st = await db.query('SELECT status, COUNT(*) AS n FROM devices GROUP BY status');
+  const ty = await db.query('SELECT device_type, COUNT(*) AS n FROM devices GROUP BY device_type ORDER BY n DESC');
+  const groups = await db.one('SELECT COUNT(*) AS n FROM zones');
+  const s = { total: 0 }; st.forEach(function (x) { s[x.status] = x.n; s.total += x.n; });
+  return { by_status: s, by_type: ty, groups: groups.n };
+});
+
+r.get('/greenhouses/:id/devices', requirePerm('devices:read'), async function (req) {
+  const devs = await db.query('SELECT d.id, d.code, d.name, d.device_type, d.subtype, d.zone_id, d.status, d.state, d.protocol, d.last_seen_at, d.pos_x, d.pos_y, d.pos_z, d.is_critical, z.code AS zone_code FROM devices d LEFT JOIN zones z ON z.id=d.zone_id WHERE d.greenhouse_id=? ORDER BY d.device_type, d.code', [req.params.id]);
+  const latest = await db.query('SELECT device_id, metric, value, unit, quality, source, recorded_at FROM sensor_latest WHERE greenhouse_id=?', [req.params.id]);
+  devs.forEach(function (d) { d.readings = latest.filter(function (l) { return l.device_id === d.id; }); });
+  return { rows: devs };
+});
+
+/** History for a greenhouse metric, bucketed. Only real stored readings; buckets without data are omitted. */
+r.get('/greenhouses/:id/history', requirePerm('devices:read'), async function (req) {
+  const metrics = String(req.query.metrics || 'temperature,humidity,co2').split(',').slice(0, 6);
+  const hours = Math.min(Math.max(parseInt(req.query.hours, 10) || 24, 1), 24 * 31);
+  const bucket = hours <= 24 ? 900 : hours <= 168 ? 3600 : 6 * 3600;
+  const rows = await db.query('SELECT metric, FROM_UNIXTIME(FLOOR(UNIX_TIMESTAMP(recorded_at)/?)*?) AS t, ROUND(AVG(value),2) AS v, MAX(unit) AS unit, MIN(source) AS source FROM sensor_readings WHERE greenhouse_id=? AND metric IN (?) AND quality=\'good\' AND recorded_at >= DATE_SUB(NOW(), INTERVAL ? HOUR) GROUP BY metric, t ORDER BY t', [bucket, bucket, req.params.id, metrics, hours]);
+  const out = {}; metrics.forEach(function (m) { out[m] = []; });
+  rows.forEach(function (x) { out[x.metric].push({ t: x.t, v: x.v, unit: x.unit, source: x.source }); });
+  return { bucket_seconds: bucket, series: out };
+});
+
+r.get('/devices/:id/readings', requirePerm('devices:read'), async function (req) {
+  const hours = Math.min(parseInt(req.query.hours, 10) || 24, 744);
+  return { rows: await db.query('SELECT metric, value, unit, quality, source, recorded_at FROM sensor_readings WHERE device_id=? AND recorded_at >= DATE_SUB(NOW(), INTERVAL ? HOUR) ORDER BY recorded_at DESC LIMIT 2000', [req.params.id, hours]) };
+});
+r.get('/devices/:id/commands', requirePerm('devices:read'), async function (req) {
+  return { rows: await db.query('SELECT dc.*, u.username FROM device_commands dc LEFT JOIN users u ON u.id=dc.requested_by WHERE dc.device_id=? ORDER BY dc.id DESC LIMIT 100', [req.params.id]) };
+});
+
+/** Operator command. Authorization: control:operate. Engine enforces mode checks and interlocks. */
+r.post('/devices/:id/command', requirePerm('control:operate'), async function (req) {
+  const b = req.body || {};
+  const command = coerce('command', { type: 'enum', required: true, values: ['on', 'off', 'open', 'close', 'set'] }, b.command);
+  try {
+    const id = await engine.issueCommand({ deviceId: Number(req.params.id), command: command, value: b.value === undefined ? null : String(b.value), origin: 'manual', userId: req.user.id, reason: coerce('reason', { type: 'string' }, b.reason) });
+    await audit(req, 'command', 'devices', req.params.id, { command: command, value: b.value });
+    return { ok: true, command_id: id };
+  } catch (e) { throw cmdError(e); }
+});
+
+/** One read through the device's adapter, without storing anything. Used to check wiring and register maps. */
+r.post('/devices/:id/test', requirePerm('devices:write'), async function (req) {
+  const d = await db.one('SELECT id, code, name, device_type, subtype, greenhouse_id, zone_id, protocol, address, ip_address, register_map FROM devices WHERE id=?', [req.params.id]);
+  if (!d) throw notFound();
+  const adapter = engine.adapters[d.protocol];
+  if (!adapter) throw bad('No adapter for protocol ' + d.protocol);
+  const t0 = Date.now();
+  try {
+    const readings = await Promise.race([adapter.read(d), new Promise(function (res, rej) { setTimeout(function () { rej(new Error('No answer within 15 s')); }, 15000); })]);
+    return { ok: true, protocol: d.protocol, readings: readings, ms: Date.now() - t0, note: readings === null ? 'Push device: it sends data to /api/ingest, nothing to poll' : undefined };
+  } catch (e) {
+    return { ok: false, protocol: d.protocol, error: String(e.message || e), ms: Date.now() - t0 };
+  }
+});
+
+/** Generate a per-device API key for HTTP push devices (ESP32). Shown once. */
+r.post('/devices/:id/api-key', requirePerm('devices:write'), async function (req) {
+  const d = await db.one('SELECT id, code FROM devices WHERE id=?', [req.params.id]);
+  if (!d) throw notFound();
+  const key = 'ghn_' + d.id + '_' + crypto.randomBytes(24).toString('hex');
+  await db.query('UPDATE devices SET api_key_hash=? WHERE id=?', [await hashPassword(key), d.id]);
+  await audit(req, 'api_key', 'devices', d.id);
+  return { device_id: d.id, api_key: key, note: 'Store this key on the device. It cannot be shown again.' };
+});
+
+r.put('/greenhouses/:id/mode', requirePerm('control:mode'), async function (req) {
+  const b = req.body || {}; const sets = {};
+  if (b.control_mode !== undefined) sets.control_mode = coerce('control_mode', { type: 'enum', values: ['auto', 'manual', 'maintenance'] }, b.control_mode);
+  if (b.irrigation_mode !== undefined) sets.irrigation_mode = coerce('irrigation_mode', { type: 'enum', values: ['auto', 'manual', 'schedule'] }, b.irrigation_mode);
+  if (b.climate_profile_id !== undefined) sets.climate_profile_id = coerce('climate_profile_id', { type: 'int' }, b.climate_profile_id);
+  const keys = Object.keys(sets);
+  if (!keys.length) throw bad('Nothing to update');
+  const res = await db.query('UPDATE greenhouses SET ' + keys.map(function (k) { return k + '=?'; }).join(', ') + ' WHERE id=?', keys.map(function (k) { return sets[k]; }).concat([req.params.id]));
+  if (!res.affectedRows) throw notFound();
+  await audit(req, 'mode', 'greenhouses', req.params.id, sets);
+  await engine.logEvent(Number(req.params.id), null, 'control', 'info', 'Mode changed: ' + keys.map(function (k) { return k + '=' + sets[k]; }).join(', ') + ' by ' + req.user.username, '模式变更：' + keys.map(function (k) { return k + '=' + sets[k]; }).join('，') + '（' + req.user.username + '）');
+  return { ok: true };
+});
+
+r.post('/greenhouses/:id/emergency-stop', requirePerm('control:operate'), async function (req) {
+  await engine.emergencyStop(Number(req.params.id), req.user.id);
+  await audit(req, 'emergency_stop', 'greenhouses', req.params.id);
+  return { ok: true };
+});
+
+// ---------------- Simulation controls (testing disconnection/recovery) ----------------
+r.post('/simulation/devices/:id/disconnect', requirePerm('devices:write'), async function (req) {
+  engine.adapters.simulated.disconnected.add(Number(req.params.id));
+  await audit(req, 'sim_disconnect', 'devices', req.params.id);
+  return { ok: true, note: 'Simulated communication loss; device goes offline after 3 failed polls' };
+});
+r.post('/simulation/devices/:id/reconnect', requirePerm('devices:write'), async function (req) {
+  engine.adapters.simulated.disconnected.delete(Number(req.params.id));
+  return { ok: true };
+});
+r.post('/simulation/greenhouses/:id/leak', requirePerm('devices:write'), async function (req) {
+  const sim = engine.state.sims[req.params.id]; if (!sim) throw notFound();
+  sim.leak = !!(req.body && req.body.on); return { ok: true, leak: sim.leak };
+});
+
+// ---------------- Alarms & events ----------------
+r.get('/alarms', requirePerm('alarms:read'), async function (req) {
+  const where = []; const p = [];
+  const status = req.query.status || 'open';
+  if (status === 'open') where.push("a.status IN ('active','acknowledged')"); else if (status !== 'all') { where.push('a.status=?'); p.push(status); }
+  if (req.query.level && req.query.level !== 'all') { where.push('a.level=?'); p.push(req.query.level); }
+  if (req.query.greenhouse_id && req.query.greenhouse_id !== 'all') { where.push('a.greenhouse_id=?'); p.push(req.query.greenhouse_id); }
+  if (req.query.from) { where.push('a.raised_at >= ?'); p.push(coerce('from', { type: 'date' }, req.query.from) + ' 00:00:00'); }
+  if (req.query.to) { where.push('a.raised_at <= ?'); p.push(coerce('to', { type: 'date' }, req.query.to) + ' 23:59:59'); }
+  const rows = await db.query("SELECT a.*, g.code AS greenhouse_code, d.code AS device_code, d.name AS device_name, u.username AS acknowledged_by_name FROM alarms a LEFT JOIN greenhouses g ON g.id=a.greenhouse_id LEFT JOIN devices d ON d.id=a.device_id LEFT JOIN users u ON u.id=a.acknowledged_by" + (where.length ? ' WHERE ' + where.join(' AND ') : '') + " ORDER BY FIELD(a.level,'critical','major','minor'), a.raised_at DESC LIMIT 500", p);
+  return { rows: rows };
+});
+r.get('/alarms/stats', requirePerm('alarms:read'), async function (req) {
+  const open = await db.query("SELECT level, COUNT(*) AS n FROM alarms WHERE status IN ('active','acknowledged') GROUP BY level");
+  const lv = { critical: 0, major: 0, minor: 0 }; open.forEach(function (x) { lv[x.level] = x.n; });
+  const ev = await db.one('SELECT COUNT(*) AS n FROM events WHERE created_at >= CURDATE()');
+  const al = await db.one('SELECT COUNT(*) AS n FROM alarms WHERE raised_at >= CURDATE()');
+  const cleared = await db.one("SELECT COUNT(*) AS n FROM alarms WHERE status='cleared' AND cleared_at >= CURDATE()");
+  const trend = await db.query("SELECT DATE(raised_at) AS d, level, COUNT(*) AS n FROM alarms WHERE raised_at >= DATE_SUB(CURDATE(), INTERVAL 6 DAY) GROUP BY d, level ORDER BY d");
+  return { open: lv, events_today: ev.n + al.n, cleared_today: cleared.n, trend: trend };
+});
+r.post('/alarms/:id/ack', requirePerm('alarms:ack'), async function (req) {
+  const res = await db.query("UPDATE alarms SET status='acknowledged', acknowledged_at=?, acknowledged_by=? WHERE id=? AND status='active'", [db.now(), req.user.id, req.params.id]);
+  if (!res.affectedRows) throw bad('Alarm is not active');
+  await audit(req, 'ack', 'alarms', req.params.id);
+  return { ok: true };
+});
+/** Manual clear is allowed only when the triggering condition is no longer present (engine re-raises otherwise). */
+r.post('/alarms/:id/clear', requirePerm('alarms:ack'), async function (req) {
+  const res = await db.query("UPDATE alarms SET status='cleared', cleared_at=? WHERE id=? AND status IN ('active','acknowledged')", [db.now(), req.params.id]);
+  if (!res.affectedRows) throw bad('Alarm is not open');
+  await audit(req, 'clear', 'alarms', req.params.id);
+  return { ok: true };
+});
+r.get('/events', requirePerm('alarms:read'), async function (req) {
+  const limit = Math.min(parseInt(req.query.limit, 10) || 50, 500);
+  const where = []; const p = [];
+  if (req.query.category && req.query.category !== 'all') { where.push('e.category=?'); p.push(req.query.category); }
+  if (req.query.greenhouse_id && req.query.greenhouse_id !== 'all') { where.push('e.greenhouse_id=?'); p.push(req.query.greenhouse_id); }
+  return { rows: await db.query('SELECT e.*, g.code AS greenhouse_code FROM events e LEFT JOIN greenhouses g ON g.id=e.greenhouse_id' + (where.length ? ' WHERE ' + where.join(' AND ') : '') + ' ORDER BY e.id DESC LIMIT ' + limit, p) };
+});
+
+// ---------------- Climate ----------------
+r.get('/climate/:ghId', requirePerm('climate:read'), async function (req) {
+  const gh = await db.one('SELECT g.*, cp.code AS profile_code, cp.name AS profile_name, cp.temp_min, cp.temp_max, cp.hum_min, cp.hum_max, cp.co2_min, cp.co2_max, cp.light_min, cp.light_max, cp.frost_protect_temp, cp.is_verified FROM greenhouses g LEFT JOIN climate_profiles cp ON cp.id=g.climate_profile_id WHERE g.id=?', [req.params.ghId]);
+  if (!gh) throw notFound();
+  const actuators = await db.query("SELECT id, code, name, subtype, status, state, protocol FROM devices WHERE greenhouse_id=? AND subtype IN ('ventilation_fan','circulation_fan','heater','cooling_pad','roof_vent','side_window','shade_curtain','grow_light','dehumidifier','co2_doser') ORDER BY FIELD(subtype,'ventilation_fan','roof_vent','side_window','shade_curtain','heater','cooling_pad','grow_light','dehumidifier','co2_doser','circulation_fan'), code", [gh.id]);
+  const rules = await db.query('SELECT * FROM automation_rules WHERE greenhouse_id=? ORDER BY priority, id', [gh.id]);
+  const env = engine.state.env[gh.id] || {};
+  // VPD derived from measured temperature and humidity (Tetens) - labelled as derived
+  let vpd = null;
+  if (env.temperature && env.humidity) { const es = 0.6108 * Math.exp(17.27 * env.temperature.value / (env.temperature.value + 237.3)); vpd = { value: Math.round(es * (1 - env.humidity.value / 100) * 100) / 100, unit: 'kPa', source: env.temperature.source, derived: true }; }
+  return { greenhouse: gh, env: env, vpd: vpd, actuators: actuators, rules: rules };
+});
+
+// ---------------- Irrigation ----------------
+r.get('/irrigation/:ghId', requirePerm('irrigation:read'), async function (req) {
+  const gid = req.params.ghId;
+  const gh = await db.one('SELECT id, code, irrigation_mode, area_m2 FROM greenhouses WHERE id=?', [gid]);
+  if (!gh) throw notFound();
+  const today = await db.one("SELECT COUNT(*) AS cycles, IFNULL(SUM(TIMESTAMPDIFF(MINUTE, started_at, IFNULL(ended_at, NOW()))),0) AS minutes, IFNULL(SUM(water_l),0) AS water, IFNULL(SUM(nutrient_a_l+nutrient_b_l),0) AS nutrient, SUM(status='completed') AS completed, SUM(status='aborted') AS aborted FROM irrigation_runs WHERE greenhouse_id=? AND run_date=CURDATE() AND status IN ('completed','running','aborted')", [gid]);
+  const area = await db.one("SELECT IFNULL(SUM(z.area_m2),0) AS a FROM zones z WHERE z.greenhouse_id=? AND z.id IN (SELECT zone_id FROM irrigation_runs WHERE greenhouse_id=? AND run_date=CURDATE())", [gid, gid]);
+  const plans = await db.query("SELECT p.*, z.code AS zone_code, r.id AS run_id, r.status AS run_status, r.water_l, r.abort_reason FROM irrigation_plans p JOIN zones z ON z.id=p.zone_id LEFT JOIN irrigation_runs r ON r.plan_id=p.id AND r.run_date=CURDATE() WHERE p.greenhouse_id=? ORDER BY p.start_time", [gid]);
+  const manualRuns = await db.query("SELECT r.*, z.code AS zone_code FROM irrigation_runs r JOIN zones z ON z.id=r.zone_id WHERE r.greenhouse_id=? AND r.run_date=CURDATE() AND r.plan_id IS NULL ORDER BY r.id", [gid]);
+  const system = await db.query("SELECT d.id, d.code, d.name, d.subtype, d.status, d.state, z.code AS zone_code FROM devices d LEFT JOIN zones z ON z.id=d.zone_id WHERE d.greenhouse_id=? AND d.subtype IN ('irrigation_pump','valve','fertigation_pump') ORDER BY FIELD(d.subtype,'irrigation_pump','valve','fertigation_pump'), d.code", [gid]);
+  const trend = await db.query("SELECT usage_date AS d, resource, amount, source FROM resource_usage WHERE greenhouse_id=? AND resource IN ('water_l','nutrient_l') AND usage_date >= DATE_SUB(CURDATE(), INTERVAL 6 DAY) ORDER BY usage_date", [gid]);
+  const env = engine.state.env[gid] || {};
+  const zones = await db.query("SELECT id, code, name, area_m2 FROM zones WHERE greenhouse_id=? AND zone_type IN ('production','nursery','irrigation') ORDER BY code", [gid]);
+  return { greenhouse: gh, today: { cycles: today.cycles, minutes: Number(today.minutes), water_l: Number(today.water), nutrient_l: Number(today.nutrient), completed: Number(today.completed || 0), aborted: Number(today.aborted || 0), area_m2: Number(area.a), efficiency: today.cycles ? Math.round(1000 * Number(today.completed || 0) / today.cycles) / 10 : null }, plans: plans, manual_runs: manualRuns, system: system, tanks: { water: env.tank_level || null, nutrient_a: env.nutrient_a_level || null, nutrient_b: env.nutrient_b_level || null, flow: env.water_flow || null, pressure: env.irrigation_pressure || null }, trend: trend, zones: zones };
+});
+
+r.post('/irrigation/runs', requirePerm('control:operate'), async function (req) {
+  const b = req.body || {};
+  const zoneId = coerce('zone_id', { type: 'int', required: true }, b.zone_id);
+  const dur = coerce('duration_min', { type: 'int', required: true, min: 1 }, b.duration_min);
+  if (dur > 120) throw bad('Manual runs are limited to 120 minutes');
+  const zone = await db.one('SELECT z.*, g.irrigation_mode FROM zones z JOIN greenhouses g ON g.id=z.greenhouse_id WHERE z.id=?', [zoneId]);
+  if (!zone) throw notFound('Zone not found');
+  const busy = await db.one("SELECT id FROM irrigation_runs WHERE zone_id=? AND status='running'", [zoneId]);
+  if (busy) throw bad('Zone is already irrigating (run #' + busy.id + ')');
+  const ins = await db.query("INSERT INTO irrigation_runs (greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, started_at, status, source) VALUES (?,?,?,?,?,?,'running','simulated')", [zone.greenhouse_id, zoneId, db.today(), 'manual', dur, db.now()]);
+  const run = { id: ins.insertId, greenhouse_id: zone.greenhouse_id, zone_id: zoneId, planned_duration_min: dur, nutrient_a_l: 0, nutrient_b_l: 0 };
+  try { await engine.startRun(run); }
+  catch (e) { await engine.stopRun(run, 'aborted', e.message); throw cmdError(Object.assign(e, { status: e.status || 409 })); }
+  await audit(req, 'start_irrigation', 'zones', zoneId, { duration_min: dur });
+  return { id: ins.insertId };
+});
+r.post('/irrigation/runs/:id/stop', requirePerm('control:operate'), async function (req) {
+  const run = await db.one("SELECT r.*, p.nutrient_a_l AS plan_a, p.nutrient_b_l AS plan_b FROM irrigation_runs r LEFT JOIN irrigation_plans p ON p.id=r.plan_id WHERE r.id=? AND r.status='running'", [req.params.id]);
+  if (!run) throw bad('Run is not running');
+  await engine.stopRun(run, 'aborted', 'Stopped by ' + req.user.username);
+  await audit(req, 'stop_irrigation', 'irrigation_runs', run.id);
+  return { ok: true };
+});
+
+// ---------------- Maintenance ----------------
+r.get('/maintenance/stats', requirePerm('maintenance:read'), async function () {
+  const dev = await db.query('SELECT status, COUNT(*) AS n FROM devices GROUP BY status');
+  const s = { total: 0 }; dev.forEach(function (x) { s[x.status] = x.n; s.total += x.n; });
+  const needs = await db.one("SELECT COUNT(DISTINCT device_id) AS n FROM pm_plans WHERE enabled=1 AND next_due <= DATE_ADD(CURDATE(), INTERVAL 7 DAY)");
+  const open = await db.one("SELECT COUNT(*) AS n FROM maintenance_orders WHERE status IN ('open','in_progress')");
+  const done = await db.one("SELECT COUNT(*) AS n, IFNULL(SUM(cost),0) AS cost, IFNULL(SUM(downtime_hours),0) AS downtime FROM maintenance_orders WHERE status='completed' AND completed_at >= ?", [db.today().slice(0, 8) + '01']);
+  const schedule = await db.query("SELECT p.id, p.next_due, p.task, d.code AS device_code, d.name AS device_name FROM pm_plans p JOIN devices d ON d.id=p.device_id WHERE p.enabled=1 AND p.next_due <= DATE_ADD(CURDATE(), INTERVAL 7 DAY) ORDER BY p.next_due LIMIT 10");
+  const recent = await db.query("SELECT m.*, d.code AS device_code, d.name AS device_name FROM maintenance_orders m JOIN devices d ON d.id=m.device_id ORDER BY m.id DESC LIMIT 6");
+  const byCat = await db.query("SELECT CASE WHEN subtype IN ('ventilation_fan','circulation_fan','heater','cooling_pad','roof_vent','side_window','shade_curtain','dehumidifier','co2_doser') THEN 'climate' WHEN subtype IN ('irrigation_pump','fertigation_pump','valve','flow','pressure','water_level','nutrient_level_a','nutrient_level_b') THEN 'irrigation' WHEN subtype IN ('grow_light') THEN 'lighting' WHEN device_type IN ('sensor','controller') THEN 'sensors' ELSE 'other' END AS cat, COUNT(*) AS n, SUM(status='online') AS ok FROM devices GROUP BY cat");
+  const trend = await db.query("SELECT DATE(created_at) AS d, mtype, COUNT(*) AS n FROM maintenance_orders WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 29 DAY) GROUP BY d, mtype ORDER BY d");
+  const needsService = Number(needs.n);
+  return { assets: s.total, running: s.online || 0, needs_service: needsService, out_of_service: (s.fault || 0) + (s.offline || 0), in_maintenance: s.maintenance || 0, open_work_orders: open.n, completed_this_month: done.n, cost_this_month: Number(done.cost), downtime_this_month: Number(done.downtime), schedule: schedule, recent: recent, by_category: byCat.map(function (x) { return { category: x.cat, total: x.n, online: Number(x.ok), rate: x.n ? Math.round(1000 * Number(x.ok) / x.n) / 10 : 0 }; }), trend: trend };
+});
+r.post('/pm-plans/:id/complete', requirePerm('maintenance:write'), async function (req) {
+  const p = await db.one('SELECT * FROM pm_plans WHERE id=?', [req.params.id]);
+  if (!p) throw notFound();
+  const days = p.interval_days || 30;
+  await db.query('UPDATE pm_plans SET last_done=CURDATE(), next_due=DATE_ADD(CURDATE(), INTERVAL ? DAY) WHERE id=?', [days, p.id]);
+  await audit(req, 'pm_complete', 'pm_plans', p.id);
+  return { ok: true };
+});
+
+// ---------------- Device ingest (ESP32 / edge HTTP push) ----------------
+async function deviceAuth(req) {
+  const key = String(req.headers['x-device-key'] || '');
+  const m = /^ghn_(\d+)_[0-9a-f]{48}$/.exec(key);
+  if (!m) throw new HttpError(401, 'unauthorized', 'Device key required');
+  const d = await db.one('SELECT * FROM devices WHERE id=?', [m[1]]);
+  if (!d || !d.api_key_hash || !(await verifyPassword(key, d.api_key_hash))) throw new HttpError(401, 'unauthorized', 'Invalid device key');
+  req.device = d;
+}
+/** Body: { readings: [{metric, value, unit}], states?: {deviceCode: state} }  */
+ingest.post('/ingest', deviceAuth, async function (req) {
+  const b = req.body || {};
+  if (!Array.isArray(b.readings)) throw bad('readings[] is required');
+  const readings = b.readings.slice(0, 50).map(function (x) { return { metric: String(x.metric || '').slice(0, 30), value: Number(x.value), unit: String(x.unit || '').slice(0, 16) }; }).filter(function (x) { return x.metric && isFinite(x.value); });
+  await engine.acceptReadings(req.device, readings, 'measured', true);
+  return { ok: true, accepted: readings.length };
+});
+/** Edge controllers poll for pending commands (pull model keeps field networks outbound-only). */
+ingest.get('/ingest/commands', deviceAuth, async function (req) {
+  return { rows: await db.query("SELECT id, command, value, created_at FROM device_commands WHERE device_id=? AND status='sent' ORDER BY id", [req.device.id]) };
+});
+
+module.exports = { router: r, ingest: ingest };
