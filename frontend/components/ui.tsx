@@ -15,6 +15,16 @@ export function useFullHeight(normal: number, share = 1) {
   useEffect(() => { if (!full) return; const f = () => setVh(window.innerHeight); f(); window.addEventListener('resize', f); return () => window.removeEventListener('resize', f); }, [full]);
   return full ? Math.max(normal, Math.floor((vh - 150) / share)) : normal;
 }
+/** True when the surrounding panel is full screen. Call it from a component rendered inside the panel. */
+export function useIsFull() { return useContext(FullCtx); }
+/**
+ * Render-prop form of useFullHeight. Use it inside <Panel> when the component that renders the panel needs the
+ * height: a hook called next to <Panel> sits outside the panel's context and never sees full screen.
+ */
+export function FullHeight({ normal, share, children }: { normal: number; share?: number; children: (h: number) => React.ReactNode }) {
+  const h = useFullHeight(normal, share);
+  return <>{children(h)}</>;
+}
 
 export function Panel(p: { title?: React.ReactNode; right?: React.ReactNode; children: React.ReactNode; style?: React.CSSProperties; className?: string; noFullscreen?: boolean }) {
   const { L } = useApp();
@@ -71,12 +81,19 @@ const STATUS: Record<string, [string, string, string]> = {
   low_stock: ['critical', 'Low Stock', '库存不足'], expiring: ['warning', 'Expiring', '即将过期'],
   critical: ['critical', 'Critical', '严重'], major: ['serious', 'Major', '重要'], minor: ['warning', 'Minor', '次要'],
   acknowledged: ['info', 'Acknowledged', '已确认'], cleared: ['good', 'Cleared', '已清除'],
-  running: ['good', 'Running', '运行中'], scheduled: ['info', 'Scheduled', '已排程'], aborted: ['critical', 'Aborted', '已中止'],
+  running: ['good', 'Running', '运行中'], scheduled: ['info', 'Scheduled', '已排程'], aborted: ['critical', 'Aborted', '已中止'], skipped: ['neutral', 'Skipped', '已跳过'],
   high: ['critical', 'High', '高'], medium: ['warning', 'Medium', '中'], low: ['neutral', 'Low', '低'],
   ok: ['good', 'OK', '正常'], unverified: ['warning', 'Unverified', '未校验'], sent: ['info', 'Sent', '已发送'], rejected: ['critical', 'Rejected', '已拒绝'],
   draft: ['neutral', 'Draft', '草稿'], confirmed: ['info', 'Confirmed', '已确认'], delivered: ['warning', 'Delivered', '已交货'], invoiced: ['good', 'Invoiced', '已开票'],
   ordered: ['info', 'Ordered', '已下单'], partial: ['warning', 'Partial', '部分'], received: ['good', 'Received', '已收货'], paid: ['good', 'Paid', '已付清'], approved: ['info', 'Approved', '已审批'], overdue: ['critical', 'Overdue', '逾期'],
-  present: ['good', 'Present', '出勤'], absent: ['critical', 'Absent', '缺勤'], leave: ['info', 'Leave', '请假'], sick: ['warning', 'Sick', '病假']
+  present: ['good', 'Present', '出勤'], absent: ['critical', 'Absent', '缺勤'], leave: ['info', 'Leave', '请假'], sick: ['warning', 'Sick', '病假'],
+  superseded: ['neutral', 'Superseded', '已替代'], obsolete: ['neutral', 'Obsolete', '已作废'], held: ['good', 'Held', '已召开'], monitoring: ['info', 'Monitoring', '监控中'], retired: ['neutral', 'Retired', '已停用'],
+  on_target: ['good', 'On Target', '达标'], off_target: ['critical', 'Off Target', '未达标'], no_data: ['neutral', 'No Data', '无数据'],
+  major_nc: ['critical', 'Major NC', '严重不符合'], minor_nc: ['warning', 'Minor NC', '轻微不符合'], observation: ['info', 'Observation', '观察项'], opportunity: ['good', 'Improvement', '改进机会'],
+  attention: ['warning', 'Attention', '需关注'], gap: ['critical', 'Gap', '缺失'],
+  covered: ['good', 'Covered', '已覆盖'], in_stock: ['good', 'From Stock', '库存供货'], short: ['critical', 'Short', '缺口'], growing: ['info', 'From Growing Crop', '在种作物供货'], late: ['serious', 'Late', '将延误'], fulfilled: ['neutral', 'Fulfilled', '已履行'], batch: ['info', 'Traced Batch', '追溯批次'],
+  good: ['good', 'Good', '良好'], watch: ['warning', 'Watch', '需关注'], at_risk: ['critical', 'At Risk', '有风险'],
+  available: ['good', 'Available', '可发料'], issued: ['info', 'Issued', '已发料'], no_bom: ['neutral', 'No BOM', '无物料清单'], production: ['info', 'Production', '生产需求'], min_stock: ['warning', 'Min. Stock', '最低库存']
 };
 export function Pill({ status, label }: { status: string; label?: string }) {
   const { lang } = useApp();

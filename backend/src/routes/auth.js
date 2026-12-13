@@ -40,6 +40,54 @@ async function issueSession(u, req, event, details) {
   return { token: token, user: { id: u.id, username: u.username, display_name: u.display_name, role: u.role, language: u.language, theme: u.theme, unit_system: u.unit_system, must_change_password: !u.password_changed_at } };
 }
 
+// ---------------- Password recovery (offline) ----------------
+// No e-mail or SMS: each user keeps one-time recovery codes created in Settings. A code plus a new password
+// replaces the password, revokes all sessions and signs the user in. Without a code, an administrator resets the
+// password (Settings -> Users), or someone at the server PC runs: npm run user:reset-password -- <username>
+const REC_COUNT = 10, REC_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O, 1/I
+const limitRecover = rateLimiter(60000, 6);
+function newRecoveryCode() {
+  const bytes = require('crypto').randomBytes(10); let s = '';
+  for (let i = 0; i < 10; i++) s += REC_ALPHABET[bytes[i] % REC_ALPHABET.length];
+  return s.slice(0, 5) + '-' + s.slice(5);
+}
+function normCode(c) { return String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, ''); }
+
+pub.post('/auth/recover', async function (req) {
+  limitRecover(req);
+  const b = req.body || {};
+  const username = String(b.username || '').trim(), code = normCode(b.code);
+  if (!username || !code) throw bad('Username and recovery code are required');
+  auth.checkPasswordPolicy(b.new_password);
+  const generic = new HttpError(401, 'invalid_recovery', 'Username or recovery code is not valid');
+  const u = await db.one('SELECT u.*, r.code AS role FROM users u JOIN roles r ON r.id=u.role_id WHERE u.username=?', [username]);
+  if (!u || !u.is_active) { await auth.securityEvent('recovery_failed', username, req.ip, u ? 'inactive' : 'unknown user'); throw generic; }
+  if (u.locked_until && new Date(String(u.locked_until).replace(' ', 'T')) > new Date()) {
+    await auth.securityEvent('login_locked', username, req.ip, 'recovery');
+    throw new HttpError(423, 'account_locked', 'Account temporarily locked after repeated failed attempts. Try again later.');
+  }
+  const codes = await db.query('SELECT id, code_hash FROM user_recovery_codes WHERE user_id=? AND used_at IS NULL', [u.id]);
+  let hit = null;
+  for (const c of codes) if (await auth.verifyPassword(code, c.code_hash)) { hit = c; break; }
+  if (!hit) {
+    const fails = u.failed_logins + 1;
+    await db.query('UPDATE users SET failed_logins=?, locked_until=? WHERE id=?', [fails >= MAX_FAILS ? 0 : fails, fails >= MAX_FAILS ? db.formatDate(new Date(Date.now() + LOCK_MIN * 60000)) : null, u.id]);
+    await auth.securityEvent(fails >= MAX_FAILS ? 'account_locked' : 'recovery_failed', username, req.ip, codes.length ? 'wrong code' : 'no codes');
+    throw generic;
+  }
+  const hash = await auth.hashPassword(b.new_password);
+  await db.transaction(async function (c) {
+    const used = await c.query('UPDATE user_recovery_codes SET used_at=? WHERE id=? AND used_at IS NULL', [db.now(), hit.id]);
+    if (!used.affectedRows) throw generic; // the same code used twice at once
+    await c.query('UPDATE users SET password_hash=?, password_changed_at=?, token_version=token_version+1 WHERE id=?', [hash, db.now(), u.id]);
+  });
+  await auth.audit({ user: { id: u.id, username: u.username }, ip: req.ip }, 'password_recovered', 'users', u.id, { codes_left: codes.length - 1 });
+  const fresh = await db.one('SELECT u.*, r.code AS role FROM users u JOIN roles r ON r.id=u.role_id WHERE u.id=?', [u.id]);
+  const out = await issueSession(fresh, req, 'password_recovered', (codes.length - 1) + ' codes left');
+  out.codes_left = codes.length - 1;
+  return out;
+});
+
 // ---------------- Face sign-in ----------------
 // The browser computes a 128-value face descriptor (face-api.js, offline models); images never leave the PC.
 // Matching is 1:N over enrolled users: the best match must be closer than FACE_MATCH and clearly closer than
@@ -156,6 +204,26 @@ priv.del('/auth/face', async function (req) {
   return { ok: true };
 });
 
+priv.get('/auth/recovery', async function (req) {
+  const r = await db.one('SELECT SUM(used_at IS NULL) AS left_n, COUNT(*) AS n, MAX(created_at) AS at FROM user_recovery_codes WHERE user_id=?', [req.user.id]);
+  return { remaining: Number(r.left_n || 0), total: Number(r.n || 0), created_at: r.at };
+});
+
+/** Create a new set of recovery codes (old ones stop working). Needs the current password. The codes are returned once. */
+priv.post('/auth/recovery/generate', async function (req) {
+  const b = req.body || {};
+  const u = await db.one('SELECT password_hash FROM users WHERE id=?', [req.user.id]);
+  if (!(await auth.verifyPassword(String(b.password || ''), u.password_hash))) throw new HttpError(400, 'invalid_password', 'Current password is incorrect');
+  const codes = []; for (let i = 0; i < REC_COUNT; i++) codes.push(newRecoveryCode());
+  const hashes = []; for (const c of codes) hashes.push(await auth.hashPassword(normCode(c)));
+  await db.transaction(async function (c) {
+    await c.query('DELETE FROM user_recovery_codes WHERE user_id=?', [req.user.id]);
+    for (const h of hashes) await c.query('INSERT INTO user_recovery_codes (user_id, code_hash) VALUES (?,?)', [req.user.id, h]);
+  });
+  await auth.audit(req, 'recovery_codes', 'users', req.user.id, { count: codes.length });
+  return { codes: codes };
+});
+
 priv.post('/auth/logout', async function (req) {
   await db.query('UPDATE users SET token_version=token_version+1 WHERE id=?', [req.user.id]); // revokes all sessions of this user
   return { ok: true };
@@ -163,7 +231,7 @@ priv.post('/auth/logout', async function (req) {
 
 // ---------------- Users & roles (admin) ----------------
 priv.get('/users', auth.requirePerm('users:read'), async function () {
-  return { rows: await db.query('SELECT u.id, u.username, u.display_name, u.email, u.role_id, r.code AS role, r.name AS role_name, u.site_id, u.language, u.is_active, u.last_login_at, u.locked_until, u.created_at, (SELECT COUNT(*) FROM user_faces f WHERE f.user_id=u.id) > 0 AS face_enrolled FROM users u JOIN roles r ON r.id=u.role_id ORDER BY u.id') };
+  return { rows: await db.query('SELECT u.id, u.username, u.display_name, u.email, u.role_id, r.code AS role, r.name AS role_name, u.site_id, u.language, u.is_active, u.last_login_at, u.locked_until, u.created_at, (SELECT COUNT(*) FROM user_faces f WHERE f.user_id=u.id) > 0 AS face_enrolled, (SELECT COUNT(*) FROM user_recovery_codes rc WHERE rc.user_id=u.id AND rc.used_at IS NULL) AS recovery_left FROM users u JOIN roles r ON r.id=u.role_id ORDER BY u.id') };
 });
 priv.del('/users/:id/face', auth.requirePerm('users:write'), async function (req) {
   await db.query('DELETE FROM user_faces WHERE user_id=?', [req.params.id]);

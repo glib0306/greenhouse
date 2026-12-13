@@ -102,7 +102,7 @@ export default function Quality() {
   return (
     <>
       <div className="page-head"><h1 className="page-title">{L('Quality Management', '质量管理')}</h1><div className="spacer" />
-        {w && <Btn kind="accent" icon={<Plus size={16} />} onClick={() => setForm({ kind: 'insp', v: {} })}>{L('New Inspection', '新建检验')}</Btn>}
+        {w &&<Btn kind="accent" icon={<Plus size={16} />} onClick={() => setForm({ kind: 'insp', v: {} })}>{L('New Inspection', '新建检验')}</Btn>}
       </div>
       <Async q={stats}>{(s) => <div className="kpis">
         <Kpi icon={<BadgeCheck size={24} />} color="var(--good)" label={L('Quality Rate (month)', '本月合格率')} value={s.quality_rate === null ? '—' : num(s.quality_rate, 1)} unit={s.quality_rate === null ? undefined : '%'} />

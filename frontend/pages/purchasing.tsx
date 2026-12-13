@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Plus, Pencil, Truck, ClipboardList, PackageCheck, AlertTriangle, FileText, Wallet, Send, XCircle, Trash2, Receipt, ShoppingBasket } from 'lucide-react';
+import { Plus, Pencil, Truck, ClipboardList, PackageCheck, AlertTriangle, FileText, Wallet, Send, XCircle, Trash2, Receipt, ShoppingBasket, Wand2 } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { api, useApi } from '../lib/api';
 import { num, d, dt, today, addDays } from '../lib/format';
@@ -121,7 +121,7 @@ function PoDetail({ id, onClose, onChanged, onEdit }: { id: number; onClose: () 
 }
 
 export default function Purchasing() {
-  const { L, lang, can } = useApp();
+  const { L, lang, can, toast } = useApp();
   const [tab, setTab] = useState('orders');
   const [status, setStatus] = useState('all'); const [search, setSearch] = useState(''); const [page, setPage] = useState(1);
   const [detail, setDetail] = useState<number | null>(null); const [edit, setEdit] = useState<any>(null);
@@ -132,6 +132,15 @@ export default function Purchasing() {
   const grs = useApi<any>(tab === 'receipts' ? '/goods-receipts?pageSize=20&page=' + page + '&search=' + encodeURIComponent(search) : null, { deps: [tick] });
   const w = can('purchasing:write');
   const changed = () => setTick((t) => t + 1);
+  const [drafting, setDrafting] = useState(false);
+  const autoDraft = async () => {
+    setDrafting(true);
+    try {
+      const r = await api<any>('/purchasing/auto-drafts', { method: 'POST', body: {} });
+      toast(r.created.length ? L('Draft purchase orders created: ', '已生成采购草稿：') + r.created.map((x: any) => x.po_no + ' · ' + x.supplier_name).join(', ') + (r.no_supplier && r.no_supplier.length ? L('; no supplier for ', '；无供应商：') + r.no_supplier.map((x: any) => x.code || x).join(', ') : '') : L('No production shortfall needs a new draft', '无需为生产缺口新建草稿'), r.created.length ? 'success' : 'info');
+      changed();
+    } catch (e) { toast((e as Error).message, 'error'); } finally { setDrafting(false); }
+  };
   const nm = (r: any) => lang === 'zh' && r.name_zh ? r.name_zh : r.name;
 
   return (
@@ -169,12 +178,14 @@ export default function Purchasing() {
         </Panel>
       </div>}
 
-      {tab === 'reorder' && <Panel title={L('Materials Below Minimum Stock', '低于最低库存的物料')} right={<span className="dim" style={{ fontSize: 12.5 }}>{L('Suggested quantity = 2 × minimum − stock − already on order', '建议数量 = 2 × 最低库存 − 当前库存 − 在途数量')}</span>}>
-        <Async q={sugg}>{(sg) => <Table rows={sg.rows} empty={L('All materials are above their minimum stock', '所有物料均高于最低库存')} columns={[
+      {tab === 'reorder' && <Panel title={L('Reorder Suggestions: Production Demand and Minimum Stock', '补货建议：生产需求与最低库存')} right={<span className="row" style={{ gap: 10 }}><span className="dim" style={{ fontSize: 12.5 }}>{L('Suggested = production demand + 2 × minimum − stock − on order', '建议数量 = 生产需求 + 2 × 最低库存 − 当前库存 − 在途数量')}</span>{w && <Btn size="sm" icon={<Wand2 size={14} />} busy={drafting} onClick={autoDraft} title={L('One draft purchase order per supplier for materials short for production; skips materials already on a draft', '按供应商为生产缺料生成采购草稿；已在草稿中的物料不会重复')}>{L('Auto-draft for shortfalls', '为缺料自动生成草稿')}</Btn>}</span>}>
+        <Async q={sugg}>{(sg) => <Table rows={sg.rows} empty={L('Stock covers production demand and minimum stock for every material', '所有物料库存均满足生产需求与最低库存')} columns={[
           { key: 'code', label: L('Code', '编码') }, { key: 'name', label: L('Material', '物料'), render: (r: any) => <b>{nm(r)}</b> },
-          { key: 'current_stock', label: L('Stock', '库存'), num: true, render: (r: any) => <span className="down">{num(r.current_stock, 2)} {r.unit}</span> },
+          { key: 'current_stock', label: L('Stock', '库存'), num: true, render: (r: any) => <span className={Number(r.current_stock) < Number(r.min_stock) ? 'down' : ''}>{num(r.current_stock, 2)} {r.unit}</span> },
           { key: 'min_stock', label: L('Min', '最低'), num: true, render: (r: any) => num(r.min_stock) },
+          { key: 'production_demand', label: L('Production demand', '生产需求'), num: true, render: (r: any) => r.production_demand ? <span title={r.for_orders.join(', ')}>{num(r.production_demand, 2)}</span> : '—' },
           { key: 'on_order', label: L('On order', '在途'), num: true, render: (r: any) => num(r.on_order, 2) },
+          { key: 'reason', label: L('Reason', '原因'), render: (r: any) => <span title={r.for_orders.join(', ')}><Pill status={r.reason} /></span> },
           { key: 'suggested_qty', label: L('Suggested', '建议采购'), num: true, render: (r: any) => <b>{num(r.suggested_qty)}</b> },
           { key: 'supplier_name', label: L('Usual supplier', '常用供应商'), render: (r: any) => r.supplier_name || '—' },
           { key: 'value', label: L('Est. value', '预估金额'), num: true, render: (r: any) => money(r.suggested_qty * r.unit_cost) },

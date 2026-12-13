@@ -6,9 +6,9 @@ import { num, d, today } from '../lib/format';
 import { Panel, Kpi, Async, Btn, Table, Select, Pager, Tabs, Confirm } from '../components/ui';
 import { BarChart, LineChart, Legend, SERIES } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
+import { useLookup } from '../lib/catalogs';
 import { money, CUR, PeriodBar, InvoiceList, PaymentForm, RankBars } from '../components/erp';
 
-const EXP_CATS = ['rent', 'utilities', 'transport', 'packaging', 'maintenance', 'insurance', 'marketing', 'office', 'tax_fees', 'other'];
 
 export default function Finance() {
   const { L, can } = useApp();
@@ -23,10 +23,10 @@ export default function Finance() {
   const bc = useApi<any>(tab === 'batches' ? '/finance/batch-costs' : null);
   const w = can('finance:write');
   const changed = () => setTick((x) => x + 1);
-  const catLabel = (c: string) => ({ rent: L('Rent & lease', '租金'), utilities: L('Utilities (non-metered)', '公用事业（非计量）'), transport: L('Transport', '运输'), packaging: L('Packaging', '包装'), maintenance: L('Repairs', '维修'), insurance: L('Insurance', '保险'), marketing: L('Marketing', '营销'), office: L('Office', '办公'), tax_fees: L('Taxes & fees', '税费'), other: L('Other', '其他') } as any)[c] || c;
+  const cats = useLookup('expense_category'); const catLabel = cats.label;
 
   const expFields: FieldDef[] = [
-    { name: 'exp_date', label: L('Date', '日期'), type: 'date', required: true }, { name: 'category', label: L('Category', '类别'), type: 'select', required: true, options: EXP_CATS.map((c) => ({ value: c, label: catLabel(c) })) },
+    { name: 'exp_date', label: L('Date', '日期'), type: 'date', required: true }, { name: 'category', label: L('Category', '类别'), type: 'select', required: true, options: cats.options },
     { name: 'description', label: L('Description', '说明'), required: true, full: true }, { name: 'amount', label: L('Amount', '金额') + ' (' + CUR + ')', type: 'number', required: true },
     { name: 'greenhouse_id', label: L('Greenhouse (optional)', '温室（可选）'), type: 'select', optionsFrom: { path: '/greenhouses?pageSize=100', label: (r) => r.code + ' · ' + r.name } },
     { name: 'supplier_id', label: L('Supplier (optional)', '供应商（可选）'), type: 'select', optionsFrom: { path: '/suppliers?pageSize=200', label: (r) => r.code + ' · ' + r.name } }
@@ -111,7 +111,7 @@ export default function Finance() {
         </>}</Async>
       </Panel>}
 
-      {tab === 'expenses' && <Panel title={L('Operating Expenses', '运营费用')} right={<Select value={cat} onChange={(v) => { setCat(v); setPage(1); }} options={[{ value: 'all', label: L('All Categories', '全部类别') }].concat(EXP_CATS.map((c) => ({ value: c, label: catLabel(c) })))} />}>
+      {tab === 'expenses' && <Panel title={L('Operating Expenses', '运营费用')} right={<Select value={cat} onChange={(v) => { setCat(v); setPage(1); }} options={[{ value: 'all', label: L('All Categories', '全部类别') }].concat(cats.options)} />}>
         <p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Costs that do not come from stock issues, metered utilities or payroll (those are costed automatically).', '记录非物料领用、非计量公用事业、非工资类的成本（这些已自动核算）。')}</p>
         <Async q={exps}>{(x) => <>
           <Table rows={x.rows} empty={L('No expenses', '暂无费用')} columns={[

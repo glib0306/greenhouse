@@ -8,6 +8,8 @@ const { Router, bad, notFound, conflict } = require('../lib/http');
 const { requirePerm, audit } = require('../lib/auth');
 const { mount, coerce } = require('../lib/resource');
 const { money, erpSettings, nextDocNo, attendanceHours, computePayroll, insertRow, updateRow } = require('../lib/erp');
+const chain = require('../lib/chain');
+const { checkLookup } = require('../lib/lookups');
 const db = require('../db');
 
 const r = new Router();
@@ -31,8 +33,11 @@ const defs = {
   expenses: {
     table: 'expenses', perm: 'finance', search: ['t.exp_no', 't.description'], filters: { category: 't.category', greenhouse_id: 't.greenhouse_id' }, order: 't.exp_date DESC, t.id DESC',
     select: 'SELECT t.*, g.code AS greenhouse_code, s.name AS supplier_name FROM expenses t LEFT JOIN greenhouses g ON g.id=t.greenhouse_id LEFT JOIN suppliers s ON s.id=t.supplier_id',
-    fields: { exp_date: D({ required: true }), category: E(['rent', 'utilities', 'transport', 'packaging', 'maintenance', 'insurance', 'marketing', 'office', 'tax_fees', 'other'], { required: true }), description: S({ required: true, max: 200 }), amount: N({ required: true, min: 0.01 }), greenhouse_id: I(), supplier_id: I() },
-    beforeSave: async function (d, req, ex) { if (!ex) { d.exp_no = await nextDocNo(db.query, 'expenses', 'exp_no', 'EXP-' + year() + '-'); d.user_id = req.user.id; } }
+    fields: { exp_date: D({ required: true }), category: S({ required: true, max: 40 }), description: S({ required: true, max: 200 }), amount: N({ required: true, min: 0.01 }), greenhouse_id: I(), supplier_id: I() },
+    beforeSave: async function (d, req, ex) {
+      await checkLookup('expense_category', d.category, 'category', ex && ex.category);
+      if (!ex) { d.exp_no = await nextDocNo(db.query, 'expenses', 'exp_no', 'EXP-' + year() + '-'); d.user_id = req.user.id; }
+    }
   },
   attendance: {
     table: 'attendance', perm: 'hr', filters: { employee_id: 't.employee_id', work_date: 't.work_date', status: 't.status' }, order: 't.work_date DESC, e.code',
@@ -187,8 +192,16 @@ r.post('/sales-orders/:id/confirm', requirePerm('sales:write'), async function (
     const limit = Number(cu.credit_limit), exposure = money(Number(cu.open_ar) + Number(cu.open_so) + Number(so.total));
     if (limit > 0 && exposure > limit && !(req.body && req.body.override_credit === true)) throw conflict('Credit limit exceeded: exposure ' + exposure + ' > limit ' + limit);
     await c.query("UPDATE sales_orders SET status='confirmed' WHERE id=?", [so.id]);
-    await audit(req, 'confirm', 'sales_orders', so.id, { exposure: exposure, limit: limit });
-    return { id: so.id, status: 'confirmed' };
+    // Supply check (ERP -> MES): lines not covered by traced batches, fresh stock or planned production are reported
+    const f = await chain.fulfilment(c.query.bind(c), so.id);
+    // Short lines are planned straight away (production orders scheduled back from the delivery date), unless disabled
+    let planned = [];
+    if (f.status === 'short') {
+      const auto = (await c.query("SELECT svalue FROM settings WHERE skey='erp.auto_plan_production'"))[0];
+      if (!auto || auto.svalue !== 'false') planned = (await chain.planProduction(c.query.bind(c), so.id, { user_id: req.user.id, nextNo: nextDocNo })).created;
+    }
+    await audit(req, 'confirm', 'sales_orders', so.id, { exposure: exposure, limit: limit, supply: f.status, planned: planned.map(function (x) { return x.order_no; }) });
+    return { id: so.id, status: 'confirmed', supply: planned.length ? 'planned' : f.status, short_lines: planned.length ? 0 : f.short_lines, planned: planned };
   });
 });
 
@@ -254,6 +267,40 @@ r.get('/sales/available-batches', requirePerm('sales:read'), async function () {
   return { rows: await db.query("SELECT b.id, b.batch_no, b.crop_id, c.name_en AS crop_name, c.name_zh AS crop_name_zh, v.name AS variety_name, b.yield_kg, b.quality_grade, b.harvest_date, " +
     "ROUND(b.yield_kg - IFNULL((SELECT SUM(l.quantity) FROM sales_order_lines l JOIN sales_orders so ON so.id=l.sales_order_id WHERE l.batch_id=b.id AND l.unit='kg' AND so.status<>'cancelled'),0),2) AS available_kg " +
     "FROM batches b JOIN crops c ON c.id=b.crop_id LEFT JOIN varieties v ON v.id=b.variety_id WHERE b.status='completed' AND b.yield_kg > 0 ORDER BY b.harvest_date DESC LIMIT 200") };
+});
+
+/**
+ * What the order form needs while an order is being written: the customer's credit position, and for each active crop
+ * the free harvested stock, what is growing for stock and ready by the delivery date, and the last prices (this
+ * customer's first, else anyone's). ?customer_id=&due=YYYY-MM-DD&exclude=<sales order id being edited>
+ */
+r.get('/sales/order-context', requirePerm('sales:read'), async function (req) {
+  const cid = Number(req.query.customer_id) || 0; const exclude = Number(req.query.exclude) || 0;
+  const due = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.due || '')) ? String(req.query.due) : null;
+  let customer = null;
+  if (cid) {
+    const c = await db.one("SELECT id, code, name, name_zh, credit_limit, payment_terms_days, status, " +
+      "(SELECT IFNULL(SUM(total-paid_amount),0) FROM invoices WHERE customer_id=customers.id AND kind='ar' AND status IN ('open','partial')) AS open_ar, " +
+      "(SELECT IFNULL(SUM(total-paid_amount),0) FROM invoices WHERE customer_id=customers.id AND kind='ar' AND status IN ('open','partial') AND due_date < CURDATE()) AS overdue_ar, " +
+      "(SELECT IFNULL(SUM(total),0) FROM sales_orders WHERE customer_id=customers.id AND status IN ('confirmed','delivered') AND id<>?) AS open_so FROM customers WHERE id=?", [exclude, cid]);
+    if (c) {
+      const limit = Number(c.credit_limit), exposure = money(Number(c.open_ar) + Number(c.open_so));
+      customer = Object.assign(c, { credit_limit: limit, open_ar: Number(c.open_ar), overdue_ar: Number(c.overdue_ar), open_so: Number(c.open_so), exposure: exposure, headroom: limit > 0 ? money(limit - exposure) : null });
+    }
+  }
+  const crops = await db.query("SELECT id FROM crops WHERE status='active' ORDER BY id");
+  const prices = await db.query("SELECT l.crop_id, l.unit, l.unit_price, so.customer_id FROM sales_order_lines l JOIN sales_orders so ON so.id=l.sales_order_id " +
+    "WHERE l.crop_id IS NOT NULL AND so.status<>'cancelled' AND l.unit_price > 0 ORDER BY so.order_date DESC, l.id DESC LIMIT 2000");
+  const out = {};
+  for (const cr of crops) {
+    const sp = await chain.freeSupplyKg(db.query, cr.id, exclude, due);
+    const mine = prices.filter(function (p) { return p.crop_id === cr.id; });
+    const own = mine.filter(function (p) { return p.customer_id === cid; })[0]; const any = mine[0];
+    const ready = sp.batches.map(function (b) { return b.ready; }).filter(Boolean).sort();
+    out[cr.id] = { stock_kg: sp.stock, growing_kg: money(sp.growing), next_ready: ready[0] || null,
+      last_price: own ? Number(own.unit_price) : any ? Number(any.unit_price) : null, last_unit: own ? own.unit : any ? any.unit : null, price_source: own ? 'customer' : any ? 'any' : null };
+  }
+  return { customer: customer, crops: out };
 });
 
 r.get('/sales/stats', requirePerm('sales:read'), async function () {
@@ -401,14 +448,15 @@ r.del('/purchase-orders/:id', requirePerm('purchasing:delete'), async function (
   });
 });
 
-/** Reorder suggestions: active materials below minimum stock, minus quantities already on open purchase orders. */
+/** Purchase suggestions (logic in lib/chain.js purchaseSuggestions). */
 r.get('/purchasing/suggestions', requirePerm('purchasing:read'), async function () {
-  const rows = await db.query("SELECT m.id, m.code, m.name, m.name_zh, m.unit, m.current_stock, m.min_stock, m.unit_cost, m.supplier_id, s.name AS supplier_name, " +
-    "IFNULL((SELECT SUM(GREATEST(0, l.quantity - l.received_qty)) FROM purchase_order_lines l JOIN purchase_orders po ON po.id=l.purchase_order_id WHERE l.material_id=m.id AND po.status IN ('draft','ordered','partial')),0) AS on_order " +
-    "FROM materials m LEFT JOIN suppliers s ON s.id=m.supplier_id WHERE m.status='active' AND m.current_stock < m.min_stock ORDER BY m.current_stock / NULLIF(m.min_stock,0)");
-  // Order up to twice the minimum, net of what is already on open purchase orders
-  rows.forEach(function (x) { x.suggested_qty = Math.ceil(Math.max(0, Number(x.min_stock) * 2 - Number(x.current_stock) - Number(x.on_order))); });
-  return { rows: rows };
+  return { rows: await chain.purchaseSuggestions(db.query) };
+});
+/** Draft purchase orders for production shortfalls now (also runs hourly when erp.auto_purchase_drafts is on). */
+r.post('/purchasing/auto-drafts', requirePerm('purchasing:write'), async function (req) {
+  const res = await db.transaction(function (c) { return chain.autoPurchaseDrafts(c.query.bind(c), { user_id: req.user.id }); });
+  await audit(req, 'auto_draft', 'purchase_orders', null, { created: res.created.map(function (x) { return x.po_no; }) });
+  return res;
 });
 
 r.get('/purchasing/stats', requirePerm('purchasing:read'), async function () {

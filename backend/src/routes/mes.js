@@ -4,6 +4,7 @@ const { Router, bad, notFound, conflict } = require('../lib/http');
 const { requirePerm, audit } = require('../lib/auth');
 const { coerce } = require('../lib/resource');
 const { nextNo } = require('./resources');
+const chain = require('../lib/chain');
 const db = require('../db');
 
 const r = new Router();
@@ -104,7 +105,7 @@ r.post('/batches', requirePerm('production:write'), async function (req) {
   const cols = Object.keys(d);
   const ins = await db.query('INSERT INTO batches (' + cols.join(',') + ') VALUES (' + cols.map(function () { return '?'; }).join(',') + ')', cols.map(function (k) { return d[k]; }));
   await db.query('INSERT INTO batch_events (batch_id, stage, description, occurred_at) VALUES (?,?,?,?)', [ins.insertId, 'seeds', 'Batch registered' + (d.seed_lot ? ', seed lot ' + d.seed_lot : ''), d.start_date + ' 08:00:00']);
-  await audit(req, 'create', 'batches', ins.insertId, d);
+  await audit(req, 'create', 'batches', ins.insertId, d); require('../cps/engine').requestTargets(); require('../lib/chain').clearGrowingCache(); // the greenhouse's climate target follows the new batch
   return { id: ins.insertId, batch_no: d.batch_no };
 });
 
@@ -123,6 +124,7 @@ r.post('/batches/:id/status', requirePerm('production:write'), async function (r
   const batch = await db.one('SELECT * FROM batches WHERE id=?', [req.params.id]);
   if (!batch) throw notFound();
   const sets = { status: status };
+  let climate = null;
   if (status === 'completed') {
     sets.harvest_date = b.harvest_date ? coerce('harvest_date', { type: 'date' }, b.harvest_date) : db.today();
     if (b.yield_kg !== undefined) sets.yield_kg = coerce('yield_kg', { type: 'number', min: 0 }, b.yield_kg);
@@ -131,13 +133,25 @@ r.post('/batches/:id/status', requirePerm('production:write'), async function (r
     const openNcr = await db.one("SELECT COUNT(*) AS n FROM ncrs WHERE batch_id=? AND status='open'", [batch.id]);
     if (openNcr.n) throw conflict('Batch has open nonconformance reports - close them before completing');
     if (failed.n && !b.override_quality) throw conflict('Batch has failed inspections; set override_quality with a reason to approve');
+    // CPS quality gate: a batch that grew outside its climate range needs a passed final inspection (or an override)
+    climate = await chain.climateCompliance(db.query, batch.id, sets.harvest_date);
+    if (climate && climate.status === 'at_risk' && !b.override_quality) {
+      const fin = await db.one("SELECT COUNT(*) AS n FROM quality_inspections WHERE batch_id=? AND inspection_type='final' AND result='passed'", [batch.id]);
+      if (!fin.n) throw conflict('Climate compliance was ' + climate.score + '% of growing hours (below ' + climate.thresholds.watch + '%): record a passed final inspection or set override_quality to harvest');
+    }
   }
   if (b.dispatch_destination) { sets.dispatch_destination = coerce('dispatch_destination', { type: 'string' }, b.dispatch_destination); sets.dispatched_at = db.now(); }
   const keys = Object.keys(sets);
   await db.query('UPDATE batches SET ' + keys.map(function (k) { return k + '=?'; }).join(', ') + ' WHERE id=?', keys.map(function (k) { return sets[k]; }).concat([batch.id]));
   if (status === 'completed') await db.query('INSERT INTO batch_events (batch_id, stage, description, occurred_at) VALUES (?,?,?,?)', [batch.id, 'harvest', 'Harvested' + (sets.yield_kg ? ' ' + sets.yield_kg + ' kg' : ''), db.now()]);
+  if (climate && climate.score !== null) {
+    await chain.storeClimate(db.query, batch.id, climate);
+    await db.query('INSERT INTO batch_events (batch_id, stage, description, occurred_at) VALUES (?,?,?,?)', [batch.id, 'climate', 'CPS climate compliance ' + climate.score + '% (' + climate.status + '), ' + climate.alarms.total + ' alarms', db.now()]);
+  }
   if (sets.dispatched_at) await db.query('INSERT INTO batch_events (batch_id, stage, description, occurred_at) VALUES (?,?,?,?)', [batch.id, 'dispatch', 'Dispatched to ' + sets.dispatch_destination, db.now()]);
-  await audit(req, 'status', 'batches', batch.id, sets);
+  // Local AI: compare the stored yield predictions with the actual harvest (drift check for self-learning)
+  if (status === 'completed') await require('../lib/ai').resolveBatch(batch.id);
+  await audit(req, 'status', 'batches', batch.id, sets); require('../cps/engine').requestTargets(); require('../lib/chain').clearGrowingCache(); 
   return { ok: true };
 });
 
@@ -155,7 +169,9 @@ async function trace(batchId) {
     db.query("SELECT metric, ROUND(AVG(value),2) AS avg, ROUND(MIN(value),2) AS min, ROUND(MAX(value),2) AS max, MAX(unit) AS unit, COUNT(*) AS samples, GROUP_CONCAT(DISTINCT source) AS sources FROM sensor_readings WHERE greenhouse_id=? AND recorded_at BETWEEN ? AND ? AND quality='good' AND metric IN ('temperature','humidity','co2','light','soil_moisture') GROUP BY metric", [b.greenhouse_id, b.start_date + ' 00:00:00', end + ' 23:59:59']),
     db.query('SELECT code, name, subtype, protocol FROM devices WHERE greenhouse_id=? AND (zone_id=? OR zone_id IS NULL) ORDER BY device_type, code', [b.greenhouse_id, b.zone_id])
   ]);
-  return { batch: b, events: events, materials: materials, tasks: tasks, inspections: inspections, irrigation: irrigation, environment: env, equipment: devices, forward: { harvest_date: b.harvest_date, yield_kg: b.yield_kg, dispatch_destination: b.dispatch_destination, dispatched_at: b.dispatched_at } };
+  const climate = await chain.climateCompliance(db.query, b.id);
+  const sales = await db.query("SELECT so.id, so.so_no, so.status, c.name AS customer_name, l.quantity, l.unit, l.amount FROM sales_order_lines l JOIN sales_orders so ON so.id=l.sales_order_id JOIN customers c ON c.id=so.customer_id WHERE l.batch_id=? AND so.status<>'cancelled' ORDER BY so.order_date", [b.id]);
+  return { batch: b, climate: climate, sales: sales, events: events, materials: materials, tasks: tasks, inspections: inspections, irrigation: irrigation, environment: env, equipment: devices, forward: { harvest_date: b.harvest_date, yield_kg: b.yield_kg, dispatch_destination: b.dispatch_destination, dispatched_at: b.dispatched_at } };
 }
 r.get('/batches/:id/trace', requirePerm('production:read'), async function (req) { return trace(req.params.id); });
 

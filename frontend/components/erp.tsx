@@ -43,8 +43,9 @@ let lineSeq = 1;
 export const newLine = (o?: Partial<DocLine>): DocLine => Object.assign({ key: lineSeq++, description: '', quantity: '', unit: 'kg', unit_price: '' }, o || {});
 
 /** Editable document lines with live amounts and totals. kind 'so' = sales (batch / crop / free text), 'po' = purchase (material). */
-export function LinesEditor({ kind, lines, setLines, taxRate, options }: { kind: 'so' | 'po'; lines: DocLine[]; setLines: (l: DocLine[]) => void; taxRate: number; options: { batches?: any[]; crops?: any[]; materials?: any[] } }) {
+export function LinesEditor({ kind, lines, setLines, taxRate, options }: { kind: 'so' | 'po'; lines: DocLine[]; setLines: (l: DocLine[]) => void; taxRate: number; options: { batches?: any[]; crops?: any[]; materials?: any[]; cropInfo?: Record<string, any> } }) {
   const { L, lang } = useApp();
+  const info = (l: DocLine) => (!l.batch_id && l.crop_id && options.cropInfo ? options.cropInfo[String(l.crop_id)] : null);
   const set = (k: number, patch: Partial<DocLine>) => setLines(lines.map((l) => l.key === k ? Object.assign({}, l, patch) : l));
   const amount = (l: DocLine) => Math.round((Number(l.quantity) || 0) * (Number(l.unit_price) || 0) * 100) / 100;
   const sub = lines.reduce((t, l) => t + amount(l), 0); const tax = Math.round(sub * (Number(taxRate) || 0)) / 100;
@@ -53,7 +54,7 @@ export function LinesEditor({ kind, lines, setLines, taxRate, options }: { kind:
   return <div>
     <div className="table-wrap"><table className="tbl doc-lines">
       <thead><tr>
-        {kind === 'so' ? <><th style={{ width: 190 }}>{L('Batch (traced)', '批次（可追溯）')}</th><th style={{ width: 120 }}>{L('Crop', '作物')}</th></> : <th style={{ width: 260 }}>{L('Material', '物料')}</th>}
+        {kind === 'so' ? <><th style={{ width: 190 }}>{L('Batch (traced)', '批次（可追溯）')}</th><th style={{ width: 200 }}>{L('Crop', '作物')}</th></> : <th style={{ width: 260 }}>{L('Material', '物料')}</th>}
         <th>{L('Description', '描述')}</th><th className="num" style={{ width: 90 }}>{L('Qty', '数量')}</th><th style={{ width: 70 }}>{L('Unit', '单位')}</th>
         <th className="num" style={{ width: 96 }}>{L('Unit price', '单价')}</th><th className="num" style={{ width: 100 }}>{L('Amount', '金额')}</th><th style={{ width: 34 }} />
       </tr></thead>
@@ -64,7 +65,21 @@ export function LinesEditor({ kind, lines, setLines, taxRate, options }: { kind:
             set(l.key, b ? { batch_id: b.id, crop_id: b.crop_id, unit: 'kg', available: Number(b.available_kg), description: l.description || ((lang === 'zh' && b.crop_name_zh ? b.crop_name_zh : b.crop_name) + (b.variety_name ? ' ' + b.variety_name : '') + ' · ' + b.batch_no) } : { batch_id: null, available: null });
           }}><option value="">{L('— none —', '— 无 —')}</option>{(options.batches || []).map((b) => <option key={b.id} value={b.id}>{b.batch_no} · {lang === 'zh' && b.crop_name_zh ? b.crop_name_zh : b.crop_name} ({num(b.available_kg)} kg)</option>)}</select>
             {l.available !== null && l.available !== undefined && <span className={'hint ' + (Number(l.quantity) > l.available ? 'down' : '')}>{L('Available', '可售')} {num(l.available, 1)} kg</span>}</td>
-          <td><select className="input" value={l.crop_id || ''} disabled={!!l.batch_id} onChange={(e) => set(l.key, { crop_id: e.target.value || null })}><option value="">—</option>{(options.crops || []).map((c) => <option key={c.id} value={c.id}>{cropName(c)}</option>)}</select></td>
+          <td><select className="input" value={l.crop_id || ''} disabled={!!l.batch_id} onChange={(e) => {
+            const c = (options.crops || []).find((x) => String(x.id) === e.target.value); const ci = c && options.cropInfo ? options.cropInfo[String(c.id)] : null;
+            const patch: Partial<DocLine> = { crop_id: e.target.value || null };
+            // Fill what is still empty: the crop name, the unit and the last price it sold for (this customer's first)
+            if (c && !l.description) patch.description = cropName(c);
+            if (ci && ci.last_unit && (!l.quantity || l.unit === 'kg')) patch.unit = ci.last_unit;
+            if (ci && ci.last_price && (l.unit_price === '' || l.unit_price === null || l.unit_price === undefined)) patch.unit_price = ci.last_price;
+            set(l.key, patch);
+          }}><option value="">—</option>{(options.crops || []).map((c) => <option key={c.id} value={c.id}>{cropName(c)}</option>)}</select>
+            {info(l) && (() => { const ci = info(l); const q = l.unit === 'kg' ? Number(l.quantity) || 0 : 0; const have = ci.stock_kg + ci.growing_kg;
+              return <span className="hint" title={ci.price_source ? L('Last price', '上次价格') + ': ' + money(ci.last_price) + ' / ' + ci.last_unit + (ci.price_source === 'customer' ? L(' (this customer)', '（该客户）') : '') : ''}>
+                {L('Stock', '库存')} {num(ci.stock_kg, 0)} kg{ci.growing_kg > 0 ? ' · ' + L('growing', '在种') + ' ' + num(ci.growing_kg, 0) + ' kg' + (ci.next_ready ? ' (' + L('from', '自') + ' ' + String(ci.next_ready).slice(5, 10) + ')' : '') : ''}
+                {l.unit === 'kg' && q > have ? <span className="down"> · {L('short', '缺')} {num(q - have, 0)} kg → {L('production', '生产')}</span> : null}
+                {l.unit !== 'kg' && l.quantity ? <span> · {L('non-kg lines are produced to order', '非 kg 明细按单生产')}</span> : null}
+              </span>; })()}</td>
         </> : <td><select className="input" value={l.material_id || ''} onChange={(e) => { const m = (options.materials || []).find((x) => String(x.id) === e.target.value); set(l.key, m ? { material_id: m.id, unit: m.unit, unit_price: l.unit_price === '' ? m.unit_cost : l.unit_price } : { material_id: null }); }}>
           <option value="">{L('— select —', '— 请选择 —')}</option>{(options.materials || []).map((m) => <option key={m.id} value={m.id}>{matName(m)}</option>)}</select></td>}
         <td><input className="input" value={l.description || ''} onChange={(e) => set(l.key, { description: e.target.value })} placeholder={kind === 'so' ? L('Required', '必填') : L('Optional', '可选')} /></td>

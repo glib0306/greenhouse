@@ -32,7 +32,9 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
     // Emission factor is configurable; value below is a placeholder to be replaced with the officially published regional grid factor.
     'carbon.kg_per_kwh': '0.5703',
     // ERP: VAT on agricultural products (%), overtime multiplier, employee deductions (% of gross), default payment terms (days), standard day (h)
-    'erp.tax_rate': '9', 'erp.ot_multiplier': '1.5', 'erp.deduction_rate': '10.5', 'erp.terms_days': '30', 'erp.std_hours': '8',
+    'erp.tax_rate': '9', 'erp.ot_multiplier': '1.5', 'erp.deduction_rate': '10.5', 'erp.terms_days': '30', 'erp.std_hours': '8', 'cps.climate_tolerance_temp': '2', 'cps.climate_tolerance_hum': '5',
+    // Local AI self-learning: retrain after N new harvests / scouting observations; a new version must beat the active one by the margin
+    'ai.auto_retrain': 'true', 'ai.min_new_batches': '3', 'ai.min_new_scouting': '40', 'ai.promote_margin': '0.02', 'ai.drift_factor': '1.5',
     // Outdoor model for the simulator: cold-temperate monsoon (Dandong-like). Engineering limits must come from verified local data.
     'sim.outdoor': JSON.stringify({ mean: 8.5, amplitude: 16, coldest_doy: 15, diurnal: 5, humidity: 65, daylen_amp: 2.7, lux_winter: 35000, lux_summer: 85000, snow: true })
   };
@@ -51,9 +53,10 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
     viewer: ['Viewer', '访客', ['production:read', 'crops:read', 'inventory:read', 'quality:read', 'greenhouse:read', 'devices:read', 'climate:read', 'irrigation:read', 'maintenance:read', 'alarms:read', 'reports:read', 'analytics:read', 'labor:read', 'sales:read', 'purchasing:read']]
   };
   const roleId = {};
+  const COMPLIANCE = require('../src/migrate').COMPLIANCE_ROLE_DEFAULTS; const AIP = require('../src/migrate').AI_ROLE_DEFAULTS;
   for (const code of Object.keys(ROLES)) {
     roleId[code] = await ins('roles', { code: code, name: ROLES[code][0], name_zh: ROLES[code][1] });
-    for (const p of ROLES[code][2]) await ins('role_permissions', { role_id: roleId[code], permission: p });
+    for (const p of ROLES[code][2].concat(COMPLIANCE[code] || [], AIP[code] || [])) await ins('role_permissions', { role_id: roleId[code], permission: p });
   }
   const depts = {};
   for (const d of [['PRD', 'Production', '生产部'], ['TEC', 'Technical & Maintenance', '技术维修部'], ['QA', 'Quality Assurance', '质量部'], ['WH', 'Warehouse', '仓储部'], ['FIN', 'Finance & Administration', '财务行政部']]) depts[d[0]] = await ins('departments', { site_id: site, code: d[0], name: d[1], name_zh: d[2] });
@@ -81,6 +84,8 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
   ];
   const crop = {};
   for (const c of CROPS) crop[c[0]] = await ins('crops', { code: c[0], name_en: c[1], name_zh: c[2], category: c[3], temp_min: c[4], temp_max: c[5], hum_min: c[6], hum_max: c[7], light_min: c[8], light_max: c[9], ec_min: c[10], ec_max: c[11], irrigation_per_day: c[12], cycle_days_min: c[13], cycle_days_max: c[14], germination_requirements: c[15], production_method: c[16], harvest_conditions: c[17] });
+  // Plant form, growing system and starter photos of the crops (database-held; see src/catalogs.js)
+  console.log('[seed] catalogues: ' + (await require('../src/catalogs').ensureCatalogs(db.query)).join(', '));
   const STAGES = { 'CR-001': [['Sowing', '播种', 0, 1, 28, 32], ['Germination', '出苗', 1, 3, 28, 32], ['Seedling', '幼苗', 3, 10, 22, 28], ['Growing', '生长', 10, 20, 20, 26], ['Hardening', '炼苗', 20, 35, 15, 24]],
     'CR-002': [['Germination', '发芽', 0, 7, 25, 28], ['Seedling', '育苗', 7, 35, 20, 25], ['Vegetative', '营养生长', 35, 60, 18, 27], ['Fruiting', '结果', 60, 150, 18, 27]],
     'CR-003': [['Germination', '发芽', 0, 5, 25, 30], ['Seedling', '育苗', 5, 25, 20, 28], ['Vegetative', '营养生长', 25, 45, 20, 30], ['Fruiting', '结果', 45, 90, 20, 30]],
@@ -148,6 +153,8 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
     for (const r of [['If Temp > 26 °C → Ventilation ON', 'temperature', '>', 26, 0.8, 'ventilation_fan', 'on'], ['If Temp > 27 °C → Open roof window', 'temperature', '>', 27, 0.8, 'roof_vent', 'open'], ['If Temp < 18 °C → Heating ON', 'temperature', '<', 18, 1.0, 'heater', 'on'], ['If Humidity > 80 % → Dehumidify ON', 'humidity', '>', 80, 3, 'dehumidifier', 'on'], ['If Humidity > 85 % → Ventilation ON', 'humidity', '>', 85, 3, 'ventilation_fan', 'on'], ['If Light < 12,000 lx → Grow light ON', 'light', '<', 12000, 3000, 'grow_light', 'on'], ['If CO₂ < 400 ppm → CO₂ dosing ON', 'co2', '<', 400, 60, 'co2_doser', 'on']])
       await ins('automation_rules', { greenhouse_id: id, name: r[0], metric: r[1], operator: r[2], threshold: r[3], hysteresis: r[4], target_subtype: r[5], command: r[6] });
   }
+  // Temperature / humidity rules follow each greenhouse's crop target (offsets from it)
+  await require('../src/catalogs').ensureCatalogs(db.query);
   for (const a of [['temperature', '<', 12, 'critical', 'Temperature too low', '温度过低'], ['temperature', '>', 32, 'critical', 'Temperature too high', '温度过高'], ['temperature', '<', 16, 'major', 'Temperature below setpoint', '温度低于设定值'], ['humidity', '>', 92, 'major', 'Humidity too high', '湿度过高'], ['co2', '<', 330, 'major', 'CO₂ below setpoint', 'CO₂低于设定值'], ['tank_level', '<', 20, 'major', 'Water level low', '水位过低'], ['nutrient_a_level', '<', 15, 'minor', 'Nutrient tank A low', '营养液A罐液位低'], ['soil_moisture', '<', 18, 'minor', 'Growing-media moisture low', '基质湿度过低'], ['snow_load', '>', 0.4, 'critical', 'Roof snow load approaching limit', '屋面雪荷载接近上限']])
     await ins('alarm_rules', { metric: a[0], operator: a[1], threshold: a[2], level: a[3], message_en: a[4], message_zh: a[5] });
 
@@ -166,6 +173,19 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
     ['MT-0011', 'Nursery Soil Mix', '育秧营养土', 'MEDIA', 'bag', 900, 300, 22, 'SUP-002', null], ['MT-0012', 'Pump Seal Kit', '水泵密封件', 'PARTS', 'set', 6, 2, 180, 'SUP-005', null], ['MT-0013', 'Fan Belt', '风机皮带', 'PARTS', 'pcs', 10, 4, 65, 'SUP-005', null], ['MT-0014', 'Solenoid Valve DN25', '电磁阀 DN25', 'PARTS', 'pcs', 3, 4, 260, 'SUP-005', null], ['MT-0015', 'Seedling Shipping Box', '秧苗运输箱', 'PACK', 'pcs', 1500, 500, 2.5, 'SUP-002', null], ['MT-0016', 'Fungicide (Hymexazol)', '杀菌剂（恶霉灵）', 'CHEM', 'kg', 25, 10, 85, 'SUP-003', 200], ['MT-0017', 'Lettuce Seed (Green Crisp)', '生菜种子（绿脆）', 'SEEDS', 'g', 600, 150, 1.2, 'SUP-004', 300], ['MT-0018', 'Cucumber Seed (Jinyou)', '黄瓜种子（津优）', 'SEEDS', 'g', 450, 100, 2.2, 'SUP-001', 280]];
   const mat = {};
   for (const m of MAT) mat[m[0]] = await ins('materials', { code: m[0], name: m[1], name_zh: m[2], category_id: cat[m[3]], unit: m[4], current_stock: m[5], min_stock: m[6], unit_cost: m[7], supplier_id: sup[m[8]], expiry_date: m[9] === null ? null : dstr(m[9]), storage_location: 'WH-A' });
+
+  // Bill of materials per production unit (drives material requirements and purchase suggestions). Trays: 40% new
+  // trays per cycle, the rest are re-used; seed rates match the issues booked below.
+  const BOM = [
+    ['CR-001', 'trays', 'MT-0001', 0.025], ['CR-001', 'trays', 'MT-0010', 0.4], ['CR-001', 'trays', 'MT-0011', 0.0167],
+    ['CR-002', 'trays', 'MT-0007', 0.3], ['CR-002', 'trays', 'MT-0002', 0.02], ['CR-002', 'trays', 'MT-0004', 1],
+    ['CR-003', 'trays', 'MT-0018', 0.3], ['CR-003', 'trays', 'MT-0002', 0.02], ['CR-003', 'trays', 'MT-0004', 1],
+    ['CR-004', 'trays', 'MT-0017', 0.3], ['CR-004', 'trays', 'MT-0002', 0.02], ['CR-004', 'trays', 'MT-0004', 1],
+    ['CR-005', 'trays', 'MT-0002', 0.02], ['CR-005', 'trays', 'MT-0004', 1], ['CR-010', 'trays', 'MT-0002', 0.02], ['CR-010', 'trays', 'MT-0004', 1],
+    ['CR-002', 'plants', 'MT-0009', 0.01], ['CR-002', 'plants', 'MT-0003', 0.005], ['CR-002', 'plants', 'MT-0008', 0.005],
+    ['CR-004', 'plants', 'MT-0009', 0.004], ['CR-005', 'plants', 'MT-0009', 0.01], ['CR-005', 'plants', 'MT-0003', 0.005], ['CR-005', 'plants', 'MT-0008', 0.005]
+  ];
+  for (const x of BOM) await ins('crop_materials', { crop_id: crop[x[0]], unit: x[1], material_id: mat[x[2]], qty_per_unit: x[3] });
 
   // ---------- Production orders, batches, tasks, inspections (DEMO history) ----------
   const ORD = [
@@ -276,7 +296,12 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
     ['CUS-003', -13, 'invoiced', [[2, null, null, 0.5, 'kg', 8.2]], { issue: -9, paid: 0, payOff: 0 }],
     ['CUS-001', -4, 'confirmed', [[3, null, null, 0.45, 'kg', 7.9]], null],
     ['CUS-004', -6, 'delivered', [[null, 'CR-004', 'Fresh lettuce, Green Crisp, grade A', 420, 'kg', 11.5], [null, 'CR-012', 'Microgreens mix, 100 g punnets', 300, 'pcs', 6.8]], null],
-    ['CUS-005', 0, 'draft', [[4, null, null, 0.3, 'kg', 10.4], [null, 'CR-010', 'Vegetable seedlings, 72-cell trays', 800, 'trays', 18]], null]
+    ['CUS-005', 0, 'draft', [[4, null, null, 0.3, 'kg', 10.4], [null, 'CR-010', 'Vegetable seedlings, 72-cell trays', 800, 'trays', 18]], null],
+    // Make-to-order (value chain): [.., production order index planned for it, delivery offset]
+    ['CUS-001', -7, 'confirmed', [[null, 'CR-001', 'Rice seedling trays (machine transplanting), Dongdao 36', 17000, 'trays', 6.5]], null, 0, 25],
+    ['CUS-003', -2, 'confirmed', [[null, 'CR-001', 'Rice seedling trays (machine transplanting), Dongdao 36', 3600, 'trays', 6.5]], null, 11, 33],
+    ['CUS-002', -1, 'confirmed', [[null, 'CR-002', 'Tomato seedlings (Cherry), 128-cell trays', 2000, 'trays', 12]], null, 13, 38],
+    ['CUS-002', 0, 'draft', [[null, 'CR-004', 'Fresh lettuce, Green Crisp, grade A', 1500, 'kg', 11.5]], null, null, 5]
   ];
   // Regular trade over the last three months (oldest first so document numbers follow dates); older invoices are paid
   const HIST = [];
@@ -298,8 +323,9 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
     });
     const sub = m2(lines.reduce(function (t, l) { return t + l.amount; }, 0)), tax = m2(sub * TAX / 100);
     const delivered = o[2] === 'invoiced' || o[2] === 'delivered';
-    const soId = await ins('sales_orders', { so_no: 'SO-' + yr + '-' + String(soN).padStart(4, '0'), customer_id: cus[o[0]], order_date: dstr(o[1]), delivery_date: dstr(o[1] + 4), status: o[2], tax_rate: TAX, subtotal: sub, tax_amount: tax, total: m2(sub + tax), delivered_at: delivered ? dt(Math.min(0, o[1] + 4), '09:00') : null, created_by: 2 });
+    const soId = await ins('sales_orders', { so_no: 'SO-' + yr + '-' + String(soN).padStart(4, '0'), customer_id: cus[o[0]], order_date: dstr(o[1]), delivery_date: dstr(o[6] !== undefined ? o[6] : o[1] + 4), status: o[2], tax_rate: TAX, subtotal: sub, tax_amount: tax, total: m2(sub + tax), delivered_at: delivered ? dt(Math.min(0, o[1] + 4), '09:00') : null, created_by: 2 });
     for (const l of lines) await ins('sales_order_lines', Object.assign({ sales_order_id: soId }, l));
+    if (o[5] !== undefined && o[5] !== null) await db.query('UPDATE production_orders SET sales_order_id=?, customer=(SELECT name FROM customers WHERE id=?) WHERE id=?', [soId, cus[o[0]], orders[o[5]].id]);
     if (o[4]) { const terms = (await db.one('SELECT payment_terms_days AS t FROM customers WHERE id=?', [cus[o[0]]])).t; await invoice('ar', { customer_id: cus[o[0]] }, { sales_order_id: soId }, o[4].issue, terms, sub, o[4].paid, o[4].payOff); }
   }
   // [supplier, order offset, expected offset, status, lines [material, qty, price, received], receipt offset, bill {issue, paid, payOff}]
@@ -374,6 +400,114 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
   await db.query("UPDATE devices SET status='maintenance' WHERE id IN (?, ?)", [devId['GH-01/FAN-2'], devId['GH-01/FP-1']]);
   for (const c of [['GH-01/TH-1', -30, 'pass', 24.0, 24.2], ['GH-01/CO2-1', -30, 'adjusted', 800, 836], ['GH-02/TH-1', -200, 'pass', 25.0, 25.3]]) await ins('calibration_records', { device_id: devId[c[0]], calibrated_at: dstr(c[1]), technician_id: emps[7], reference_value: c[3], measured_value: c[4], result: c[2], next_due: dstr(c[1] + 180) });
 
+  // ---------- ISO 9001 quality management system (DEMO): documents, audits, management review, risks, objectives ----------
+  {
+    const { nextDocNo } = require('../src/lib/erp');
+    const qms = require('../src/lib/qms');
+    const MGR = 2, QA = 3; // users: manager approves, agronomist (QA) prepares
+    const months = function (offsetDays, m) { const x = new Date(Date.now() + offsetDays * DAY); x.setMonth(x.getMonth() + m); return x.getFullYear() + '-' + pad(x.getMonth() + 1) + '-' + pad(x.getDate()); };
+    const body = function (purpose, steps) { return '1. Purpose\n' + purpose + '\n\n2. Scope\nDandong Seedling Center: all greenhouses, warehouse and offices.\n\n3. Procedure\n' + steps.map(function (s, i) { return '3.' + (i + 1) + ' ' + s; }).join('\n') + '\n\n4. Records\nRecords are kept in Greenhouse IIMS and retained for at least 3 years.'; };
+    // [no, type, clause, title, title_zh, owner, revisions [[offset, summary]], review months, content, draft {summary} | null]
+    const DOCS = [
+      ['QM-01', 'manual', '4.4', 'Quality Manual', '质量手册', 4, [[-700, 'First issue'], [-300, 'Added ERP sales and purchasing processes']], 12, body('Describes the quality management system of the Dandong Seedling Center, its scope, processes and their interaction.', ['Scope of the QMS: production of rice and vegetable seedlings, incl. sales and purchasing. Clause 8.3 (design) is not applicable.', 'Process map: planning -> sowing -> germination -> growing -> hardening -> inspection -> dispatch, supported by climate control, irrigation, maintenance and purchasing.', 'Each process has an owner, documented procedure and KPIs tracked as quality objectives.']), null],
+      ['QP-01', 'policy', '5.2', 'Quality Policy', '质量方针', 0, [[-400, 'First issue']], 12, 'We supply healthy, true-to-variety seedlings on time.\nWe meet customer, statutory and regulatory requirements.\nWe measure our processes, learn from nonconformities and continually improve the quality management system.\n\nSigned: Production Manager', null],
+      ['QP-02', 'procedure', '7.5', 'Control of Documented Information', '成文信息控制程序', 4, [[-680, 'First issue']], 24, body('Ensures documents are approved before use, kept current, and obsolete versions are not used.', ['Drafts are prepared by the document owner in Greenhouse IIMS.', 'A person other than the author approves the draft; the system records approver and date.', 'Approved documents are reviewed at the interval set per document.', 'Obsolete documents are withdrawn in the system and kept as records.']), null],
+      ['QP-03', 'procedure', '9.2', 'Internal Audit', '内部审核程序', 4, [[-680, 'First issue'], [-210, 'Auditor independence rule added']], 24, body('Plans and performs internal audits to verify that the QMS conforms and is effective.', ['The QA department prepares an annual audit programme covering all clauses at least once a year.', 'Auditors do not audit their own department.', 'Findings are classified as major or minor nonconformity, observation or opportunity for improvement.', 'Nonconformities raise an NCR and corrective action; the finding closes when the CAPA is complete.']), null],
+      ['QP-04', 'procedure', '8.7', 'Control of Nonconforming Output', '不合格输出控制程序', 4, [[-660, 'First issue']], 24, body('Prevents unintended use or delivery of nonconforming seedlings.', ['Failed inspections automatically open an NCR and place the batch on hold.', 'QA decides on disposition: rework, downgrade, scrap or concession.', 'Released batches require a passed final inspection.']), null],
+      ['QP-05', 'procedure', '10.2', 'Corrective Action', '纠正措施程序', 4, [[-660, 'First issue']], 24, body('Eliminates the causes of nonconformities so they do not recur.', ['Root cause is determined for each major NCR.', 'Corrective actions have an owner and due date (CAPA).', 'Effectiveness is verified before the NCR is closed.']), null],
+      ['QP-06', 'procedure', '8.4', 'Purchasing and Supplier Evaluation', '采购与供应商评价程序', 5, [[-620, 'First issue']], 24, body('Ensures purchased seed, substrate and fertilizer conform to requirements.', ['Suppliers are evaluated yearly on on-time delivery and incoming inspection results.', 'Every seed lot gets an incoming germination test before use.', 'Only approved suppliers receive purchase orders.']), null],
+      ['WI-01', 'work_instruction', '8.5.1', 'Seed Soaking and Germination Test', '种子浸种与发芽试验作业指导书', 4, [[-600, 'First issue'], [-330, 'Soaking temperature changed to 30 C'], [-120, 'Germination threshold raised to 85%']], 12, body('Defines seed soaking and the germination test for rice seed lots.', ['Soak seed at 30 C for 48 h, changing water every 12 h.', 'Germination test: 4 x 100 seeds, count after 5 days.', 'Lots below 85% germination are rejected (NCR).']), { summary: 'Add pre-soak disinfection step' }],
+      ['WI-02', 'work_instruction', '7.1.5', 'Sensor Calibration', '传感器校准作业指导书', 7, [[-560, 'First issue']], 24, body('Keeps climate sensors within accuracy so that automatic control is reliable.', ['Temperature/humidity sensors: compare with reference thermo-hygrometer every 180 days.', 'CO2 sensors: two-point calibration every 180 days.', 'Out-of-tolerance results: adjust, record, and assess the effect on affected batches.']), null],
+      ['WI-03', 'work_instruction', '8.5.2', 'Batch Labelling and Traceability', '批次标识与追溯作业指导书', 0, [[-540, 'First issue']], 24, body('Ensures every tray can be traced to its seed lot, inputs and operations.', ['Each batch receives a batch number at sowing; tray labels show batch number and sowing date.', 'Material issues and operations are recorded against the batch in Greenhouse IIMS.', 'Dispatches record the customer and sales order.']), null],
+      ['F-01', 'form', '8.6', 'Incoming Inspection Record', '来料检验记录表', 4, [[-520, 'First issue']], 24, 'Fields: date, supplier, material, lot number, quantity, sample size, parameters tested (germination %, moisture %, purity %), result, inspector, decision (accept / reject / concession).', null],
+      ['WI-04', 'work_instruction', '8.5.1', 'Fertigation Recipe Change', '水肥配方变更作业指导书', 2, [], 12, body('Controls changes to nutrient recipes in irrigation plans.', ['Proposed recipe changes are trialled on one zone for 7 days.', 'EC and pH limits are updated in the irrigation plan only after QA approval.']), { summary: 'First issue' }]
+    ];
+    for (const dc of DOCS) {
+      const revs = dc[6];
+      const last = revs[revs.length - 1];
+      const eff = last ? dstr(last[0]) : null;
+      const docId = await ins('qms_documents', { doc_no: dc[0], title: dc[3], title_zh: dc[4], doc_type: dc[1], clause: dc[2], owner_id: emps[dc[5]], status: last ? 'approved' : 'draft', current_revision: revs.length, effective_date: eff, review_months: dc[7], next_review: last ? months(last[0], dc[7]) : null, last_reviewed: eff, created_by: QA, created_at: dt(revs.length ? revs[0][0] - 3 : -6, '09:00') });
+      for (let i = 0; i < revs.length; i++) await ins('qms_document_revisions', { document_id: docId, revision: i + 1, content: i === revs.length - 1 ? dc[8] : dc[8].replace(/\n\n4\. Records[\s\S]*$/, ''), change_summary: revs[i][1], status: i === revs.length - 1 ? 'approved' : 'superseded', prepared_by: QA, prepared_at: dt(revs[i][0] - 3, '10:00'), approved_by: MGR, approved_at: dt(revs[i][0], '15:30') });
+      if (dc[9]) await ins('qms_document_revisions', { document_id: docId, revision: revs.length + 1, content: dc[8] + (revs.length ? '\n\n(Draft) 3.0 Disinfect seed in 1% sodium hypochlorite for 10 min before soaking.' : ''), change_summary: dc[9].summary, status: 'draft', prepared_by: QA, prepared_at: dt(-2, '11:00') });
+    }
+
+    // Internal audit programme. [offset, status, title, dept, lead auditor, clauses, auditee, conclusion, findings [type, clause, description, evidence, capa {desc, owner, due, done}]]
+    const AUD = [
+      [-150, 'completed', 'Production process control', 'PRD', 4, '8.5, 8.5.2', 'Wang Lei', 'Seedling production is well controlled and traceable. One minor nonconformity on tray labelling.', [
+        ['minor_nc', '8.5.2', 'Two trays in GH-01 zone B had labels without sowing date.', 'Trays B-14 and B-15 observed during walk-through', { desc: 'Reprint labels with sowing date; add label check to the sowing checklist', owner: 1, due: -135, done: -137 }],
+        ['observation', '8.5.1', 'Operators keep personal notes of irrigation adjustments outside the system.', 'Notebook at GH-02 irrigation panel', null],
+        ['opportunity', '8.5.1', 'Hardening duration could be optimised per variety using the climate history.', 'Batch records 2025', null]]],
+      [-60, 'completed', 'Purchasing and supplier control', 'WH', 4, '8.4', 'Zhao Min', 'Purchasing follows the procedure, but supplier evaluation is incomplete.', [
+        ['major_nc', '8.4.1', 'No evaluation on record for the growing media supplier, which delivered three lots this year.', 'Supplier file Liaoning Substrate Co. - no evaluation', { desc: 'Evaluate all active suppliers and approve or remove them from the supplier list', owner: 5, due: 10, done: null }],
+        ['observation', '8.4.3', 'Purchase orders do not state the acceptance criteria for seed germination.', 'PO sample of 5', null]]],
+      [-20, 'completed', 'Calibration and maintenance', 'TEC', 0, '7.1.3, 7.1.5', 'Liu Yang', 'Maintenance is effective; calibration of one humidity sensor is overdue.', [
+        ['minor_nc', '7.1.5', 'Temperature/humidity sensor GH-02/TH-1 is past its calibration due date.', 'Calibration record: last calibrated 200 days ago, due every 180 days', { desc: 'Calibrate GH-02/TH-1 and review readings since the due date', owner: 7, due: 5, done: null }],
+        ['opportunity', '7.1.3', 'Pump run-hours could trigger preventive maintenance automatically.', 'PM plans are calendar based only', null]]],
+      [25, 'planned', 'Quality management system and document control', 'QA', 3, '4.4, 7.5, 9.1', 'Chen Jing', null, []],
+      [80, 'planned', 'Competence, training and records', 'FIN', 4, '7.1.2, 7.2', 'Ma Li', null, []]
+    ];
+    const auditSeq = {};
+    for (const a of AUD) {
+      const yr = dstr(a[0]).slice(0, 4); auditSeq[yr] = (auditSeq[yr] || 0) + 1;
+      const no = 'IA-' + yr + '-' + String(auditSeq[yr]).padStart(4, '0');
+      const aid = await ins('qms_audits', { audit_no: no, title: a[2], scope: a[2] + ' at the Dandong Seedling Center', clauses: a[5], department_id: depts[a[3]], lead_auditor_id: emps[a[4]], auditee: a[6], planned_date: dstr(a[0]), actual_date: a[1] === 'completed' ? dstr(a[0]) : null, status: a[1], conclusion: a[7], created_at: dt(a[0] - 40, '09:00') });
+      let fn = 0;
+      for (const f of a[8]) {
+        fn++;
+        let ncrId = null;
+        if (f[4]) {
+          ncrId = await ins('ncrs', { ncr_no: await nextDocNo(db.query, 'ncrs', 'ncr_no', 'NCR-'), description: ('Audit ' + no + '-F' + pad(fn) + ' (clause ' + f[1] + '): ' + f[2]).slice(0, 255), severity: f[0] === 'major_nc' ? 'major' : 'minor', status: f[4].done !== null ? 'closed' : 'open', created_at: dt(a[0], '16:00'), closed_at: f[4].done !== null ? dt(f[4].done, '17:00') : null });
+          await ins('capas', { capa_no: await nextDocNo(db.query, 'capas', 'capa_no', 'CAPA-'), ncr_id: ncrId, action_type: 'corrective', description: f[4].desc, owner_id: emps[f[4].owner], due_date: dstr(f[4].due), status: f[4].done !== null ? 'completed' : 'open', completed_at: f[4].done !== null ? dt(f[4].done, '16:00') : null });
+        }
+        const closed = f[4] ? f[4].done !== null : f[0] === 'observation';
+        await ins('qms_audit_findings', { audit_id: aid, finding_no: no + '-F' + pad(fn), clause: f[1], finding_type: f[0], description: f[2], evidence: f[3], ncr_id: ncrId, status: closed ? 'closed' : 'open', closed_at: closed ? dt(f[4] ? f[4].done : a[0] + 14, '17:00') : null, created_at: dt(a[0], '15:00') });
+      }
+    }
+
+    // Risks and opportunities. [kind, title, process, clause, L, I, treatment, controls, residual L, I, owner, review offset, status, description, actions [[desc, owner, due, done]]]
+    const RISKS = [
+      ['risk', 'Power outage during a cold snap stops greenhouse heating', 'Climate control', '7.1.3', 3, 5, 'mitigate', 'Diesel backup generator; low-temperature alarms to on-call technician', 2, 5, 3, 30, 'open', 'Winter grid failures (snow, ice) can cut heating; seedlings are lost below 5 C within hours.', [['Monthly generator test run under load', 3, 15, null], ['Install automatic transfer switch', 3, -40, -45]]],
+      ['risk', 'Key staff shortage during the spring sowing peak', 'Production', '7.1.2', 4, 4, 'mitigate', 'Overtime; cross-training of warehouse staff', 3, 3, 0, 60, 'open', 'Sowing for rice seedlings is concentrated in 3 weeks; absences delay sowing and deliveries.', []],
+      ['risk', 'Seed lot with low germination reaches production', 'Purchasing', '8.4', 3, 4, 'mitigate', 'Incoming germination test for every seed lot (WI-01)', 1, 4, 4, 90, 'monitoring', 'Low germination causes empty cells, NCRs and late deliveries.', [['Add incoming germination test for every seed lot', 4, -100, -104]]],
+      ['risk', 'Single supplier for growing media', 'Purchasing', '8.4', 3, 4, 'mitigate', 'Safety stock of 2 weeks', 2, 4, 5, 45, 'open', 'A supply interruption would stop sowing.', [['Qualify a second growing media supplier', 5, 40, null]]],
+      ['risk', 'Sensor drift causes wrong climate control', 'Climate control', '7.1.5', 2, 4, 'mitigate', 'Calibration every 180 days (WI-02); plausibility alarms', 1, 4, 7, 20, 'monitoring', 'Uncalibrated sensors can make ventilation and heating act on wrong values.', []],
+      ['risk', 'Loss of production and quality records', 'IT / records', '7.5.3', 2, 5, 'mitigate', 'Automatic nightly database backup with checksum; offline server', 1, 5, 3, 120, 'monitoring', 'Records are needed for traceability and customer claims.', []],
+      ['opportunity', 'Supply seedlings to new export customers', 'Sales', '6.1', 3, 4, 'exploit', 'Export customer already served; capacity in GH-04', null, null, 0, 90, 'open', 'Demand from cross-border customers is growing.', [['Prepare export documentation checklist', 8, 30, null]]],
+      ['opportunity', 'Use climate history to cut heating energy', 'Climate control', '6.1', 3, 3, 'enhance', '60 days of 15-minute climate data available', null, null, 4, 60, 'open', 'Night setpoints may be lowered for hardened batches.', []]
+    ];
+    const riskIds = [];
+    const rn = { risk: 0, opportunity: 0 };
+    for (const k of RISKS) {
+      rn[k[0]]++;
+      const id = await ins('qms_risks', { risk_no: (k[0] === 'risk' ? 'RSK-' : 'OPP-') + String(rn[k[0]]).padStart(4, '0'), kind: k[0], title: k[1], description: k[13], process: k[2], clause: k[3], likelihood: k[4], impact: k[5], treatment: k[6], controls: k[7], residual_likelihood: k[8], residual_impact: k[9], owner_id: emps[k[10]], review_date: dstr(k[11]), status: k[12], created_at: dt(-240 + riskIds.length * 9, '10:00') });
+      riskIds.push(id);
+      for (const a of k[14]) await ins('qms_actions', { action_no: await nextDocNo(db.query, 'qms_actions', 'action_no', 'ACT-' + dstr(a[3] !== null ? a[3] : -10).slice(0, 4) + '-'), source_type: 'risk', source_id: id, description: a[0], owner_id: emps[a[1]], due_date: dstr(a[2]), status: a[3] !== null ? 'completed' : 'open', completed_at: a[3] !== null ? dt(a[3], '16:00') : null, created_at: dt(-200, '10:00') });
+    }
+
+    // Quality objectives, measured live. [code, title, title_zh, metric, target, direction, period, owner, manual]
+    const OBJ = [
+      ['QO-01', 'Keep the inspection pass rate at or above 95%', '检验合格率不低于 95%', 'quality_pass_rate', 95, 'min', 'month', 4, null],
+      ['QO-02', 'Deliver at least 95% of customer orders on time', '客户订单准时交货率不低于 95%', 'customer_otd', 95, 'min', 'quarter', 0, null],
+      ['QO-03', 'Suppliers deliver at least 90% of orders on time', '供应商准时交货率不低于 90%', 'supplier_otd', 90, 'min', 'quarter', 5, null],
+      ['QO-04', 'Close at least 90% of CAPAs by their due date', 'CAPA 按期关闭率不低于 90%', 'capa_on_time', 90, 'min', 'year', 4, null],
+      ['QO-05', 'All instruments within calibration', '仪表 100% 在校准有效期内', 'calibration_compliance', 100, 'min', 'month', 7, null],
+      ['QO-06', 'Preventive maintenance on schedule (95%)', '预防性维护按期率不低于 95%', 'pm_compliance', 95, 'min', 'month', 3, null],
+      ['QO-07', 'No more than 3 open nonconformance reports', '未关闭不合格报告不超过 3 项', 'open_ncrs', 3, 'max', 'month', 4, null],
+      ['QO-08', 'No more than 2 customer complaints per quarter', '每季度客户投诉不超过 2 起', 'manual', 2, 'max', 'quarter', 0, 1]
+    ];
+    for (const o of OBJ) await ins('qms_objectives', { code: o[0], title: o[1], title_zh: o[2], metric: o[3], target: o[4], direction: o[5], period: o[6], owner_id: emps[o[7]], manual_value: o[8], status: 'active', created_at: dt(-330, '09:00') });
+
+    // Management review: last one held ~6 months ago (inputs frozen at that date), the next one scheduled.
+    const heldOff = -190, held = dstr(heldOff);
+    const inputs = await qms.reviewInputs(db.query, qms.addDays(held, -365), held);
+    const mr = await ins('qms_reviews', { review_no: 'MR-' + held.slice(0, 4) + '-0001', review_date: held, chair_id: emps[0], attendees: 'Wang Lei (chair), Chen Jing (QA), Liu Yang (maintenance), Zhao Min (warehouse), Ma Li (finance)', status: 'held', held_at: dt(heldOff, '16:30'), created_at: dt(heldOff - 21, '09:00'),
+      minutes: 'Conclusion: the QMS is suitable and effective; supplier control and calibration need strengthening.\n\nDecisions:\n1. Introduce yearly supplier evaluation with on-time delivery and incoming inspection scores.\n2. Add an incoming germination test for every seed lot.\n3. Review calibration intervals for climate sensors.\n\nResources: approve purchase of a backup generator transfer switch.', inputs_json: JSON.stringify(inputs) });
+    for (const a of [['Introduce yearly supplier evaluation scoring', 5, -120, -125], ['Add incoming germination test for every seed lot', 4, -110, -104], ['Review calibration intervals for climate sensors', 7, -10, null]]) await ins('qms_actions', { action_no: await nextDocNo(db.query, 'qms_actions', 'action_no', 'ACT-' + held.slice(0, 4) + '-'), source_type: 'review', source_id: mr, description: a[0], owner_id: emps[a[1]], due_date: dstr(a[2]), status: a[3] !== null ? 'completed' : 'open', completed_at: a[3] !== null ? dt(a[3], '16:00') : null, created_at: dt(heldOff, '17:00') });
+    const next = dstr(20);
+    await ins('qms_reviews', { review_no: 'MR-' + next.slice(0, 4) + '-' + (next.slice(0, 4) === held.slice(0, 4) ? '0002' : '0001'), review_date: next, chair_id: emps[0], attendees: 'Wang Lei, Chen Jing, Liu Yang, Zhao Min, Ma Li', status: 'planned', created_at: dt(-5, '09:00') });
+    console.log('[seed] ISO 9001: ' + DOCS.length + ' documents, ' + AUD.length + ' audits, ' + RISKS.length + ' risks/opportunities, ' + OBJ.length + ' objectives, 2 management reviews');
+  }
+
   // ---------- Simulated environmental history (60 days, 15-min resolution, source='simulated') ----------
   const outdoor = JSON.parse(settings['sim.outdoor']);
   const ghRows = await db.query('SELECT id, code FROM greenhouses');
@@ -387,7 +521,7 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
     for (let t = t0; t < Date.now() - 600000; t += stepSec * 1000) {
       // simple thermostat logic mirroring the automation rules
       const s = sim.s; const when = new Date(t); const h = when.getHours();
-      act.heater = s.temperature < 18 ? 1 : s.temperature > 19 ? 0 : act.heater || 0;
+      act.heater = s.temperature < 20 ? 1 : s.temperature > 21 ? 0 : act.heater || 0;
       act.ventilation_fan = s.temperature > 26 || s.humidity > 85 ? 1 : s.temperature < 25 ? 0 : act.ventilation_fan || 0;
       act.grow_light = h >= 6 && h < 20 && s.light < 12000 ? 1 : 0;
       act.co2_doser = s.co2 < 400 && h >= 7 && h < 17 ? 1 : 0;
@@ -407,6 +541,18 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
     await bulk('resource_usage', ['greenhouse_id', 'usage_date', 'resource', 'amount', 'unit', 'source'], ur);
     console.log('[seed] ' + g.code + ': ' + rows.length + ' simulated readings, ' + Object.keys(usage).length + ' days of resource usage');
   }
+  // CPS -> MES: climate compliance of every harvested batch, from the simulated history above
+  const chain = require('../src/lib/chain');
+  const harvested = await db.query("SELECT id, batch_no, harvest_date FROM batches WHERE status='completed'");
+  for (const b of harvested) {
+    const c = await chain.climateCompliance(db.query, b.id);
+    if (!c || c.score === null) continue;
+    await chain.storeClimate(db.query, b.id, c);
+    await ins('batch_events', { batch_id: b.id, stage: 'climate', description: 'CPS climate compliance ' + c.score + '% (' + c.status + '), ' + c.alarms.total + ' alarms', occurred_at: String(b.harvest_date).slice(0, 10) + ' 16:00:00' });
+    console.log('[seed] ' + b.batch_no + ' climate compliance ' + c.score + '% (' + c.status + ')');
+  }
+  // ---------- Local AI: two years of DEMO climate, harvests and scouting; first models (see seed-ai.js) ----------
+  await require('./seed-ai')({ ins: ins, bulk: bulk, rand: rand });
   await db.query("INSERT INTO events (category, severity, message_en, message_zh) VALUES ('system', 'success', 'System initialised with demo dataset', '系统已使用演示数据初始化')");
 
   console.log('\n[seed] done. Users (all with password "' + DEFAULT_PW + '", change on first login):');

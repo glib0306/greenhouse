@@ -34,10 +34,10 @@ async function kpis(from, to) {
   return { production_kg: Number(prod.kg), batches: prod.n, trays: Number(prod.trays), yield_per_m2: Number(prod.area) ? round(Number(prod.kg) / Number(prod.area), 2) : null, quality_rate: Number(q.n) ? round(100 * Number(q.p) / Number(q.n), 1) : null, resources: rm };
 }
 
-/** Cost per batch: materials + labor + prorated energy/water/heating (by area share of greenhouse). */
-async function batchCosts(from, to) {
+/** Cost per batch: materials + labor + prorated energy/water/heating (by area share of greenhouse). ids: cost these batches instead of a period. */
+async function batchCosts(from, to, ids) {
   const s = await settingsMap();
-  const batches = await db.query("SELECT b.id, b.batch_no, b.greenhouse_id, b.start_date, IFNULL(b.harvest_date, CURDATE()) AS end_date, b.quantity, b.unit, b.yield_kg, b.area_m2, b.production_order_id, g.area_m2 AS gh_area, c.name_en AS crop_name FROM batches b JOIN greenhouses g ON g.id=b.greenhouse_id JOIN crops c ON c.id=b.crop_id WHERE b.start_date <= ? AND IFNULL(b.harvest_date, CURDATE()) >= ? ORDER BY b.start_date", [to, from]);
+  const batches = await db.query("SELECT b.id, b.batch_no, b.greenhouse_id, b.start_date, IFNULL(b.harvest_date, CURDATE()) AS end_date, b.quantity, b.unit, b.yield_kg, b.area_m2, b.production_order_id, g.area_m2 AS gh_area, c.name_en AS crop_name FROM batches b JOIN greenhouses g ON g.id=b.greenhouse_id JOIN crops c ON c.id=b.crop_id WHERE " + (ids ? "b.id IN (?)" : "b.start_date <= ? AND IFNULL(b.harvest_date, CURDATE()) >= ?") + " ORDER BY b.start_date", ids ? [ids] : [to, from]);
   const out = [];
   for (const b of batches) {
     const mat = await db.one('SELECT IFNULL(-SUM(mt.quantity * IFNULL(mt.unit_cost, m.unit_cost)),0) AS c FROM material_transactions mt JOIN materials m ON m.id=mt.material_id WHERE mt.quantity < 0 AND (mt.batch_id=? OR (mt.production_order_id=? AND mt.batch_id IS NULL))', [b.id, b.production_order_id]);
@@ -49,7 +49,7 @@ async function batchCosts(from, to) {
     const heat = (u.heating_kwh || 0) * (s['cost.heating_per_kwh'] || s['cost.electricity_per_kwh'] || 0);
     const water = (u.water_l || 0) / 1000 * (s['cost.water_per_m3'] || 0);
     const total = Number(mat.c) + Number(lab.c) + elec + heat + water;
-    out.push({ batch_no: b.batch_no, crop: b.crop_name, quantity: Number(b.quantity), unit: b.unit, yield_kg: b.yield_kg === null ? null : Number(b.yield_kg), area_m2: b.area_m2 === null ? null : Number(b.area_m2), materials: round(mat.c, 2), labor: round(lab.c, 2), labor_hours: round(lab.h, 2), electricity: round(elec, 2), heating: round(heat, 2), water: round(water, 2), total: round(total, 2), per_unit: b.quantity ? round(total / Number(b.quantity), 3) : null, per_kg: b.yield_kg ? round(total / Number(b.yield_kg), 3) : null, per_hectare: b.area_m2 ? round(total / (Number(b.area_m2) / 10000), 0) : null, energy_prorated: share > 0 });
+    out.push({ id: b.id, batch_no: b.batch_no, crop: b.crop_name, quantity: Number(b.quantity), unit: b.unit, yield_kg: b.yield_kg === null ? null : Number(b.yield_kg), area_m2: b.area_m2 === null ? null : Number(b.area_m2), materials: round(mat.c, 2), labor: round(lab.c, 2), labor_hours: round(lab.h, 2), electricity: round(elec, 2), heating: round(heat, 2), water: round(water, 2), total: round(total, 2), per_unit: b.quantity ? round(total / Number(b.quantity), 3) : null, per_kg: b.yield_kg ? round(total / Number(b.yield_kg), 3) : null, per_hectare: b.area_m2 ? round(total / (Number(b.area_m2) / 10000), 0) : null, energy_prorated: share > 0 });
   }
   return out;
 }

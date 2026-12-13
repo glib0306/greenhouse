@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { api, closeStream, setToken, getToken, setUnauthorizedHandler } from './api';
+import { Appearance, DEFAULT_APPEARANCE, loadAppearance, saveAppearance, applyAppearance, systemTheme } from './appearance';
 
 /** The UI has exactly two languages: English and Simplified Chinese. Anything else falls back to English. */
 export type Lang = 'en' | 'zh';
@@ -11,7 +12,8 @@ type Ctx = {
   user: User | null; ready: boolean; lang: Lang; theme: 'dark' | 'light'; units: 'metric' | 'imperial';
   L: (en: string, zh: string) => string;
   can: (perm: string) => boolean;
-  login: (u: string, p: string) => Promise<any>; loginFace: (descriptor: number[]) => Promise<any>; logout: () => Promise<void>;
+  login: (u: string, p: string) => Promise<any>; loginFace: (descriptor: number[]) => Promise<any>; recover: (username: string, code: string, newPassword: string) => Promise<any>; logout: () => Promise<void>;
+  appearance: Appearance; setAppearance: (p: Partial<Appearance>) => void; resetAppearance: () => void;
   setLang: (l: Lang) => void; setTheme: (t: 'dark' | 'light') => void; setUnits: (u: 'metric' | 'imperial') => void;
   toast: (msg: string, kind?: 'success' | 'error' | 'info') => void;
   toasts: { id: number; msg: string; kind: string }[];
@@ -26,6 +28,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const [lang, setLangState] = useState<Lang>('en');
   const [theme, setThemeState] = useState<'dark' | 'light'>('dark');
   const [units, setUnitsState] = useState<'metric' | 'imperial'>('metric');
+  const [appearance, setAppearanceState] = useState<Appearance>(DEFAULT_APPEARANCE);
+  const appRef = React.useRef<Appearance>(DEFAULT_APPEARANCE);
   const [toasts, setToasts] = useState<{ id: number; msg: string; kind: string }[]>([]);
 
   const toast = useCallback((msg: string, kind: 'success' | 'error' | 'info' = 'info') => {
@@ -36,7 +40,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const applyPrefs = (u: Partial<User>) => {
     if (u.language) setLangState(toLang(u.language));
-    if (u.theme) setThemeState(u.theme);
+    if (u.theme && appRef.current.mode !== 'system') { setThemeState(u.theme); if (appRef.current.mode !== u.theme) { const a = Object.assign({}, appRef.current, { mode: u.theme }); appRef.current = a; setAppearanceState(a); saveAppearance(a); } }
     if (u.unit_system) setUnitsState(u.unit_system);
   };
   const refreshUser = useCallback(async () => {
@@ -46,21 +50,34 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     const l = window.localStorage.getItem('ghn_lang'); if (l) setLangState(toLang(l));
-    const t = window.localStorage.getItem('ghn_theme') as any; if (t === 'dark' || t === 'light') setThemeState(t);
+    const a = loadAppearance(); appRef.current = a; setAppearanceState(a); setThemeState(a.mode === 'system' ? systemTheme() : a.mode);
     setUnauthorizedHandler(() => { setToken(null); closeStream(); setUser(null); });
     refreshUser().finally(() => setReady(true));
   }, [refreshUser]);
-  useEffect(() => { document.documentElement.setAttribute('data-theme', theme); document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; }, [theme, lang]);
+  useEffect(() => { applyAppearance(appearance, theme); }, [appearance, theme]);
+  useEffect(() => {
+    if (appearance.mode !== 'system' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: light)'); const on = () => setThemeState(mq.matches ? 'light' : 'dark');
+    on(); mq.addEventListener ? mq.addEventListener('change', on) : mq.addListener(on);
+    return () => { mq.removeEventListener ? mq.removeEventListener('change', on) : mq.removeListener(on); };
+  }, [appearance.mode]);
+  useEffect(() => { document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en'; }, [theme, lang]);
 
   const savePref = (body: any) => { if (getToken()) api('/auth/me/preferences', { method: 'PUT', body }).catch(() => {}); };
   // A language picked on the login screen (no session yet) is kept at login and saved to the account.
   const pickedBeforeLogin = React.useRef<Lang | null>(null);
   const setLang = (v: Lang) => { const l = toLang(v); setLangState(l); window.localStorage.setItem('ghn_lang', l); if (getToken()) savePref({ language: l }); else pickedBeforeLogin.current = l; };
-  const setTheme = (t: 'dark' | 'light') => { setThemeState(t); window.localStorage.setItem('ghn_theme', t); savePref({ theme: t }); };
+  const setAppearance = (p: Partial<Appearance>) => {
+    const a = Object.assign({}, appRef.current, p); appRef.current = a; setAppearanceState(a); saveAppearance(a);
+    if (p.mode) { const t = p.mode === 'system' ? systemTheme() : p.mode; setThemeState(t); if (p.mode !== 'system') savePref({ theme: p.mode }); }
+  };
+  const resetAppearance = () => setAppearance(Object.assign({}, DEFAULT_APPEARANCE, { mode: appRef.current.mode }));
+  const setTheme = (t: 'dark' | 'light') => setAppearance({ mode: t });
   const setUnits = (u: 'metric' | 'imperial') => { setUnitsState(u); savePref({ unit_system: u }); };
 
   const login = async (username: string, password: string) => startSession(await api<any>('/auth/login', { method: 'POST', body: { username, password } }));
   const loginFace = async (descriptor: number[]) => startSession(await api<any>('/auth/face/login', { method: 'POST', body: { descriptor } }));
+  const recover = async (username: string, code: string, new_password: string) => startSession(await api<any>('/auth/recover', { method: 'POST', body: { username, code, new_password } }));
   const startSession = async (r: any) => {
     setToken(r.token);
     const picked = pickedBeforeLogin.current; pickedBeforeLogin.current = null;
@@ -79,5 +96,5 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     return p.indexOf('*') >= 0 || p.indexOf(perm) >= 0 || p.indexOf(perm.split(':')[0] + ':*') >= 0;
   }, [user]);
 
-  return <AppCtx.Provider value={{ user, ready, lang, theme, units, L, can, login, loginFace, logout, setLang, setTheme, setUnits, toast, toasts, refreshUser }}>{children}</AppCtx.Provider>;
+  return <AppCtx.Provider value={{ user, ready, lang, theme, units, appearance, setAppearance, resetAppearance, L, can, login, loginFace, recover, logout, setLang, setTheme, setUnits, toast, toasts, refreshUser }}>{children}</AppCtx.Provider>;
 }
