@@ -232,6 +232,8 @@ CREATE TABLE IF NOT EXISTS crops (
   growing_system VARCHAR(20) NULL,
   soil_moisture_min DECIMAL(5,2) NULL,
   soil_moisture_max DECIMAL(5,2) NULL,
+  dli_target DECIMAL(5,2) NULL, photoperiod_h DECIMAL(4,1) NULL,
+  co2_min INT NULL, co2_max INT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -245,6 +247,8 @@ CREATE TABLE IF NOT EXISTS growth_stages (
   day_end INT NOT NULL,
   temp_min DECIMAL(5,2) NULL, temp_max DECIMAL(5,2) NULL,
   hum_min DECIMAL(5,2) NULL, hum_max DECIMAL(5,2) NULL,
+  dli_target DECIMAL(5,2) NULL, photoperiod_h DECIMAL(4,1) NULL,
+  co2_min INT NULL, co2_max INT NULL,
   notes VARCHAR(255) NULL,
   UNIQUE KEY uq_stage (crop_id, seq),
   CONSTRAINT fk_stage_crop FOREIGN KEY (crop_id) REFERENCES crops(id) ON DELETE CASCADE
@@ -1154,7 +1158,7 @@ CREATE TABLE IF NOT EXISTS qms_actions (
 SET FOREIGN_KEY_CHECKS = 1;
 
 -- ===================== Local AI: daily climate, scouting log, model registry, predictions =====================
-CREATE TABLE IF NOT EXISTS climate_daily (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, greenhouse_id INT UNSIGNED NOT NULL, day DATE NOT NULL, hours TINYINT NOT NULL DEFAULT 0, t_mean DECIMAL(5,2) NULL, t_min DECIMAL(5,2) NULL, t_max DECIMAL(5,2) NULL, rh_mean DECIMAL(5,2) NULL, rh_max DECIMAL(5,2) NULL, light_mean DECIMAL(9,1) NULL, dli DECIMAL(6,2) NULL, soil_mean DECIMAL(5,2) NULL, gdd4 DECIMAL(6,2) NULL, gdd10 DECIMAL(6,2) NULL, h_rh90 TINYINT NULL, h_rh95 TINYINT NULL, h_botrytis TINYINT NULL, h_downy TINYINT NULL, h_powdery TINYINT NULL, h_hot_dry TINYINT NULL, h_hot TINYINT NULL, h_cold TINYINT NULL, source VARCHAR(12) NOT NULL DEFAULT 'measured', updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_cd (greenhouse_id, day), CONSTRAINT fk_cd_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS climate_daily (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, greenhouse_id INT UNSIGNED NOT NULL, day DATE NOT NULL, hours TINYINT NOT NULL DEFAULT 0, t_mean DECIMAL(5,2) NULL, t_min DECIMAL(5,2) NULL, t_max DECIMAL(5,2) NULL, rh_mean DECIMAL(5,2) NULL, rh_max DECIMAL(5,2) NULL, light_mean DECIMAL(9,1) NULL, dli DECIMAL(6,2) NULL, soil_mean DECIMAL(5,2) NULL, gdd4 DECIMAL(6,2) NULL, gdd10 DECIMAL(6,2) NULL, h_rh90 TINYINT NULL, h_rh95 TINYINT NULL, h_botrytis TINYINT NULL, h_downy TINYINT NULL, h_powdery TINYINT NULL, h_hot_dry TINYINT NULL, h_hot TINYINT NULL, h_cold TINYINT NULL, co2_mean DECIMAL(7,1) NULL, source VARCHAR(12) NOT NULL DEFAULT 'measured', updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_cd (greenhouse_id, day), CONSTRAINT fk_cd_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS scouting_records (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, round_no VARCHAR(40) NOT NULL, greenhouse_id INT UNSIGNED NOT NULL, zone_id INT UNSIGNED NULL, batch_id INT UNSIGNED NULL, observed_on DATE NOT NULL, pest_code VARCHAR(30) NOT NULL, severity TINYINT NOT NULL DEFAULT 0, incidence_pct DECIMAL(5,1) NULL, trap_count INT NULL, notes VARCHAR(255) NULL, action_taken VARCHAR(255) NULL, scout_id INT UNSIGNED NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_sc_gh_day (greenhouse_id, observed_on), KEY idx_sc_pest_day (pest_code, observed_on), KEY idx_sc_round (round_no), CONSTRAINT fk_sc_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id), CONSTRAINT fk_sc_zone FOREIGN KEY (zone_id) REFERENCES zones(id), CONSTRAINT fk_sc_batch FOREIGN KEY (batch_id) REFERENCES batches(id) ON DELETE SET NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
@@ -1169,6 +1173,10 @@ CREATE TABLE IF NOT EXISTS lookups (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, 
 
 CREATE TABLE IF NOT EXISTS crop_photos (crop_id INT UNSIGNED NOT NULL PRIMARY KEY, mime VARCHAR(40) NOT NULL, data MEDIUMTEXT NOT NULL, credit VARCHAR(255) NULL, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT fk_cphoto_crop FOREIGN KEY (crop_id) REFERENCES crops(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-CREATE TABLE IF NOT EXISTS climate_targets (greenhouse_id INT UNSIGNED NOT NULL PRIMARY KEY, temp_min DECIMAL(5,2) NULL, temp_max DECIMAL(5,2) NULL, hum_min DECIMAL(5,2) NULL, hum_max DECIMAL(5,2) NULL, soil_min DECIMAL(5,2) NULL, soil_max DECIMAL(5,2) NULL, water_factor DECIMAL(4,2) NULL, crops INT NOT NULL DEFAULT 0, source VARCHAR(12) NOT NULL, detail VARCHAR(500) NULL, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT fk_ct_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS climate_targets (greenhouse_id INT UNSIGNED NOT NULL PRIMARY KEY, temp_min DECIMAL(5,2) NULL, temp_max DECIMAL(5,2) NULL, hum_min DECIMAL(5,2) NULL, hum_max DECIMAL(5,2) NULL, soil_min DECIMAL(5,2) NULL, soil_max DECIMAL(5,2) NULL, dli_target DECIMAL(5,2) NULL, photoperiod_h DECIMAL(4,1) NULL, co2_min INT NULL, co2_max INT NULL, light_max INT NULL, lights_start DECIMAL(4,2) NULL, water_factor DECIMAL(4,2) NULL, crops INT NOT NULL DEFAULT 0, source VARCHAR(12) NOT NULL, detail VARCHAR(500) NULL, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, CONSTRAINT fk_ct_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 CREATE TABLE IF NOT EXISTS climate_adjustments (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, greenhouse_id INT UNSIGNED NOT NULL, field VARCHAR(12) NOT NULL, delta DECIMAL(5,2) NOT NULL, source_code VARCHAR(40) NOT NULL, reason VARCHAR(255) NULL, expires_at DATETIME NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_cadj (greenhouse_id, field, source_code), CONSTRAINT fk_cadj_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Scenario analysis / energy optimiser runs and image-based crop monitoring
+CREATE TABLE IF NOT EXISTS scenario_runs (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, kind VARCHAR(12) NOT NULL DEFAULT 'scenario', name VARCHAR(150) NOT NULL, greenhouse_id INT UNSIGNED NULL, params MEDIUMTEXT NOT NULL, result MEDIUMTEXT NULL, applied TINYINT(1) NOT NULL DEFAULT 0, created_by INT UNSIGNED NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_scn_kind (kind, created_at), CONSTRAINT fk_scn_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+CREATE TABLE IF NOT EXISTS crop_images (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, greenhouse_id INT UNSIGNED NULL, zone_id INT UNSIGNED NULL, batch_id INT UNSIGNED NULL, taken_at DATETIME NOT NULL, mime VARCHAR(40) NOT NULL, data MEDIUMTEXT NOT NULL, width INT NULL, height INT NULL, source VARCHAR(12) NOT NULL DEFAULT 'upload', label_mask MEDIUMTEXT NULL, labelled_by INT UNSIGNED NULL, use_for_training TINYINT(1) NOT NULL DEFAULT 0, analysis MEDIUMTEXT NULL, model_version INT NULL, canopy_pct DECIMAL(5,1) NULL, symptom_pct DECIMAL(5,1) NULL, top_class VARCHAR(20) NULL, status VARCHAR(12) NOT NULL DEFAULT 'new', scouting_id INT UNSIGNED NULL, notes VARCHAR(255) NULL, created_by INT UNSIGNED NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_ci_gh (greenhouse_id, taken_at), CONSTRAINT fk_ci_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE SET NULL, CONSTRAINT fk_ci_batch FOREIGN KEY (batch_id) REFERENCES batches(id) ON DELETE SET NULL) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

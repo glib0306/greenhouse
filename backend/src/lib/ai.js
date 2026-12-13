@@ -38,6 +38,7 @@ function dayStats(hours) {
   const both = hours.filter(function (h) { return h.t !== null && h.t !== undefined && h.rh !== null && h.rh !== undefined; });
   const Lx = hours.filter(function (h) { return h.light !== null && h.light !== undefined; });
   const S = hours.filter(function (h) { return h.soil !== null && h.soil !== undefined; });
+  const C = hours.filter(function (h) { return h.co2 !== null && h.co2 !== undefined; });
   const cnt = function (arr, f) { return arr.filter(f).length; };
   const ts = T.map(function (h) { return h.t; });
   return {
@@ -48,6 +49,7 @@ function dayStats(hours) {
     // lux -> PPFD (umol/m2/s) ~ x 0.0185 for daylight; DLI = sum over the day of PPFD x 3600 s / 1e6
     dli: Lx.length ? round(Lx.reduce(function (a, h) { return a + h.light * 0.0185 * 3600 / 1e6; }, 0), 2) : null,
     soil_mean: S.length ? round(ml.mean(S.map(function (h) { return h.soil; })), 2) : null,
+    co2_mean: C.length ? round(ml.mean(C.map(function (h) { return h.co2; })), 1) : null,
     gdd4: T.length ? round(ts.reduce(function (a, t) { return a + Math.max(0, t - 4); }, 0) / 24, 2) : null,
     gdd10: T.length ? round(ts.reduce(function (a, t) { return a + Math.max(0, t - 10); }, 0) / 24, 2) : null,
     h_rh90: H.length ? cnt(H, function (h) { return h.rh >= 90; }) : null,
@@ -60,18 +62,18 @@ function dayStats(hours) {
     h_cold: T.length ? cnt(T, function (h) { return h.t < 12; }) : null
   };
 }
-const CD_COLS = ['hours', 't_mean', 't_min', 't_max', 'rh_mean', 'rh_max', 'light_mean', 'dli', 'soil_mean', 'gdd4', 'gdd10', 'h_rh90', 'h_rh95', 'h_botrytis', 'h_downy', 'h_powdery', 'h_hot_dry', 'h_hot', 'h_cold'];
+const CD_COLS = ['hours', 't_mean', 't_min', 't_max', 'rh_mean', 'rh_max', 'light_mean', 'dli', 'soil_mean', 'gdd4', 'gdd10', 'h_rh90', 'h_rh95', 'h_botrytis', 'h_downy', 'h_powdery', 'h_hot_dry', 'h_hot', 'h_cold', 'co2_mean'];
 
 /** Recompute climate_daily for [from, to] from stored sensor readings (good quality only). */
 async function rollupClimate(from, to, query) {
   query = query || db.query;
   const rows = await query("SELECT greenhouse_id AS g, DATE(recorded_at) AS d, HOUR(recorded_at) AS h, metric, AVG(value) AS v, GROUP_CONCAT(DISTINCT source) AS src FROM sensor_readings " +
-    "WHERE recorded_at >= ? AND recorded_at < ? AND quality='good' AND greenhouse_id IS NOT NULL AND metric IN ('temperature','humidity','light','soil_moisture') GROUP BY greenhouse_id, d, h, metric", [from + ' 00:00:00', addDays(to, 1) + ' 00:00:00']);
+    "WHERE recorded_at >= ? AND recorded_at < ? AND quality='good' AND greenhouse_id IS NOT NULL AND metric IN ('temperature','humidity','light','soil_moisture','co2') GROUP BY greenhouse_id, d, h, metric", [from + ' 00:00:00', addDays(to, 1) + ' 00:00:00']);
   const days = {};
   rows.forEach(function (r) {
     const key = r.g + '|' + ymd(r.d); const o = days[key] = days[key] || { g: r.g, d: ymd(r.d), hours: {}, src: {} };
     const h = o.hours[r.h] = o.hours[r.h] || {};
-    h[{ temperature: 't', humidity: 'rh', light: 'light', soil_moisture: 'soil' }[r.metric]] = Number(r.v);
+    h[{ temperature: 't', humidity: 'rh', light: 'light', soil_moisture: 'soil', co2: 'co2' }[r.metric]] = Number(r.v);
     String(r.src || '').split(',').forEach(function (s) { if (s) o.src[s] = 1; });
   });
   const keys = Object.keys(days);
@@ -475,6 +477,7 @@ async function selfStudy(force) {
     const today = db.today();
     // First run back-fills 120 days of daily climate, later runs refresh yesterday and today.
     const n = await rollupClimate(lastRollup ? addDays(today, -1) : addDays(today, -120), today); lastRollup = today; done.push('climate days ' + n);
+    cache.invalidate('climate roll-up');
     const s = await settingsAi();
     if (!s.auto_retrain && !force) return { done: done, auto: false };
     // Yield: new harvests since the active model, or live accuracy drifting away from the tested accuracy.
@@ -553,5 +556,10 @@ function start() {
   if (timer.unref) timer.unref();
 }
 
+/** Cached views (lib/cache.js): reused between pages and engine cycles until data changes or the TTL ends. */
+const cache = require('./cache');
+function growthCached(batchId) { return cache.memo('ai.growth:' + (batchId || ''), 600000, function () { return growth(batchId); }); }
+function pestRiskCached(ghId) { return cache.memo('ai.pestRisk:' + (ghId || ''), 600000, function () { return pestRisk(ghId); }); }
+
 module.exports = { dayStats: dayStats, rollupClimate: rollupClimate, trainYield: trainYield, predictYield: predictYield, resolveBatch: resolveBatch, yieldLive: yieldLive, activeModel: activeModel,
-  pestRisk: pestRisk, pestActions: pestActions, trainPests: trainPests, loadPests: loadPests, invalidatePests: invalidatePests, PEST_FEATS: PEST_FEATS, growth: growth, selfStudy: selfStudy, start: start, settingsAi: settingsAi, parseModel: parseModel, Y_LABEL: Y_LABEL, P_LABEL: P_LABEL, cropBase: cropBase, ruleProb: ruleProb, pestFeatures: pestFeatures };
+  pestRisk: pestRiskCached, pestRiskFresh: pestRisk, pestActions: pestActions, trainPests: trainPests, loadPests: loadPests, invalidatePests: invalidatePests, PEST_FEATS: PEST_FEATS, growth: growthCached, growthFresh: growth, selfStudy: selfStudy, start: start, settingsAi: settingsAi, parseModel: parseModel, Y_LABEL: Y_LABEL, P_LABEL: P_LABEL, cropBase: cropBase, ruleProb: ruleProb, pestFeatures: pestFeatures };

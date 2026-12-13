@@ -461,6 +461,47 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
   check('minimum switch interval rejects values outside 0-3600 s', (await call('PUT', '/settings', { 'control.min_dwell_s': '-5' })).status === 400 && (await call('PUT', '/settings', { 'control.min_dwell_s': '7200' })).status === 400);
   check('minimum switch interval saved', (await call('PUT', '/settings', { 'control.min_dwell_s': '300' })).status === 200);
 
+  console.log('Closed loop: light, CO2, cooling and shading');
+  const ctl = (await call('GET', '/climate-targets')).body;
+  const ct1 = ctl.rows.filter(function (x) { return x.crops > 0; })[0] || ct.rows[0];
+  check('targets carry DLI, photoperiod and CO2 band', ct1 && ct1.dli_target > 0 && ct1.photoperiod_h > 0 && ct1.co2_min > 0 && ct1.co2_max > ct1.co2_min, ct1);
+  check('cooling pad rule follows temp_max', ct1 && ct1.rules.some(function (r) { return r.target_subtype === 'cooling_pad' && r.track_target === 'temp_max'; }), ct1 && ct1.rules);
+  check('shade rules follow temperature and crop light maximum', ct1 && ct1.rules.filter(function (r) { return r.target_subtype === 'shade_curtain' && r.track_target; }).length >= 2);
+  check('grow lights follow the DLI schedule', ct1 && ct1.rules.some(function (r) { return r.target_subtype === 'grow_light' && r.metric === 'dli_lag'; }));
+  check('CO2 dosing follows the stage minimum', ct1 && ct1.rules.some(function (r) { return r.target_subtype === 'co2_doser' && r.track_target === 'co2_min'; }));
+  const lp = await call('GET', '/light-plan');
+  check('light plan: PAR and DLI today per greenhouse', lp.status === 200 && lp.body.rows.length === 4 && lp.body.rows.every(function (r) { return r.dli_today !== null; }), lp.body);
+  check('rule tracking a field of another metric rejected', (await call('POST', '/automation-rules', { greenhouse_id: 1, name: 'x', metric: 'humidity', operator: '>', threshold: 1, target_subtype: 'heater', command: 'on', track_target: 'co2_min' })).status === 400);
+  check('lux to PPFD factor range enforced', (await call('PUT', '/settings', { 'control.lux_to_ppfd': '5' })).status === 400);
+  check('tariff must cover 24 h', (await call('PUT', '/settings', { 'energy.tariff': '[{"from":0,"to":10,"price":1}]' })).status === 400);
+
+  console.log('Energy, scenarios, crop model, cache');
+  const sc = await call('POST', '/scenarios/run', { greenhouse_id: 1, name: 'smoke: cold snap', days: 1, outdoor: { temp_delta: -8 } });
+  check('scenario run against baseline', sc.status === 201 && sc.body.summary && sc.body.summary.delta.energy_kwh > 0 && sc.body.source === 'model', sc.body && sc.body.summary);
+  check('scenario: colder outside needs more heating', sc.body.scenario && sc.body.scenario.heating_kwh > sc.body.baseline.heating_kwh);
+  check('scenario days limited to 1-14', (await call('POST', '/scenarios/run', { greenhouse_id: 1, days: 30 })).status === 400);
+  if (sc.body.id) check('delete scenario', (await call('DELETE', '/scenarios/' + sc.body.id)).status === 200);
+  const eop = await call('POST', '/energy/optimise', { greenhouse_id: 1 });
+  const best = eop.body && eop.body.rows && eop.body.rows[0];
+  check('energy optimiser preview', eop.status === 200 && best && (best.skipped || (best.candidates > 10 && best.best && best.best.temp_pct >= best.compliance_floor - 0.05)), best && { c: best.candidates, s: best.savings, f: best.compliance_floor });
+  check('optimiser keeps setpoints inside the crop range', !best || best.skipped || (best.best.delta.temp_min >= 0 && best.best.delta.temp_max <= 0 && best.best.delta.dli_target <= 0));
+  const cm = await call('GET', '/crop-model');
+  check('crop model of growing batches', cm.status === 200 && Array.isArray(cm.body.rows) && cm.body.rows.every(function (r) { return r.predicted_kg_m2 >= 0 && r.lai > 0; }), cm.body && cm.body.rows && cm.body.rows[0]);
+  check('cache statistics', (await call('GET', '/system/cache')).body.generation >= 0);
+
+  console.log('Image-based crop monitoring');
+  const vo = await call('GET', '/vision/overview');
+  check('vision overview', vo.status === 200 && Array.isArray(vo.body.classes) && vo.body.classes.length === 5, vo.body);
+  check('non-image upload rejected', (await call('POST', '/vision/images', { data: 'aGVsbG8=' })).status === 400);
+  if (vo.body.model && vo.body.model.exists) {
+    // 32 x 32 green square with a yellow blotch, built as a PNG here
+    const PNG = require('pngjs').PNG; const p = new PNG({ width: 32, height: 32 });
+    for (let i = 0; i < 1024; i++) { const x = i % 32, y = Math.floor(i / 32); const spot = (x - 16) * (x - 16) + (y - 16) * (y - 16) < 30; p.data[4 * i] = spot ? 225 : 50; p.data[4 * i + 1] = spot ? 205 : 140; p.data[4 * i + 2] = spot ? 50 : 45; p.data[4 * i + 3] = 255; }
+    const up = await call('POST', '/vision/images', { data: 'data:image/png;base64,' + PNG.sync.write(p).toString('base64'), greenhouse_id: 1, notes: 'smoke test' });
+    check('upload and analyse a photo', up.status === 201 && up.body.analysis && up.body.analysis.canopy_pct > 50, up.body.analysis_error || (up.body.analysis && Object.assign({}, up.body.analysis, { overlay: '…' })));
+    if (up.body.id) check('delete photo', (await call('DELETE', '/vision/images/' + up.body.id)).status === 200);
+  } else console.log('  (no vision model yet: analysis checks skipped — Crop Vision → Generate synthetic training set, Train model)');
+
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })().catch(function (e) { console.error(e); process.exit(1); });

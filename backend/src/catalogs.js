@@ -25,11 +25,15 @@ const TABLES = [
   // Closed-loop control: the climate target each greenhouse is controlled to (from the crops growing in it) and
   // temporary corrections (e.g. lower humidity while grey-mould risk is high)
   { name: 'climate_targets', ddl: 'CREATE TABLE IF NOT EXISTS climate_targets (greenhouse_id INT UNSIGNED NOT NULL PRIMARY KEY, temp_min DECIMAL(5,2) NULL, temp_max DECIMAL(5,2) NULL, hum_min DECIMAL(5,2) NULL, hum_max DECIMAL(5,2) NULL, ' +
-    'soil_min DECIMAL(5,2) NULL, soil_max DECIMAL(5,2) NULL, water_factor DECIMAL(4,2) NULL, crops INT NOT NULL DEFAULT 0, source VARCHAR(12) NOT NULL, detail VARCHAR(500) NULL, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, ' +
+    'soil_min DECIMAL(5,2) NULL, soil_max DECIMAL(5,2) NULL, dli_target DECIMAL(5,2) NULL, photoperiod_h DECIMAL(4,1) NULL, co2_min INT NULL, co2_max INT NULL, light_max INT NULL, lights_start DECIMAL(4,2) NULL, water_factor DECIMAL(4,2) NULL, crops INT NOT NULL DEFAULT 0, source VARCHAR(12) NOT NULL, detail VARCHAR(500) NULL, updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, ' +
     'CONSTRAINT fk_ct_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE)' + T },
   { name: 'climate_adjustments', ddl: 'CREATE TABLE IF NOT EXISTS climate_adjustments (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, greenhouse_id INT UNSIGNED NOT NULL, field VARCHAR(12) NOT NULL, delta DECIMAL(5,2) NOT NULL, ' +
     'source_code VARCHAR(40) NOT NULL, reason VARCHAR(255) NULL, expires_at DATETIME NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE KEY uq_cadj (greenhouse_id, field, source_code), ' +
-    'CONSTRAINT fk_cadj_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE)' + T }
+    'CONSTRAINT fk_cadj_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE)' + T },
+  // Scenario analysis and energy-optimiser runs over the greenhouse model (cps/scenario.js, cps/energy.js)
+  { name: 'scenario_runs', ddl: "CREATE TABLE IF NOT EXISTS scenario_runs (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, kind VARCHAR(12) NOT NULL DEFAULT 'scenario', name VARCHAR(150) NOT NULL, greenhouse_id INT UNSIGNED NULL, params MEDIUMTEXT NOT NULL, result MEDIUMTEXT NULL, applied TINYINT(1) NOT NULL DEFAULT 0, created_by INT UNSIGNED NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_scn_kind (kind, created_at), CONSTRAINT fk_scn_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE CASCADE)" + T },
+  // Image-based crop monitoring: photos, hand-labelled masks for training, and the analysis of the vision model
+  { name: 'crop_images', ddl: "CREATE TABLE IF NOT EXISTS crop_images (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, greenhouse_id INT UNSIGNED NULL, zone_id INT UNSIGNED NULL, batch_id INT UNSIGNED NULL, taken_at DATETIME NOT NULL, mime VARCHAR(40) NOT NULL, data MEDIUMTEXT NOT NULL, width INT NULL, height INT NULL, source VARCHAR(12) NOT NULL DEFAULT 'upload', label_mask MEDIUMTEXT NULL, labelled_by INT UNSIGNED NULL, use_for_training TINYINT(1) NOT NULL DEFAULT 0, analysis MEDIUMTEXT NULL, model_version INT NULL, canopy_pct DECIMAL(5,1) NULL, symptom_pct DECIMAL(5,1) NULL, top_class VARCHAR(20) NULL, status VARCHAR(12) NOT NULL DEFAULT 'new', scouting_id INT UNSIGNED NULL, notes VARCHAR(255) NULL, created_by INT UNSIGNED NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_ci_gh (greenhouse_id, taken_at), CONSTRAINT fk_ci_gh FOREIGN KEY (greenhouse_id) REFERENCES greenhouses(id) ON DELETE SET NULL, CONSTRAINT fk_ci_batch FOREIGN KEY (batch_id) REFERENCES batches(id) ON DELETE SET NULL)" + T }
 ];
 /** Columns (also in database/schema.sql). */
 const COLUMNS = [
@@ -44,8 +48,35 @@ const COLUMNS = [
   { table: 'crops', column: 'soil_moisture_min', ddl: 'DECIMAL(5,2) NULL' },
   { table: 'crops', column: 'soil_moisture_max', ddl: 'DECIMAL(5,2) NULL' },
   // Why a scheduled irrigation run was skipped, shortened or lengthened
-  { table: 'irrigation_runs', column: 'decision', ddl: 'VARCHAR(255) NULL' }
+  { table: 'irrigation_runs', column: 'decision', ddl: 'VARCHAR(255) NULL' },
+  // Light and CO2 per crop and growth stage: daily light integral (mol/m2/d), photoperiod (h), CO2 band (ppm)
+  { table: 'crops', column: 'dli_target', ddl: 'DECIMAL(5,2) NULL' }, { table: 'crops', column: 'photoperiod_h', ddl: 'DECIMAL(4,1) NULL' },
+  { table: 'crops', column: 'co2_min', ddl: 'INT NULL' }, { table: 'crops', column: 'co2_max', ddl: 'INT NULL' },
+  { table: 'growth_stages', column: 'dli_target', ddl: 'DECIMAL(5,2) NULL' }, { table: 'growth_stages', column: 'photoperiod_h', ddl: 'DECIMAL(4,1) NULL' },
+  { table: 'growth_stages', column: 'co2_min', ddl: 'INT NULL' }, { table: 'growth_stages', column: 'co2_max', ddl: 'INT NULL' },
+  { table: 'climate_targets', column: 'dli_target', ddl: 'DECIMAL(5,2) NULL' }, { table: 'climate_targets', column: 'photoperiod_h', ddl: 'DECIMAL(4,1) NULL' },
+  { table: 'climate_targets', column: 'co2_min', ddl: 'INT NULL' }, { table: 'climate_targets', column: 'co2_max', ddl: 'INT NULL' },
+  { table: 'climate_targets', column: 'light_max', ddl: 'INT NULL' }, { table: 'climate_targets', column: 'lights_start', ddl: 'DECIMAL(4,2) NULL' },
+  // Daily mean CO2 (crop model input)
+  { table: 'climate_daily', column: 'co2_mean', ddl: 'DECIMAL(7,1) NULL' }
 ];
+
+/**
+ * Light and CO2 defaults per crop: [DLI mol/m2/d, photoperiod h, CO2 min, CO2 max] (horticultural guidance: e.g. tomato
+ * and cucumber 20-30 mol/m2/d with 800-1000 ppm enrichment, lettuce 12-17 mol/m2/d, chrysanthemum short-day 12 h).
+ * null CO2: no enrichment. By crop code, else by category. Stage factors scale the DLI: germination needs little light.
+ */
+const CROP_LIGHT_CO2 = { 'CR-001': [14, 14, null, null], 'CR-002': [22, 16, 800, 1000], 'CR-003': [20, 16, 800, 1000], 'CR-004': [14, 16, 700, 1000], 'CR-005': [20, 16, 800, 1000],
+  'CR-006': [17, 14, 700, 900], 'CR-007': [22, 16, 800, 1000], 'CR-008': [18, 16, 700, 1000], 'CR-009': [16, 12, 700, 1000], 'CR-010': [12, 16, 600, 900], 'CR-011': [10, 16, 600, 900], 'CR-012': [8, 16, null, null] };
+const CATEGORY_LIGHT_CO2 = { vegetables: [18, 16, 800, 1000], fruits: [18, 16, 800, 1000], flowers: [15, 16, 700, 1000], seedlings: [11, 16, 600, 900], rice: [14, 14, null, null], others: [10, 16, null, null] };
+/** Share of the crop's DLI a stage gets, and whether CO2 is enriched, from the stage name. */
+function stageLightFactor(name) {
+  const n = String(name || '').toLowerCase();
+  if (/sow|germin|soak/.test(n)) return [0.3, false];
+  if (/seedling|nursery|hardening/.test(n)) return [0.7, true];
+  return [1, true];
+}
+
 
 /** Features the pest rules may weight (computed in lib/ai.js pestFeatures). */
 const PEST_FEATS = ['h_botrytis_7d', 'h_downy_7d', 'h_powdery_7d', 'h_hot_dry_7d', 'h_rh95_7d', 't_mean_7d', 'rh_mean_7d', 'gdd10_7d', 'h_cold_7d', 'soil_mean_7d', 'prev', 'host'];
@@ -108,7 +139,14 @@ const DEFAULT_SETTINGS = {
   // Supply: plan production for short lines when an order is confirmed; draft purchase orders for production shortfalls
   'erp.auto_plan_production': 'true', 'erp.auto_purchase_drafts': 'true',
   // Minimum time an automatically switched actuator stays in its new state (anti-short-cycling)
-  'control.min_dwell_s': '300'
+  'control.min_dwell_s': '300',
+  // Light & CO2 control: lux -> PPFD factor, hour the lighting window opens, default photoperiod, CO2 dosing needs this much light
+  'control.lux_to_ppfd': '0.0185', 'control.lights_start': '6', 'control.photoperiod_h': '16', 'control.co2_min_lux': '5000', 'control.co2_vent_inhibit': '0.25',
+  // Energy: time-of-use tariff (currency/kWh by hour band), CO2 gas, value of produce, optimiser
+  'energy.tariff': JSON.stringify([{ from: 0, to: 7, price: 0.35 }, { from: 7, to: 10, price: 0.7 }, { from: 10, to: 15, price: 1.05 }, { from: 15, to: 18, price: 0.7 }, { from: 18, to: 21, price: 1.05 }, { from: 21, to: 23, price: 0.7 }, { from: 23, to: 24, price: 0.35 }]),
+  'energy.co2_price_kg': '1.2', 'energy.co2_kg_h': '1.5', 'energy.produce_value_kg': '6', 'energy.auto_apply': 'false', 'energy.max_dli_cut_pct': '15', 'energy.optimise_hour': '22',
+  // Image-based crop monitoring: share of canopy with symptoms that creates a scouting suggestion
+  'vision.alert_pct': '3'
 };
 
 /** Parse and check a {metric: [min, max]} map; throws Error with a readable message. */
@@ -185,6 +223,48 @@ async function ensureCatalogs(query, opts) {
     await query("INSERT INTO settings (skey, svalue) VALUES ('control.rules_tracking', 'true')");
     added.push('automation_rules tracking: ' + rules.length);
   }
+  // Light and CO2 per crop and stage (once; fills only what is empty)
+  const lightFlag = await query("SELECT svalue FROM settings WHERE skey='control.stage_light_co2'");
+  const cropsLc = await query('SELECT id, code, category, dli_target, photoperiod_h, co2_min, co2_max FROM crops');
+  // (only once stages exist: the seed adds them after its first catalogue pass)
+  if (cropsLc.length && !lightFlag.length && Number((await query('SELECT COUNT(*) AS n FROM growth_stages'))[0].n)) {
+    let nc = 0, ns = 0;
+    for (const c of cropsLc) {
+      const d = CROP_LIGHT_CO2[c.code] || CATEGORY_LIGHT_CO2[c.category] || CATEGORY_LIGHT_CO2.others;
+      if (c.dli_target === null && c.photoperiod_h === null && c.co2_min === null && c.co2_max === null) { await query('UPDATE crops SET dli_target=?, photoperiod_h=?, co2_min=?, co2_max=? WHERE id=?', [d[0], d[1], d[2], d[3], c.id]); nc++; }
+      for (const st of await query('SELECT id, name FROM growth_stages WHERE crop_id=? AND dli_target IS NULL AND photoperiod_h IS NULL AND co2_min IS NULL AND co2_max IS NULL', [c.id])) {
+        const f = stageLightFactor(st.name);
+        await query('UPDATE growth_stages SET dli_target=?, photoperiod_h=?, co2_min=?, co2_max=? WHERE id=?', [Math.round(d[0] * f[0] * 10) / 10, d[1], f[1] ? d[2] : null, f[1] ? d[3] : null, st.id]); ns++;
+      }
+    }
+    await query("INSERT INTO settings (skey, svalue) VALUES ('control.stage_light_co2', 'true')");
+    added.push('light/CO2 targets: ' + nc + ' crops, ' + ns + ' stages');
+  }
+  // Closed loop: cooling pad and shade curtain rules follow the temperature target; grow lights follow the DLI schedule;
+  // CO2 dosing follows the stage's CO2 minimum (once per site; a greenhouse gets a rule only for actuators it has)
+  const loopFlag = await query("SELECT svalue FROM settings WHERE skey='control.rules_light_cooling'");
+  if (!loopFlag.length && Number((await query('SELECT COUNT(*) AS n FROM automation_rules'))[0].n)) {
+    let n = 0;
+    for (const g of await query('SELECT id FROM greenhouses')) {
+      const has = function (st) { return query('SELECT COUNT(*) AS n FROM devices WHERE greenhouse_id=? AND subtype=?', [g.id, st]).then(function (r) { return Number(r[0].n) > 0; }); };
+      const ruled = function (st) { return query('SELECT COUNT(*) AS n FROM automation_rules WHERE greenhouse_id=? AND target_subtype=?', [g.id, st]).then(function (r) { return Number(r[0].n) > 0; }); };
+      const add = async function (o) { await query('INSERT INTO automation_rules (greenhouse_id, name, metric, operator, threshold, hysteresis, target_subtype, command, command_value, enabled, priority, track_target, track_offset) VALUES (?,?,?,?,?,?,?,?,?,1,?,?,?)', [g.id, o.name, o.metric, o.op, o.th, o.hy, o.st, o.cmd, o.val || null, o.prio || 10, o.track || null, o.off || 0]); n++; };
+      if (await has('cooling_pad') && !(await ruled('cooling_pad'))) await add({ name: 'Temp > target max +2 → cooling pad', metric: 'temperature', op: '>', th: 29, hy: 1.5, st: 'cooling_pad', cmd: 'on', track: 'temp_max', off: 2 });
+      if (await has('shade_curtain') && !(await ruled('shade_curtain'))) {
+        await add({ name: 'Temp > target max +1 → shade 70 %', metric: 'temperature', op: '>', th: 28, hy: 1, st: 'shade_curtain', cmd: 'set', val: '70', prio: 5, track: 'temp_max', off: 1 });
+        await add({ name: 'Light > crop max → shade 50 %', metric: 'light', op: '>', th: 50000, hy: 8000, st: 'shade_curtain', cmd: 'set', val: '50', prio: 6, track: 'light_max', off: 0 });
+      }
+      // Grow lights: from a fixed lux threshold to the DLI schedule
+      const gl = await query("SELECT id FROM automation_rules WHERE greenhouse_id=? AND target_subtype='grow_light' AND metric='light'", [g.id]);
+      for (const r of gl) { await query("UPDATE automation_rules SET name='DLI behind schedule → grow lights', metric='dli_lag', operator='>', threshold=0, hysteresis=0.3, track_target=NULL, track_offset=0 WHERE id=?", [r.id]); n++; }
+      if (!gl.length && await has('grow_light') && !(await ruled('grow_light'))) await add({ name: 'DLI behind schedule → grow lights', metric: 'dli_lag', op: '>', th: 0, hy: 0.3, st: 'grow_light', cmd: 'on' });
+      // CO2: follow the stage's minimum
+      const cr = await query("SELECT id, threshold FROM automation_rules WHERE greenhouse_id=? AND target_subtype='co2_doser' AND metric='co2' AND operator='<' AND track_target IS NULL", [g.id]);
+      for (const r of cr) { await query("UPDATE automation_rules SET name='CO₂ < stage minimum → CO₂ dosing', track_target='co2_min', track_offset=0 WHERE id=?", [r.id]); n++; }
+    }
+    await query("INSERT INTO settings (skey, svalue) VALUES ('control.rules_light_cooling', 'true')");
+    added.push('automation_rules light/cooling/CO2: ' + n);
+  }
   // Settings
   for (const k of Object.keys(DEFAULT_SETTINGS)) {
     const r = await query('INSERT IGNORE INTO settings (skey, svalue) VALUES (?,?)', [k, DEFAULT_SETTINGS[k]]);
@@ -196,5 +276,5 @@ async function ensureCatalogs(query, opts) {
 module.exports = {
   TABLES: TABLES, COLUMNS: COLUMNS, PEST_FEATS: PEST_FEATS, DEFAULT_PESTS: DEFAULT_PESTS, DEFAULT_LOOKUPS: DEFAULT_LOOKUPS, LOOKUP_LISTS: LOOKUP_LISTS,
   PLANT_FORMS: PLANT_FORMS, GROWING_SYSTEMS: GROWING_SYSTEMS, CROP_FORM_DEFAULTS: CROP_FORM_DEFAULTS, DEFAULT_VALID_RANGES: DEFAULT_VALID_RANGES, DEFAULT_SETTINGS: DEFAULT_SETTINGS,
-  parseRanges: parseRanges, ensureCatalogs: ensureCatalogs
+  parseRanges: parseRanges, ensureCatalogs: ensureCatalogs, CROP_LIGHT_CO2: CROP_LIGHT_CO2, CATEGORY_LIGHT_CO2: CATEGORY_LIGHT_CO2, stageLightFactor: stageLightFactor
 };

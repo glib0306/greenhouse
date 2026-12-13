@@ -6,18 +6,20 @@
  * locally on PLCs / edge controllers (see firmware/ and docs/). If this server stops, field
  * controllers keep their last safe behaviour. Nothing here is a certified safety function.
  *
- * Each tick: poll devices -> validate -> store -> evaluate alarms -> automatic control (auto mode)
- * -> irrigation scheduling & protections -> resource accounting -> publish live state.
+ * Each tick: poll devices -> validate -> store -> evaluate alarms -> daily light integral -> automatic control (auto
+ * mode; rule evaluation in control.js, shared with the offline model) -> irrigation scheduling & protections
+ * -> resource accounting -> publish live state.
  */
 const db = require('../db');
 const config = require('../config');
 const sse = require('../lib/sse');
 const { GreenhouseSim, VALID_RANGE, normalizeOutdoor } = require('./simModel');
 const targets = require('./targets');
+const control = require('./control');
+const cache = require('../lib/cache');
 const { createAdapters } = require('./adapters');
 
 const ACTUATOR_SUBTYPES = ['ventilation_fan', 'circulation_fan', 'heater', 'cooling_pad', 'roof_vent', 'side_window', 'shade_curtain', 'grow_light', 'dehumidifier', 'co2_doser', 'irrigation_pump', 'fertigation_pump', 'valve'];
-const REVERSE = { on: 'off', off: 'on', open: 'close', close: 'open' };
 const HISTORY_EVERY_MS = 60000;
 const FAILS_BEFORE_OFFLINE = 3;
 
@@ -29,6 +31,10 @@ const state = {
   lastHistory: 0, lastMinute: 0,
   lastAutoSwitch: {}, minDwellMs: 300000, // greenhouse:actuator type -> time of the last automatic switch
   targets: {}, lastTargets: 0, // ghId -> climate target from the growing crops (targets.js), refreshed every 5 min
+  ctl: Object.assign({}, control.DEFAULTS), // light / CO2 control options (settings control.*)
+  dli: {},            // ghId -> { day, mol } daily light integral received today (from the light sensors)
+  derived: {},        // ghId -> derived control metrics (par, dli_lag with the light plan)
+  inhibit: {},        // 'ghId:subtype' -> why a rule group is held off (e.g. CO2 dosing while vents are open)
   runWater: {},       // runId -> liters accumulated
   noFlowSince: {},    // runId -> ms
   outdoor: null,
@@ -55,6 +61,29 @@ async function loadSettings() {
   const dw = await db.one("SELECT svalue FROM settings WHERE skey='control.min_dwell_s'");
   const v = dw ? Number(dw.svalue) : NaN;
   state.minDwellMs = (isFinite(v) && v >= 0 ? Math.min(v, 3600) : 300) * 1000;
+  state.ctl = control.optionsFrom(await db.query("SELECT skey, svalue FROM settings WHERE skey LIKE 'control.%'"));
+}
+
+/** Today's DLI per greenhouse from the hourly mean light stored today (after a restart). */
+async function restoreDli() {
+  const today = db.today();
+  const rows = await db.query("SELECT greenhouse_id AS g, HOUR(recorded_at) AS h, AVG(value) AS v FROM sensor_readings WHERE metric='light' AND quality='good' AND greenhouse_id IS NOT NULL AND recorded_at >= ? GROUP BY greenhouse_id, h", [today + ' 00:00:00']);
+  const out = {}; const hourNow = new Date().getHours() + new Date().getMinutes() / 60;
+  rows.forEach(function (r) { const span = Number(r.h) === Math.floor(hourNow) ? (hourNow - Number(r.h)) * 3600 : 3600; out[r.g] = (out[r.g] || 0) + Number(r.v) * state.ctl.lux_to_ppfd * span / 1e6; });
+  Object.keys(out).forEach(function (g) { state.dli[g] = { day: today, mol: out[g] }; });
+}
+
+/** Add this tick's light to the daily light integral (mol/m2) and derive the control metrics. */
+function updateLight(dtSec) {
+  const today = db.today(); const now = new Date();
+  Object.keys(state.greenhouses).forEach(function (gid) {
+    const d = state.dli[gid] = state.dli[gid] && state.dli[gid].day === today ? state.dli[gid] : { day: today, mol: 0 };
+    const e = state.env[gid] || {};
+    if (e.light) d.mol += e.light.value * state.ctl.lux_to_ppfd * dtSec / 1e6;
+    const x = control.withDerived(e, state.targets[gid], d.mol, now, state.ctl);
+    state.derived[gid] = { par: x.par || null, dli: Math.round(d.mol * 100) / 100, dli_lag: x.dli_lag || null };
+    if (state.env[gid]) { if (x.par) state.env[gid].par = x.par; if (x.dli_lag) state.env[gid].dli_lag = { value: x.dli_lag.value, unit: x.dli_lag.unit, derived: true }; }
+  });
 }
 
 /**
@@ -256,7 +285,7 @@ async function aggregateEnv() {
 }
 
 async function evaluateAlarmRules() {
-  const rules = await db.query('SELECT * FROM alarm_rules WHERE enabled=1');
+  const rules = await cache.memo('cps.alarm_rules', 60000, function () { return db.query('SELECT * FROM alarm_rules WHERE enabled=1'); });
   for (const r of rules) {
     const ghIds = r.greenhouse_id ? [r.greenhouse_id] : Object.keys(state.greenhouses).map(Number);
     for (const gid of ghIds) {
@@ -329,22 +358,18 @@ async function issueCommand(o) {
 }
 
 async function runAutomation() {
-  const rules = await db.query('SELECT * FROM automation_rules WHERE enabled=1 ORDER BY priority, id');
-  // Group rules by (greenhouse, actuator type): any active rule wins; the actuator is released
-  // only when every rule driving it is released (outside its hysteresis band).
-  const groups = {};
-  for (const r of rules) {
-    const gh = state.greenhouses[r.greenhouse_id];
-    if (!gh || gh.control_mode !== 'auto') continue;
-    const m = state.env[r.greenhouse_id] && state.env[r.greenhouse_id][r.metric];
-    const g = groups[r.greenhouse_id + ':' + r.target_subtype] = groups[r.greenhouse_id + ':' + r.target_subtype] || { active: null, allReleased: true, rule: r };
-    if (!m) { g.allReleased = false; continue; } // no valid measurement -> keep current state (field controller owns fallback)
-    const th = targets.thresholdOf(r, state.targets); // follows the crop's target when the rule tracks one
-    const active = r.operator === '>' ? m.value > th : m.value < th;
-    const released = r.operator === '>' ? m.value < th - r.hysteresis : m.value > th + r.hysteresis;
-    if (active && !g.active) g.active = r;
-    if (!released) g.allReleased = false;
-  }
+  // Rules are re-read only after a write through the API (cache generation) or after 60 s
+  const rules = await cache.memo('cps.automation_rules', 60000, function () { return db.query('SELECT * FROM automation_rules WHERE enabled=1 ORDER BY priority, id'); });
+  // Per greenhouse in automatic mode, group the rules by actuator type and decide (control.js, shared with the
+  // offline greenhouse model): any active rule wins; the actuator is released only when every rule driving it is
+  // released (outside its hysteresis band). No valid measurement -> keep the current state (field controller owns fallback).
+  const byGh = {};
+  rules.forEach(function (r) { const gh = state.greenhouses[r.greenhouse_id]; if (gh && gh.control_mode === 'auto') (byGh[r.greenhouse_id] = byGh[r.greenhouse_id] || []).push(r); });
+  const groups = {}; state.inhibit = {};
+  Object.keys(byGh).forEach(function (gid) {
+    const dec = control.decide(byGh[gid], state.env[gid] || {}, state.targets[gid], actuatorLevels(Number(gid)), state.ctl);
+    Object.keys(dec).forEach(function (st) { groups[gid + ':' + st] = dec[st]; if (dec[st].inhibit) state.inhibit[gid + ':' + st] = dec[st].inhibit; });
+  });
   const now = Date.now();
   for (const key of Object.keys(groups)) {
     const g = groups[key];
@@ -353,14 +378,11 @@ async function runAutomation() {
     // Without it, a rule whose actuator moves its own measurement (grow lights on an indoor light sensor)
     // switches every tick. Manual commands and interlocks are not delayed.
     if (state.lastAutoSwitch[key] && now - state.lastAutoSwitch[key] < state.minDwellMs) continue;
-    const r = g.active || g.rule; const active = !!g.active;
-    const cmd = active ? r.command : (r.command === 'set' ? 'set' : REVERSE[r.command]);
-    const val = r.command === 'set' ? (active ? r.command_value : '0') : null;
-    const target = cmd === 'set' ? String(Number(val)) : (cmd === 'open' ? 'open' : cmd === 'close' ? 'closed' : cmd);
+    const c = control.commandOf(g); const r = c.rule; const cmd = c.cmd; const val = c.value; const target = c.state;
     for (const d of devicesOf(r.greenhouse_id, r.target_subtype)) {
       if (d.status !== 'online' || String(d.state) === target) continue;
       state.lastAutoSwitch[key] = now;
-      try { await issueCommand({ deviceId: d.id, command: cmd, value: val, origin: 'auto', reason: 'Rule #' + r.id + ': ' + r.name + (r.track_target ? ' (target ' + r.track_target + ' → ' + Math.round(targets.thresholdOf(r, state.targets) * 10) / 10 + ')' : '') }); }
+      try { await issueCommand({ deviceId: d.id, command: cmd, value: val, origin: 'auto', reason: 'Rule #' + r.id + ': ' + r.name + (r.track_target ? ' (target ' + r.track_target + ' → ' + Math.round(targets.thresholdOf(r, state.targets) * 10) / 10 + ')' : '') + (g.inhibit ? ' — held off: ' + g.inhibit : '') }); }
       catch (e) { /* rejection is recorded in device_commands */ }
     }
   }
@@ -516,6 +538,7 @@ async function tick() {
     await pollDevices(history);
     await aggregateEnv();
     await evaluateAlarmRules();
+    updateLight(dt);
     if (nowMs - state.lastTargets >= 300000) { try { await refreshTargets(); } catch (e) { console.error('[cps] targets:', e.message); state.lastTargets = nowMs; } }
     await runAutomation();
     await irrigationTick(dt);
@@ -547,6 +570,7 @@ async function start() {
   await refreshTopology();
   await loadOpenAlarms();
   try { await refreshTargets(); } catch (e) { console.error('[cps] targets:', e.message); }
+  try { await restoreDli(); } catch (e) { console.error('[cps] DLI:', e.message); }
   // Warm the simulation so the first readings are not cold-start artefacts. The actuator states left in the
   // database from the last session are not under control yet, so a simple thermostat holds each greenhouse in
   // its climate target meanwhile (otherwise e.g. a heater left "on" heats a closed house for an hour).

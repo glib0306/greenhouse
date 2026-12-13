@@ -15,6 +15,7 @@
  * Every function takes query(sql, params) so it runs inside or outside a transaction.
  */
 const { conflict, notFound } = require('./http');
+const cache = require('./cache');
 
 const ACTIVE_PO = ['planned', 'in_progress', 'delayed'];
 /** Share of growing hours inside the crop's ranges: >= good is good, >= watch needs attention, below is at risk. */
@@ -68,11 +69,11 @@ async function freeStockKg(query, cropId, excludeSoId) {
 /**
  * Batches growing for stock (not made for a sales order) with their forecast sellable kg and ready date: kg from the
  * active yield model's prediction x area, else quantity x the crop's historical kg per unit; ready date from the
- * thermal-time growth model, else the planned harvest date. Minus kg already sold traced to the batch. Cached 10 min.
+ * thermal-time growth model, else the planned harvest date. Minus kg already sold traced to the batch. Cached 10 min
+ * (lib/cache.js: also dropped by any write through the API).
  */
-let growCache = { at: 0, rows: null };
-async function growingBatches(query) {
-  if (growCache.rows && Date.now() - growCache.at < 600000) return growCache.rows;
+function growingBatches(query) { return cache.memo('chain.growing', 600000, function () { return computeGrowingBatches(query); }); }
+async function computeGrowingBatches(query) {
   const ready = {};
   try { (await require('./ai').growth(null)).forEach(function (g) { ready[g.batch_id] = g.predicted_ready; }); } catch (e) { /* growth model unavailable: planned harvest date */ }
   const rows = await query("SELECT b.id, b.batch_no, b.crop_id, b.area_m2, b.quantity, b.unit, b.harvest_date, " +
@@ -88,10 +89,9 @@ async function growingBatches(query) {
     kg = round(Math.max(0, kg - Number(b.sold)), 2); if (kg <= 0) continue;
     out.push({ id: b.id, batch_no: b.batch_no, crop_id: b.crop_id, kg: kg, ready: ready[b.id] || (b.harvest_date ? ymd(b.harvest_date) : null), basis: basis });
   }
-  growCache = { at: Date.now(), rows: out };
   return out;
 }
-function clearGrowingCache() { growCache = { at: 0, rows: null }; }
+function clearGrowingCache() { cache.invalidate('growing batches'); }
 
 /**
  * Free supply of a crop for an order due on 'due': fresh stock, then batches growing for stock that are forecast ready
@@ -289,6 +289,8 @@ async function issueMaterials(query, poId, userId) {
  * CPS climate compliance of a batch: hourly greenhouse temperature and humidity over the growing period, judged
  * against the growth stage's range for that day (the crop's range when no stage applies), plus alarms raised.
  */
+/** climateCompliance on the pool (not inside a transaction), cached 5 min between writes. */
+function climateComplianceCached(batchId, endDate) { return cache.memo('chain.climate:' + batchId + ':' + (endDate || ''), 300000, function () { return climateCompliance(require('../db').query, batchId, endDate); }); }
 async function climateCompliance(query, batchId, endDate) {
   const b = (await query('SELECT id, crop_id, greenhouse_id, start_date, harvest_date, status FROM batches WHERE id=?', [batchId]))[0];
   if (!b) return null;
@@ -396,5 +398,5 @@ module.exports = {
   CLIMATE: CLIMATE, climateThresholds: climateThresholds, FRESH_DAYS: FRESH_DAYS, ACTIVE_PO: ACTIVE_PO,
   kgPerUnit: kgPerUnit, freeStockKg: freeStockKg, fulfilment: fulfilment, planProduction: planProduction,
   requirementLines: requirementLines, openDemand: openDemand, orderMaterials: orderMaterials, issueMaterials: issueMaterials,
-  climateCompliance: climateCompliance, storeClimate: storeClimate
+  climateCompliance: climateCompliance, climateComplianceCached: climateComplianceCached, storeClimate: storeClimate
 };

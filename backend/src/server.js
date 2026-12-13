@@ -33,6 +33,8 @@ mountPrivate(require('./routes/erp').router);
 mountPrivate(require('./routes/chain').router);
 mountPrivate(require('./routes/compliance').router);
 mountPrivate(require('./routes/ai').router);
+mountPrivate(require('./routes/energy').router);
+mountPrivate(require('./routes/vision').router);
 mountPrivate(require('./routes/catalogs').router);
 const system = require('./routes/system');
 mountPrivate(system.router);
@@ -82,6 +84,7 @@ async function main() {
   server.listen(config.port, config.host, function () { console.log('[api] ' + require('./brand').short + ' API listening on http://' + config.host + ':' + config.port); });
   await engine.start();
   require('./lib/ai').start(); // local AI: climate roll-up and self-learning (hourly)
+  require('./cps/energy').start(); // daily energy optimiser (when energy.auto_apply)
   setInterval(scheduler, 60000);
 }
 

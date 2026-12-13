@@ -79,7 +79,7 @@ Python libraries live in **`analytics/pylib`**, installed with `pip --target`; t
 
 - **Servers, not libraries.** An MQTT broker (e.g. Mosquitto) and an InfluxDB server are separate programs to install on the site server.
 - **YOLO training.** Ultralytics/PyTorch was not added. YOLO models exported to `.onnx` run with ONNX Runtime and OpenCV.
-- **Trained models.** No pest or disease model is included; one must be trained or obtained for the site's crops.
+- **Trained models.** No YOLO pest or disease detector is included. The leaf-symptom segmentation model on the Crop Vision page is trained locally (§5) and, until real labelled photos exist, only on synthetic images.
 
 #### Built-in replacements still in use
 
@@ -125,7 +125,7 @@ npm run backend     :: API only
 npm run frontend    :: UI only (next dev)
 npm run build       :: production build of the UI, then:  npm start
 npm run typecheck   :: tsc --noEmit for the UI
-npm test            :: backend smoke test (227 checks; add --slow for the disconnect/recovery test)
+npm test            :: backend smoke test (248 checks; add --slow for the disconnect/recovery test)
 npm run test:adapters :: Modbus TCP/RTU, MQTT and OPC UA adapters against in-process test peers (no database)
 ```
 
@@ -169,6 +169,7 @@ How the desktop app works:
 - **Source on every reading.** Each reading and resource record has `source` = `simulated`, `measured` or `derived`. The UI shows these as **SIM**, **LIVE** and **CALC**. A demo-data banner appears wherever simulated data is shown.
 - **Missing values show "—".** They are never filled with placeholder numbers. Readings outside a sensor's valid range are stored as `quality = bad` and left out of charts and statistics.
 - **Unverified values are labelled.** Climate profiles, the outdoor simulator model and the carbon emission factor (`carbon.kg_per_kwh`) are placeholders. Replace them with verified local data in Settings.
+- **Model output is labelled.** Scenarios, optimiser results and crop-model yields carry `source: 'model'`. The vision model trained on synthetic images is marked synthetic.
 - **Forecasts are statistical trends only.** The Analytics forecast uses an OLS trend with a 90% interval. The AI yield model (§5, Local AI) learns from harvested batches; its metrics on a seeded database come from the demo generator and say nothing about a real site until it has been retrained on real harvests.
 
 ## 5. Implementation status against the Greenhouse IIMS module list
@@ -197,7 +198,7 @@ Legend:
 | 12 | Harvest Management | 🟡 | Batch harvest: yield, grade, dispatch (in batch traceability). No dedicated page |
 | 13 | Quality Control | ✅ | `/quality` — inspections judged against standards; failed inspections open an NCR; CAPA |
 | 14 | Equipment Management | ✅ | `/equipment`, `/maintenance` — devices, work orders, PM plans, calibration |
-| 15 | Energy Management | 🟡 | Electricity and heating kWh, cost and CO₂ in Analytics (simulated). No fuel, no dedicated page |
+| 15 | Energy Management | ✅ | `/energy` — time-of-use tariff, energy optimiser, scenarios (see Energy, scenarios and crop models below); kWh, cost and CO₂ also in Analytics. No fuel metering |
 | 16 | Traceability | ✅ | `/batches` — backward and forward trace, lot search, QR labels |
 | 17 | Reports | ✅ | `/reports` — 7 report types, XLSX/CSV, EN/ZH, preview |
 | 18 | Settings | ✅ | `/settings` — general, costs, users and roles, backup and restore, audit log |
@@ -211,18 +212,18 @@ Legend:
 | 3 | Climate Control (incl. VPD) | ✅ | `/climate` — setpoints vs actual, VPD (derived), actuators, rules, history |
 | 4 | Irrigation Control | ✅ | Pumps and valves. Protections: timeout, dry-run, pressure, no-flow, leak. Irrigation map: 2D Leaflet plan and 3D three.js view of zones, pipes, tanks, pumps, valves and soil sensors with live flow; click a zone to run it |
 | 5 | Fertigation Control (EC/pH) | 🟡 | Fertigation pump interlocked to the irrigation pump. No EC/pH sensing or dosing loop |
-| 6 | Lighting Control (PAR/DLI) | 🟡 | Grow lights driven by lux rules. No PAR/DLI calculation or light schedules |
+| 6 | Lighting Control (PAR/DLI) | ✅ | PAR from lux (`control.lux_to_ppfd`), DLI accumulated per greenhouse, a DLI target and photoperiod per crop and growth stage. Grow lights follow the DLI schedule (`dli_lag`); shading closes above the crop light maximum. `/energy` → Light & CO₂ |
 | 7 | CO₂ Control | ✅ | Sensor, doser, rules |
 | 8 | Ventilation Control | ✅ | Fans, roof vents, side windows (open, close, set %) |
 | 9 | Heating & Cooling | ✅ | Heater and cooling pad with mutual interlock |
-| 10 | Crop Growth (image) | 🟡 | Thermal-time growth model with a 3D view (see Local AI below). No image analysis: needs cameras and OpenCV |
-| 11 | Yield Simulation | ✅ | Learned yield model with retraining and self-learning (see Local AI below). Statistical trend forecast still in Analytics. No crop-physiology simulation |
-| 12 | Disease Detection | 🟡 | Climate-based pest and disease risk with a scouting log (see Local AI below). No image detection: that needs cameras and an ONNX/YOLO model |
-| 13 | Energy Optimization | ⛔ | — |
+| 10 | Crop Growth (image) | ✅ | Thermal-time growth model with a 3D view, and canopy cover from photos (`/vision`, ONNX Runtime + OpenCV). See Crop vision below |
+| 11 | Yield Simulation | ✅ | Learned yield model with retraining and self-learning, and a mechanistic light-use-efficiency crop model (see below). Statistical trend forecast still in Analytics |
+| 12 | Disease Detection | ✅ | Climate-based pest and disease risk with a scouting log, and leaf-symptom segmentation of photos (chlorosis, necrosis, powdery) with a locally trained ONNX model. The model is trained on synthetic images until real labelled photos exist |
+| 13 | Energy Optimization | ✅ | Optimiser picks setpoints inside the crop-stage ranges, the light window and CO₂ level for the lowest cost minus crop value, keeping temperature compliance. Preview or apply as 26 h corrections |
 | 14 | Devices & Integration | ✅ | Simulated, Modbus TCP, Modbus RTU (RS485 serial port or transparent RS485-to-Ethernet gateway), MQTT, OPC UA, HTTP push for ESP32 with per-device keys. "Test connection" button on each field device. See §9. Raw non-Modbus serial protocols are not supported |
 | 15 | Data Acquisition | ✅ | Polling, range validation, 60 s history, offline detection and recovery. Field devices are read concurrently with an 8 s deadline, so one unreachable PLC does not stall the control loop |
 | 16 | Automation Studio | 🟡 | Threshold rules with hysteresis and priority; irrigation schedules. No visual editor; Node-RED not installed |
-| 17 | Scenarios | ⛔ | Simulator model exists (`backend/src/cps/simModel.js`), but there is no scenario UI |
+| 17 | Scenarios | ✅ | `/energy` → Scenarios: outdoor weather shifts, target shifts and disabled actuators simulated against a baseline with the engine's own rules. Results are model output |
 | 18 | Alarms & Events | ✅ | `/alarms` — rules, acknowledge/clear, history, event log, live push |
 | 19 | Reports | ✅ | Environmental and equipment reports |
 | 20 | Settings | ✅ | Calibration records, simulator model, settings whitelist |
@@ -299,10 +300,37 @@ The crop data drives the controls, not only the reports. All switches and limits
 | Rules follow the target | A temperature or humidity rule with `track_target` (`temp_max`, `temp_min`, `hum_max`, `hum_min`) fires at the target plus `track_offset`; its fixed threshold is the fallback when no target exists. The first migration links the seeded rules and keeps their spacing as offsets (e.g. the roof vent opens 1 °C above the fan). | Climate Control → Automation Rules (Condition shows the effective value) |
 | Irrigation decisions | A scheduled run is skipped when nothing is growing (`irrigation.skip_empty`) or substrate moisture is at the top of the band, scaled by the crop's growth (50 % for young crops up to 100 % at 40 % of the cycle, `irrigation.stage_scaling`), lengthened 25 % when the substrate is dry, and stopped early when moisture passes the band by 5 points. The band comes from the crop (`crops.soil_moisture_min/max`) or the site default. Each run stores its reason in `irrigation_runs.decision`. | Irrigation → schedule (Decision column) |
 | Pest risk → action | Hourly, a pest or disease at or above `ai.action_risk_pct` on a host crop creates a scouting task for the next morning (one open task per pest and greenhouse). A humidity-driven disease also lowers the humidity ceiling by `ai.disease_hum_delta` for 48 h (`climate_adjustments`; corrections from several diseases do not add up). | Operations (tasks); Climate Control (corrections) |
+| Light and CO₂ per stage | The target also carries the stage's DLI target and photoperiod and the CO₂ band (stage, else crop, else profile). Grow lights run when the DLI is behind a linear schedule inside the photoperiod (metric `dli_lag`, starting at `control.lights_start`). CO₂ dosing tracks `co2_min` and is held off while vents are open above `control.co2_vent_inhibit` or light is below `control.co2_min_lux`. | Climate Control → Active Climate Target; Energy → Light & CO₂ |
+| Cooling and shading | Tracked rules: the cooling pad runs above `temp_max` + 2 °C; the shade screen goes to 70 % above `temp_max` + 1 °C and to 50 % above the crop's `light_max`. | Climate Control → Automation Rules |
+| Energy-aware targets | Nightly at `energy.optimise_hour` (when `energy.auto_apply` is on) or on request, the optimiser shifts targets inside the crop range and stores them as `climate_adjustments` with source `energy:opt` for 26 h. | Energy → Energy optimiser; Climate Control (corrections) |
 | Anti-short-cycling | After the rules switch an actuator group, it is not switched again automatically for `control.min_dwell_s` seconds (default 300, 0–3600; 0 turns it off). Without it, grow lamps whose own light lifts the reading past the release threshold switched every cycle. Manual commands, interlocks and irrigation protections are not delayed. | Settings → Costs & Budgets → Closed-Loop Automation |
 | Supply automation | The supply check counts batches already growing at their forecast yield and ready date. Confirming an order that is still short plans production orders at once (`erp.auto_plan_production`). Hourly at :05, materials short for production are drafted into one purchase order per supplier (`erp.auto_purchase_drafts`); drafts are never sent automatically. | Value Chain (From growing crop); Sales (toast); Purchasing → Reorder Suggestions → Auto-draft |
 
-API: `GET /climate-targets[?refresh=1]`, `POST /ai/pest-actions`, `POST /purchasing/auto-drafts`.
+Value-chain and AI results (growing batches, climate compliance, pest risk, growth, crop model) are cached between engine cycles (`backend/src/lib/cache.js`); any change made through the API or a climate roll-up clears the cache. `GET /system/cache` shows hits and misses.
+
+API: `GET /climate-targets[?refresh=1]`, `GET /light-plan`, `POST /ai/pest-actions`, `POST /purchasing/auto-drafts`.
+
+### Energy, scenarios and crop models
+
+`/energy` (sidebar: Energy & Crop Models; needs `climate:read`). Everything here is model output, labelled as such.
+
+| Part | How it works |
+|---|---|
+| Scenario simulator | `cps/scenario.js` runs the greenhouse model with the site's rules, dwell and interlocks, without noise, for 1–14 days. It reports energy per actuator, cost from the time-of-use tariff (`energy.tariff`), CO₂ gas, climate compliance, DLI and crop gain, against a baseline. |
+| Energy optimiser | `cps/energy.js` tries 144 combinations of heating and venting margins inside the crop range, DLI cut (up to `energy.max_dli_cut_pct`), light window (configured or cheapest hours) and CO₂ level. Objective: cost minus crop value (`energy.produce_value_kg`), with temperature compliance kept at the good level or the baseline. |
+| Mechanistic crop model | `lib/cropModel.js`: light-use efficiency with Beer's-law interception, temperature and CO₂ response, Q10 maintenance respiration and LAI growth, then harvest index and dry-matter content for fresh yield. Light-use efficiency is calibrated per crop on harvests with measured climate (at least 3); otherwise literature defaults are used. |
+
+API: `GET /energy/overview`, `POST /energy/optimise`, `DELETE /energy/corrections/:gid`, `GET/POST /scenarios`, `POST /scenarios/run`, `DELETE /scenarios/:id`, `GET /crop-model`, `POST /crop-model/calibrate`, `GET /system/cache`.
+
+### Crop vision
+
+`/vision` (sidebar: Crop Vision; needs `ai:read`, `ai:write` to upload or train). Photos (PNG/JPEG ≤ 1 MB, scaled to 640 px in the browser) are segmented per pixel into background, healthy leaf, chlorosis, necrosis and powdery mildew by a small convolutional network run with ONNX Runtime. OpenCV cleans the masks and counts lesions. The result gives canopy cover and the share of each symptom; at or above `vision.alert_pct` it proposes a scouting record.
+
+- **Training is local.** `analytics/vision.py` trains in NumPy and writes the ONNX graph itself; a new version goes live only if it beats the active one on mIoU. Label photos with the brush on the page.
+- **Synthetic start.** **Generate synthetic training set** draws leaves with painted symptoms so the pipeline can be tested. A model trained on them is marked synthetic and says nothing about real crops.
+- **Without Python** (desktop build) PNG photos are analysed by `onnxruntime-node`; training needs Python 3.7 with `analytics/pylib`.
+
+API: `GET /vision/overview`, `GET/POST /vision/images`, `GET/DELETE /vision/images/:id`, `POST /vision/images/:id/analyse`, `PUT /vision/images/:id/label`, `POST /vision/images/:id/scouting`, `POST /vision/synthesize`, `POST /vision/train`.
 
 ### Appearance
 
@@ -321,8 +349,8 @@ The libraries are installed and verified (§1). The device-integration libraries
 | SQLite / InfluxDB | better-sqlite3 7.6.2, influxdb-client 1.33.2 | No — InfluxDB also needs its server |
 | Three.js / R3F | three 0.152.2, @react-three/fiber 8.13.7 | three: yes (digital twin, irrigation 3D view, 3D crop growth; plain three.js for explicit lifecycles). R3F: not used |
 | Leaflet map | leaflet 1.9.4, react-leaflet 4.2.1 | leaflet: yes (dashboard site map, irrigation plan), with `CRS.Simple` in metres so no map tiles or internet are needed. react-leaflet: not used |
-| OpenCV / ONNX | opencv 4.8.1, onnxruntime (Node 1.14.0, Python 1.14.1) | No — models must be supplied |
-| NumPy / SciPy | numpy 1.21.6, scipy 1.7.3 | No (forecast uses stdlib) |
+| OpenCV / ONNX | opencv 4.8.1, onnxruntime (Node 1.14.0, Python 1.14.1) | Yes — Crop Vision segmentation (`analytics/vision.py`, `backend/src/lib/vision.js`) |
+| NumPy / SciPy | numpy 1.21.6, scipy 1.7.3 | NumPy: yes (vision training). SciPy: no (forecast uses stdlib) |
 | Node-RED | node-red 2.2.3 | No |
 | Modbus RTU / RS485 | modbus-serial 8.0.11 (uses serialport 10.5.0) | Yes — `modbusRtuAdapter.js`. Modbus TCP stays on raw sockets in `adapters.js` |
 | OPC UA | node-opcua 2.60.0 | Yes — `opcuaAdapter.js` (client) |

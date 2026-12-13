@@ -65,7 +65,7 @@ r.post('/production-orders/:id/issue-materials', requirePerm('inventory:write'),
 
 /* ---------------- CPS -> MES: climate compliance ---------------- */
 r.get('/batches/:id/climate', requirePerm('production:read'), async function (req) {
-  const c = await chain.climateCompliance(db.query, req.params.id);
+  const c = await chain.climateComplianceCached(req.params.id);
   if (!c) throw notFound();
   return c;
 });
@@ -203,7 +203,7 @@ r.get('/chain/health', requirePerm('sales:read'), async function () {
   const growing = await db.query("SELECT b.id, b.batch_no, g.code AS greenhouse_code, c.name_en AS crop_name, c.name_zh AS crop_name_zh FROM batches b JOIN greenhouses g ON g.id=b.greenhouse_id JOIN crops c ON c.id=b.crop_id WHERE b.status IN ('in_progress','on_hold') ORDER BY b.start_date");
   const climate = [];
   for (const b of growing) {
-    const c = await chain.climateCompliance(db.query, b.id);
+    const c = await chain.climateComplianceCached(b.id);
     if (c && (c.status === 'at_risk' || c.status === 'watch')) climate.push(Object.assign(b, { score: c.score, status: c.status, alarms: c.alarms.total }));
   }
   const unbilled = await db.query("SELECT so.id, so.so_no, c.name AS customer_name, so.delivered_at, so.total FROM sales_orders so JOIN customers c ON c.id=so.customer_id WHERE so.status='delivered' AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.sales_order_id=so.id AND i.status<>'cancelled') ORDER BY so.delivered_at");
