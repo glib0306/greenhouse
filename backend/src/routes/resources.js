@@ -170,10 +170,13 @@ const defs = {
   },
   automation_rules: {
     table: 'automation_rules', perm: 'climate', filters: { greenhouse_id: 't.greenhouse_id' }, order: 't.priority, t.id',
-    fields: { greenhouse_id: I({ required: true }), name: S({ required: true }), metric: E(['temperature', 'humidity', 'co2', 'light', 'soil_moisture'], { required: true }), operator: E(['>', '<'], { required: true }), threshold: N({ required: true }), hysteresis: N({ min: 0 }), target_subtype: E(['ventilation_fan', 'heater', 'cooling_pad', 'roof_vent', 'shade_curtain', 'grow_light', 'dehumidifier', 'circulation_fan', 'co2_doser'], { required: true }), command: E(['on', 'off', 'open', 'close', 'set'], { required: true }), command_value: S({ max: 40 }), enabled: B(), priority: I(), track_target: E(['temp_min', 'temp_max', 'hum_min', 'hum_max']), track_offset: N({ min: -20, max: 20 }) },
+    fields: { greenhouse_id: I({ required: true }), name: S({ required: true }), metric: E(require('../cps/control').RULE_METRICS, { required: true }), operator: E(['>', '<'], { required: true }), threshold: N({ required: true }), hysteresis: N({ min: 0 }), target_subtype: E(['ventilation_fan', 'heater', 'cooling_pad', 'roof_vent', 'shade_curtain', 'grow_light', 'dehumidifier', 'circulation_fan', 'co2_doser'], { required: true }), command: E(['on', 'off', 'open', 'close', 'set'], { required: true }), command_value: S({ max: 40 }), enabled: B(), priority: I(), track_target: E(Object.keys(require('../cps/control').TRACKABLE)), track_offset: N({ min: -2000, max: 2000 }) },
     beforeSave: function (d, req, ex) {
       const tt = d.track_target !== undefined ? d.track_target : ex && ex.track_target; const m = d.metric !== undefined ? d.metric : ex && ex.metric;
-      if (tt && !((m === 'temperature' && /^temp_/.test(tt)) || (m === 'humidity' && /^hum_/.test(tt)))) throw bad('track_target must match the metric (temperature: temp_min/temp_max, humidity: hum_min/hum_max)', { field: 'track_target' });
+      const TR = require('../cps/control').TRACKABLE;
+      if (tt && TR[tt] !== m) throw bad('track_target must match the metric (temperature: temp_min/temp_max, humidity: hum_min/hum_max, co2: co2_min/co2_max, light: light_max)', { field: 'track_target' });
+      const off = d.track_offset !== undefined ? Number(d.track_offset) : ex ? Number(ex.track_offset) : 0;
+      if (tt && TR[tt] !== 'co2' && TR[tt] !== 'light' && Math.abs(off) > 20) throw bad('track_offset must be between -20 and 20 for temperature and humidity', { field: 'track_offset' });
     }
   },
   alarm_rules: {

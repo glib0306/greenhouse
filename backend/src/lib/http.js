@@ -116,6 +116,8 @@ function createHandler(router, opts) {
         result = await m.route.handlers[i](req, res);
         if (res.writableEnded || res.headersSent) return;
       }
+      // A successful write: cached value-chain / AI results are stale (device ingest and sign-in change no business data)
+      if (req.method !== 'GET' && !/\/(ingest|auth\/(login|refresh|logout))/.test(req.path)) require('./cache').invalidate(req.method + ' ' + req.path);
       if (result === undefined) { res.writeHead(204); res.end(); return; }
       sendJson(res, req.method === 'POST' && result && result.id !== undefined ? 201 : 200, result);
     } catch (e) {

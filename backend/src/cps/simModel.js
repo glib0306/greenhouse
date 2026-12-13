@@ -51,6 +51,7 @@ class GreenhouseSim {
     this.act = {}; // subtype -> number (0..1) aggregated across devices
     this.energyKwh = 0; this.heatingKwh = 0; this.waterL = 0; this.nutrientL = 0;
     this.leak = false;
+    this.noise = 1; // measurement / process noise; 0 = deterministic (scenario analysis and the energy optimiser)
   }
   outside(now) {
     const p = this.outdoor;
@@ -66,36 +67,36 @@ class GreenhouseSim {
   }
   /** Advance the model by dt seconds. `act` maps subtype -> level 0..1. */
   step(dt, act, now) {
-    this.act = act; const s = this.s; const o = this.outside(now);
+    this.act = act; const s = this.s; const o = this.outside(now); const n = this.noise;
     const a = function (k) { return act[k] || 0; };
     const vent = clamp(a('ventilation_fan') * 0.7 + a('roof_vent') * 0.5 + a('side_window') * 0.3, 0, 1.2);
     // Light
     const lightIn = o.light * 0.7 * (1 - 0.8 * a('shade_curtain')) + a('grow_light') * 15000;
-    s.light = Math.max(0, lightIn * (1 + 0.01 * gauss()));
+    s.light = Math.max(0, lightIn * (1 + 0.01 * n * gauss()));
     // Temperature
     const loss = (o.temp - s.temperature) / 5400;
     const solar = (lightIn / 1000) * 0.00045 * (1 - 0.5 * a('shade_curtain'));
     const heat = a('heater') * 0.012;
     const cool = a('cooling_pad') * 0.006 * Math.max(0, s.temperature - 12) / 15;
     const ventLoss = vent * (o.temp - s.temperature) / 900;
-    s.temperature += dt * (loss + solar + heat - cool + ventLoss) + 0.01 * gauss();
+    s.temperature += dt * (loss + solar + heat - cool + ventLoss) + 0.01 * n * gauss();
     // Humidity
     const transp = 0.0025 * (0.3 + s.light / 30000) * (s.temperature > 5 ? 1 : 0.2);
-    s.humidity += dt * (transp + a('cooling_pad') * 0.006 + (a('irrigation_pump') ? 0.002 : 0) - vent * (s.humidity - o.humidity) / 700 - a('dehumidifier') * 0.008) + 0.05 * gauss();
+    s.humidity += dt * (transp + a('cooling_pad') * 0.006 + (a('irrigation_pump') ? 0.002 : 0) - vent * (s.humidity - o.humidity) / 700 - a('dehumidifier') * 0.008) + 0.05 * n * gauss();
     s.humidity = clamp(s.humidity, 15, 99.5);
     // CO2
-    s.co2 += dt * (-(s.light / 40000) * 0.06 + 0.01 + a('co2_doser') * 0.6 - vent * (s.co2 - o.co2) / 600) + 0.8 * gauss();
+    s.co2 += dt * (-(s.light / 40000) * 0.06 + 0.01 + a('co2_doser') * 0.6 - vent * (s.co2 - o.co2) / 600) + 0.8 * n * gauss();
     s.co2 = clamp(s.co2, 250, 3000);
     // Root zone / soil
     const irrigating = a('irrigation_pump') > 0 && a('valve') > 0 && s.tank_level > 2;
-    s.soil_moisture += dt * (-0.0007 * (s.temperature / 20) + (irrigating ? 0.02 : 0)) + 0.02 * gauss();
+    s.soil_moisture += dt * (-0.0007 * (s.temperature / 20) + (irrigating ? 0.02 : 0)) + 0.02 * n * gauss();
     s.soil_moisture = clamp(s.soil_moisture, 5, 60);
     s.root_temperature += dt * (s.temperature - 3 - s.root_temperature) / 3600;
     s.water_temperature += dt * ((o.temp + s.temperature) / 2 - s.water_temperature) / 7200;
     // Water & fertigation
-    const flow = irrigating ? 20 * (0.97 + 0.03 * Math.random()) : (this.leak ? 3 : 0);
+    const flow = irrigating ? 20 * (0.97 + 0.03 * (n ? Math.random() : 0.5)) : (this.leak ? 3 : 0);
     s.water_flow = flow;
-    s.irrigation_pressure = irrigating ? 2.2 + 0.05 * gauss() : (a('irrigation_pump') ? 3.6 : 0);
+    s.irrigation_pressure = irrigating ? 2.2 + 0.05 * n * gauss() : (a('irrigation_pump') ? 3.6 : 0);
     const tankLiters = 20000;
     s.tank_level -= dt * (flow / 60) / tankLiters * 100;
     if (s.tank_level < 40) s.tank_level += dt * (40 / 60) / tankLiters * 100; // float-valve refill
@@ -110,7 +111,7 @@ class GreenhouseSim {
     // Energy
     let kw = 2;
     Object.keys(POWER_KW).forEach(function (k) { kw += (act[k] || 0) * POWER_KW[k]; });
-    s.power = kw * (1 + 0.01 * gauss());
+    s.power = kw * (1 + 0.01 * n * gauss());
     this.energyKwh += kw * dt / 3600;
     this.heatingKwh += a('heater') * POWER_KW.heater * dt / 3600;
     s.snow_load = o.temp < 0 && this.outdoor.snow ? clamp(s.snow_load + dt * 0.00001, 0, 3) : Math.max(0, s.snow_load - dt * 0.00005);

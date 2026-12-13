@@ -22,7 +22,9 @@ r.get('/climate-targets', requirePerm('climate:read'), async function (req) {
   return { rows: Object.keys(t).map(function (id) {
     const x = t[id]; const e = env[id] || {};
     return Object.assign({}, x, {
-      now: { temperature: e.temperature ? e.temperature.value : null, humidity: e.humidity ? e.humidity.value : null, soil_moisture: e.soil_moisture ? e.soil_moisture.value : null },
+      now: { temperature: e.temperature ? e.temperature.value : null, humidity: e.humidity ? e.humidity.value : null, soil_moisture: e.soil_moisture ? e.soil_moisture.value : null, co2: e.co2 ? e.co2.value : null },
+      dli_today: engine.state.derived[id] ? engine.state.derived[id].dli : null, par: engine.state.derived[id] && engine.state.derived[id].par ? engine.state.derived[id].par.value : null,
+      inhibit: Object.keys(engine.state.inhibit || {}).filter(function (k) { return k.split(':')[0] === String(id); }).reduce(function (o, k) { o[k.split(':')[1]] = engine.state.inhibit[k]; return o; }, {}),
       rules: rules.filter(function (r) { return String(r.greenhouse_id) === String(id); }).map(function (r) { return Object.assign(r, { effective: Math.round(require('../cps/targets').thresholdOf(r, t) * 10) / 10 }); }),
       corrections: adj.filter(function (a) { return String(a.greenhouse_id) === String(id); })
     });

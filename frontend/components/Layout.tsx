@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
-import { Palette, Menu, Home, Factory, Warehouse, Thermometer, Droplets, ShieldCheck, Wrench, BarChart3, LayoutDashboard, ClipboardList, Sprout, FileText, Layers, Boxes, Cpu, Bell, Settings, Sun, Moon, LogOut, KeyRound, Ruler, ChevronDown, Leaf, Radio, Briefcase, ShoppingCart, Truck, Wallet, Users, Workflow, BrainCircuit } from 'lucide-react';
+import { Palette, Menu, Home, Factory, Warehouse, Thermometer, Droplets, ShieldCheck, Wrench, BarChart3, LayoutDashboard, ClipboardList, Sprout, FileText, Layers, Boxes, Cpu, Bell, Settings, Sun, Moon, LogOut, KeyRound, Ruler, ChevronDown, Leaf, Radio, Briefcase, ShoppingCart, Truck, Wallet, Users, Workflow, BrainCircuit, Zap, Microscope } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { BRAND } from '../lib/brand';
 import { api, useApi, useLive, useLiveStatus } from '../lib/api';
@@ -13,17 +13,19 @@ const TOP: { href: string; en: string; zh: string; icon: any; match: string[]; p
   { href: '/', en: 'Home', zh: '首页', icon: Home, match: ['/'] },
   { href: '/production', en: 'Production', zh: '生产', icon: Factory, match: ['/production', '/production-orders', '/operations', '/crops', '/batches', '/inventory'] },
   { href: '/greenhouse', en: 'Greenhouse', zh: '温室', icon: Warehouse, match: ['/greenhouse'] },
-  { href: '/climate', en: 'Climate Control', zh: '环境控制', icon: Thermometer, match: ['/climate', '/equipment'] },
+  { href: '/climate', en: 'Climate Control', zh: '环境控制', icon: Thermometer, match: ['/climate', '/equipment', '/energy'] },
   { href: '/irrigation', en: 'Irrigation', zh: '灌溉', icon: Droplets, match: ['/irrigation'] },
   { href: '/quality', en: 'Quality', zh: '质量', icon: ShieldCheck, match: ['/quality'] },
   { href: '/maintenance', en: 'Maintenance', zh: '维护', icon: Wrench, match: ['/maintenance'] },
   { href: '/sales', en: 'Business', zh: '经营', icon: Briefcase, match: ['/sales', '/purchasing', '/finance', '/hr', '/value-chain'], perm: 'erp' },
-  { href: '/analytics', en: 'Analytics', zh: '分析', icon: BarChart3, match: ['/analytics', '/reports', '/ai'] }
+  { href: '/analytics', en: 'Analytics', zh: '分析', icon: BarChart3, match: ['/analytics', '/reports', '/ai', '/vision'] }
 ];
 const SIDE: { href: string; en: string; zh: string; icon: any; perm?: string }[] = [
   { href: '/', en: 'Dashboard', zh: '仪表盘', icon: LayoutDashboard },
   { href: '/value-chain', en: 'Value Chain', zh: '价值链', icon: Workflow, perm: 'sales:read' },
   { href: '/ai', en: 'AI Insights', zh: '智能分析', icon: BrainCircuit, perm: 'ai:read' },
+  { href: '/energy', en: 'Energy & Crop Models', zh: '能耗与作物模型', icon: Zap, perm: 'climate:read' },
+  { href: '/vision', en: 'Crop Vision', zh: '作物视觉监测', icon: Microscope, perm: 'ai:read' },
   { href: '/operations', en: 'Operations', zh: '作业管理', icon: ClipboardList },
   { href: '/crops', en: 'Crops & Varieties', zh: '作物与品种', icon: Sprout },
   { href: '/production-orders', en: 'Production Orders', zh: '生产订单', icon: FileText },
