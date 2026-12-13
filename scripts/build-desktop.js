@@ -26,7 +26,9 @@ const args = process.argv.slice(2);
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 
 // Packages the server requires at run time (backend/src). The closure of their dependencies is bundled.
-const SERVER_DEPS = ['dotenv', 'mqtt', 'node-opcua', 'modbus-serial', 'qrcode', 'xlsx'];
+const SERVER_DEPS = ['dotenv', 'mqtt', 'node-opcua', 'modbus-serial', 'qrcode', 'xlsx', 'onnxruntime-node', 'pngjs'];
+// Native binaries for other platforms (onnxruntime-node ships darwin, linux and win32 arm64)
+const SKIP_NATIVE = /[\\/]onnxruntime-node[\\/]bin[\\/]napi-v\d+[\\/](darwin|linux|win32[\\/]arm64)$/;
 // Files never needed at run time
 const SKIP_FILE = /(\.d\.ts|\.map|\.md|\.markdown|\.ts\.map|LICENSE\.txt\.bak)$/i;
 const SKIP_DIR = /^(\.github|\.vscode|\.idea|coverage|\.nyc_output)$/;
@@ -92,7 +94,7 @@ function copyModules() {
     const rel = path.relative(NM, dir);
     // Each package is copied without its own nested node_modules: nested dependencies are in the closure themselves.
     copyDir(dir, path.join(SERVER, 'node_modules', rel), function (s, e) {
-      if (e.isDirectory()) return !(e.name === 'node_modules' && path.dirname(s) === dir) && !SKIP_DIR.test(e.name);
+      if (e.isDirectory()) return !(e.name === 'node_modules' && path.dirname(s) === dir) && !SKIP_DIR.test(e.name) && !SKIP_NATIVE.test(s);
       return !SKIP_FILE.test(e.name);
     });
   }
