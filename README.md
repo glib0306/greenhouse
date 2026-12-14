@@ -194,7 +194,7 @@ Legend:
 | 8 | Resource Allocation | 🟡 | Employee assignment and material issue against orders/batches. No capacity planning |
 | 9 | Irrigation Management | ✅ | `/irrigation` — plans, runs, water and nutrient consumption |
 | 10 | Fertilizer Management | 🟡 | Nutrient A/B volumes per plan, fertilizer stock in inventory. No recipe entity |
-| 11 | Pest & Disease | 🟡 | Scouting log (AI Insights → Scouting Log) and climate-based risk per pest and greenhouse. No treatment or spray records yet |
+| 11 | Pest & Disease | 🟡 | Scouting log (AI Insights → Scouting Log), climate-based risk per pest and greenhouse, and symptom detection in crop photos (Crop Vision) that proposes scouting records. No treatment or spray records yet |
 | 12 | Harvest Management | 🟡 | Batch harvest: yield, grade, dispatch (in batch traceability). No dedicated page |
 | 13 | Quality Control | ✅ | `/quality` — inspections judged against standards; failed inspections open an NCR; CAPA |
 | 14 | Equipment Management | ✅ | `/equipment`, `/maintenance` — devices, work orders, PM plans, calibration |

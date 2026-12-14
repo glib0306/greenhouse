@@ -83,19 +83,14 @@ r.get('/scenarios/:id', requirePerm('climate:read'), async function (req) {
   if (!x) throw notFound();
   return { id: x.id, kind: x.kind, name: x.name, greenhouse_id: x.greenhouse_id, code: x.code, params: parse(x.params), result: parse(x.result), created_at: x.created_at };
 });
-function summary(a) { return { energy_kwh: a.energy_kwh, total_cost: a.total_cost, temp_pct: a.compliance.temp_pct, hum_pct: a.compliance.hum_pct, dli: a.dli.mean, gain_kg: a.crop.gain_kg, net: a.net }; }
 r.post('/scenarios/run', requirePerm('climate:write'), async function (req) {
   const b = req.body || {};
   if (!b.greenhouse_id) throw bad('greenhouse_id is required');
   const inp = scenarioInput(b);
   let ctx; try { ctx = await scenario.context(Number(b.greenhouse_id), { tariff: inp.tariff }); } catch (e) { if (e.status === 404) throw notFound(e.message); throw bad(e.message); }
-  const base = scenario.run(ctx, { start: inp.start, days: inp.days });
-  const alt = scenario.run(ctx, { start: inp.start, days: inp.days, outdoor: inp.outdoor, target: inp.target, disable: inp.disable });
-  const delta = {}; const sb = summary(base), sa = summary(alt);
-  Object.keys(sb).forEach(function (k) { delta[k] = sa[k] === null || sb[k] === null ? null : Math.round((sa[k] - sb[k]) * 100) / 100; });
-  const result = { baseline: base, scenario: alt, summary: { baseline: sb, scenario: sa, delta: delta }, source: 'model' };
+  const result = scenario.compare(ctx, inp);
   const name = String(b.name || ('Scenario ' + ctx.gh.code)).slice(0, 150);
-  const ins = await db.query("INSERT INTO scenario_runs (kind, name, greenhouse_id, params, result, created_by) VALUES ('scenario', ?, ?, ?, ?, ?)", [name, ctx.gh.id, JSON.stringify(Object.assign({}, inp, { start: inp.start.toISOString() })), JSON.stringify(result), req.user.id]);
+  const ins = await scenario.save(ctx, name, inp, result, req.user.id);
   await audit(req, 'run', 'scenario_runs', ins.insertId, { greenhouse: ctx.gh.code, days: inp.days });
   return Object.assign({ id: ins.insertId, name: name }, result);
 });

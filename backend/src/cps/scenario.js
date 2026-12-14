@@ -170,4 +170,19 @@ function run(ctx, sc) {
   };
 }
 
-module.exports = { context: context, run: run, hourlyPrices: hourlyPrices, SHIFTABLE: SHIFTABLE, settings: settings };
+function summary(a) { return { energy_kwh: a.energy_kwh, total_cost: a.total_cost, temp_pct: a.compliance.temp_pct, hum_pct: a.compliance.hum_pct, dli: a.dli.mean, gain_kg: a.crop.gain_kg, net: a.net }; }
+/** Scenario against the baseline over the same days: both runs, their summaries and the difference. */
+function compare(ctx, inp) {
+  const base = run(ctx, { start: inp.start, days: inp.days });
+  const alt = run(ctx, { start: inp.start, days: inp.days, outdoor: inp.outdoor, target: inp.target, disable: inp.disable });
+  const delta = {}; const sb = summary(base), sa = summary(alt);
+  Object.keys(sb).forEach(function (k) { delta[k] = sa[k] === null || sb[k] === null ? null : Math.round((sa[k] - sb[k]) * 100) / 100; });
+  return { baseline: base, scenario: alt, summary: { baseline: sb, scenario: sa, delta: delta }, source: 'model' };
+}
+/** Store a compared scenario (scenario_runs kind 'scenario'). */
+function save(ctx, name, inp, result, userId) {
+  const start = inp.start instanceof Date ? inp.start.toISOString() : inp.start;
+  return db.query("INSERT INTO scenario_runs (kind, name, greenhouse_id, params, result, created_by) VALUES ('scenario', ?, ?, ?, ?, ?)", [String(name).slice(0, 150), ctx.gh.id, JSON.stringify(Object.assign({}, inp, { start: start })), JSON.stringify(result), userId || null]);
+}
+
+module.exports = { context: context, run: run, compare: compare, save: save, summary: summary, hourlyPrices: hourlyPrices, SHIFTABLE: SHIFTABLE, settings: settings };

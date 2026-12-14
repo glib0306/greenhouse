@@ -108,8 +108,12 @@ export function BarChart(p: { x: string[]; series: { name: string; color: string
   const pad = { l: 44, r: 10, t: 10, b: 26 };
   const totals = p.x.map((_, i) => p.stacked ? p.series.reduce((a, s) => a + (s.values[i] || 0), 0) : Math.max.apply(null, p.series.map((s) => s.values[i] || 0)));
   if (!p.x.length || !p.series.length) return <div ref={ref}><Empty /></div>;
-  const ticks = niceTicks(0, Math.max(1, Math.max.apply(null, totals)));
+  const top = Math.max.apply(null, totals);
+  const ticks = niceTicks(0, top > 0 ? top : 1);
   const ymax = ticks[ticks.length - 1];
+  // Axis labels need as many decimals as the tick step (prices of 0.4-1.2 must not print as 0 / 1)
+  const tStep = ticks.length > 1 ? ticks[1] - ticks[0] : 1;
+  let tDigits = 0; while (tDigits < 4 && Math.abs(Math.round(tStep * Math.pow(10, tDigits)) - tStep * Math.pow(10, tDigits)) > 1e-6) tDigits++;
   const iw = Math.max(10, w - pad.l - pad.r), ih = h - pad.t - pad.b;
   const slot = iw / p.x.length; const groupW = Math.min(56, slot * 0.62);
   const Y = (v: number) => pad.t + ih - (v / ymax) * ih;
@@ -119,7 +123,7 @@ export function BarChart(p: { x: string[]; series: { name: string; color: string
   return (
     <div className="chart" ref={ref} style={{ height: h }} onMouseLeave={() => setHi(null)}>
       {w > 0 && <svg width={w} height={h}>
-        {ticks.map((t) => <g key={t}><line x1={pad.l} x2={w - pad.r} y1={Y(t)} y2={Y(t)} stroke="var(--grid)" /><text x={pad.l - 6} y={Y(t) + 4} textAnchor="end" fontSize={11} fill="var(--axis)">{num(t)}</text></g>)}
+        {ticks.map((t) => <g key={t}><line x1={pad.l} x2={w - pad.r} y1={Y(t)} y2={Y(t)} stroke="var(--grid)" /><text x={pad.l - 6} y={Y(t) + 4} textAnchor="end" fontSize={11} fill="var(--axis)">{num(t, tDigits)}</text></g>)}
         {p.unit && <text x={4} y={pad.t + 2} fontSize={10.5} fill="var(--axis)">{p.unit}</text>}
         {p.x.map((x, i) => {
           const cx = pad.l + slot * i + slot / 2; let acc = 0;

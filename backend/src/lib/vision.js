@@ -147,6 +147,41 @@ async function synthesize(n, userId) {
   } finally { rmDir(d); }
 }
 
+/**
+ * Starter model shipped in analytics/models (trained on synthetic images, see leafseg-starter.json). Registered as
+ * version 1 when no vision model exists yet, so photos can be analysed on installations without Python.
+ */
+const STARTER = path.join(config.ROOT, 'analytics', 'models', 'leafseg-starter.onnx');
+async function installStarter(userId) {
+  const any = await db.one("SELECT COUNT(*) AS n FROM ml_models WHERE kind='vision'");
+  if (any && Number(any.n) > 0) return { skipped: 'a vision model is already registered' };
+  if (!fs.existsSync(STARTER)) return { skipped: 'starter model not found (' + STARTER + ')' };
+  let meta = {}; try { meta = JSON.parse(fs.readFileSync(STARTER.replace(/\.onnx$/, '.json'), 'utf8')); } catch (e) { meta = {}; }
+  if (!fs.existsSync(MODEL_DIR)) fs.mkdirSync(MODEL_DIR, { recursive: true });
+  const file = 'leafseg-v1.onnx'; fs.copyFileSync(STARTER, path.join(MODEL_DIR, file));
+  const m = Object.assign({}, meta.metrics || {}, { file: file, starter: true });
+  const ins = await db.query("INSERT INTO ml_models (kind, version, algorithm, status, trigger_type, reason, n_train, n_test, metrics, model, data_from, data_to, demo_data, trained_by, trained_at, activated_at) VALUES ('vision',1,'onnx-cnn','active','starter',?,?,?,?,?,NULL,CURDATE(),1,?,NOW(),NOW())",
+    ['starter model, trained on synthetic images', meta.n_train || null, meta.n_val || null, JSON.stringify(m), JSON.stringify({ file: file, classes: meta.classes || CLASSES, synthetic: true, starter: true }), userId || null]);
+  return { id: ins.insertId, version: 1, miou: m.miou === undefined ? null : m.miou };
+}
+
+/**
+ * One synthetic "field photo" for demo data: drawn leaves with the given symptom kinds (2 chlorosis, 3 necrosis,
+ * 4 powdery) at a severity 0-1, stored unlabelled like an uploaded photo (source 'synthetic') and analysed.
+ */
+async function addSynthetic(o) {
+  if (!(await pythonInfo())) { const e = new Error('Generating images needs Python with OpenCV (analytics/pylib)'); e.status = 409; throw e; }
+  const d = tmpDir();
+  try {
+    const out = await py(['synth', '--photos', path.join(config.ROOT, 'database', 'crop-photos'), '--out', d, '--n', '1', '--seed', String(o.seed || 1), '--kinds', (o.kinds || []).join(','), '--severity', String(o.severity || 0), '--size', String(o.size || 256)], 60000);
+    const it = out.images[0]; const img = fs.readFileSync(path.join(d, it.name + '.png'));
+    const ins = await db.query("INSERT INTO crop_images (greenhouse_id, batch_id, taken_at, mime, data, width, height, source, use_for_training, status, notes, created_by) VALUES (?, ?, ?, 'image/png', ?, ?, ?, 'synthetic', 0, 'new', ?, ?)",
+      [o.greenhouse_id || null, o.batch_id || null, o.taken_at || db.now(), img.toString('base64'), o.size || 256, o.size || 256, String(o.notes || 'SYNTHETIC demo photo').slice(0, 255), o.userId || null]);
+    let analysis = null; try { analysis = await analyse(ins.insertId); } catch (e) { analysis = { error: e.message }; }
+    return { id: ins.insertId, analysis: analysis };
+  } finally { rmDir(d); }
+}
+
 /** Train a new version on the labelled images (use_for_training); champion / challenger on held-out mIoU. */
 async function train(opts) {
   opts = opts || {};
@@ -172,4 +207,4 @@ async function train(opts) {
   } finally { rmDir(d); }
 }
 
-module.exports = { CLASSES: CLASSES, SYMPTOM_PEST: SYMPTOM_PEST, pythonInfo: pythonInfo, activeModel: activeModel, analyse: analyse, synthesize: synthesize, train: train, suggestion: suggestion, analyseNode: analyseNode, hsvOpenCv: hsvOpenCv };
+module.exports = { CLASSES: CLASSES, SYMPTOM_PEST: SYMPTOM_PEST, pythonInfo: pythonInfo, activeModel: activeModel, analyse: analyse, synthesize: synthesize, train: train, installStarter: installStarter, addSynthetic: addSynthetic, suggestion: suggestion, analyseNode: analyseNode, hsvOpenCv: hsvOpenCv };

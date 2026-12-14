@@ -1,0 +1,47 @@
+{
+ "name": "leafseg-starter",
+ "trained_on": "synthetic images (drawn leaves with painted symptoms) - not real crop photos",
+ "trained_at": "2026-12-13 14:32:23",
+ "n_train": 64,
+ "n_val": 16,
+ "classes": [
+  "background",
+  "healthy",
+  "chlorosis",
+  "necrosis",
+  "powdery"
+ ],
+ "metrics": {
+  "file": "leafseg-v1.onnx",
+  "bytes": 19476,
+  "n_train": 64,
+  "n_val": 16,
+  "pixels": {
+   "background": 243663,
+   "healthy": 256000,
+   "chlorosis": 54399,
+   "necrosis": 13562,
+   "powdery": 34877
+  },
+  "pixel_acc": 0.9545,
+  "iou": {
+   "background": 0.917,
+   "healthy": 0.958,
+   "chlorosis": 0.764,
+   "necrosis": 0.298,
+   "powdery": 0.401
+  },
+  "miou": 0.668,
+  "ort_vs_numpy_max_abs_diff": 0.000007033348083496094,
+  "opset": 13,
+  "input": "x [1,6,H,W]",
+  "output": "prob [1,5,H,W]",
+  "classes": [
+   "background",
+   "healthy",
+   "chlorosis",
+   "necrosis",
+   "powdery"
+  ]
+ }
+}

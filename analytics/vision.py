@@ -140,7 +140,9 @@ def draw_leaves(img, rng):
     return leaf
 
 
-def synth(photos, outdir, n, seed):
+def synth(photos, outdir, n, seed, kinds_fixed=None, severity=None, size=192):
+    """Synthetic labelled images. kinds_fixed (list of 2/3/4) and severity (0-1) give controlled symptoms (demo field
+    photos of a disease that spreads); without them the kinds and spot counts are random (training set)."""
     rng = np.random.RandomState(seed)
     files = sorted(f for f in os.listdir(photos) if f.lower().endswith(('.jpg', '.jpeg', '.png')))
     if not files:
@@ -153,7 +155,7 @@ def synth(photos, outdir, n, seed):
         side = int(min(src.shape[:2]) * rng.uniform(0.45, 0.8))
         y0 = rng.randint(0, src.shape[0] - side + 1)
         x0 = rng.randint(0, src.shape[1] - side + 1)
-        img = cv2.resize(src[y0:y0 + side, x0:x0 + side], (192, 192), interpolation=cv2.INTER_AREA)
+        img = cv2.resize(src[y0:y0 + side, x0:x0 + side], (size, size), interpolation=cv2.INTER_AREA)
         if rng.rand() < 0.5:
             img = img[:, ::-1].copy()
         img = np.clip(img.astype(np.float32) * rng.uniform(0.85, 1.15) + rng.uniform(-12, 12), 0, 255).astype(np.uint8)
@@ -163,9 +165,13 @@ def synth(photos, outdir, n, seed):
         leaf = np.maximum(leaf, drawn)
         mask = leaf.copy()  # 1 = healthy leaf
         f = img.astype(np.float32)
-        kinds = [k for k in (2, 3, 4) if rng.rand() < 0.6] if rng.rand() > 0.15 else []
+        if kinds_fixed is not None:
+            kinds = list(kinds_fixed)
+        else:
+            kinds = [k for k in (2, 3, 4) if rng.rand() < 0.6] if rng.rand() > 0.15 else []
         for k in kinds:
-            for _ in range(rng.randint(2, 7)):
+            spots = rng.randint(2, 7) if severity is None else int(round(float(severity) * 10))
+            for _ in range(spots):
                 ys, xs = np.nonzero(leaf)
                 if len(ys) < 50:
                     break
@@ -405,7 +411,10 @@ def main():
         import onnxruntime as ort
         return out({'numpy': np.__version__, 'opencv': cv2.__version__, 'onnxruntime': ort.__version__, 'classes': CLASSES})
     if cmd == 'synth':
-        made = synth(arg('--photos'), arg('--out'), int(arg('--n', '80')), int(arg('--seed', '1')))
+        kinds = arg('--kinds')
+        made = synth(arg('--photos'), arg('--out'), int(arg('--n', '80')), int(arg('--seed', '1')),
+                     [int(k) for k in kinds.split(',') if k] if kinds is not None else None,
+                     float(arg('--severity')) if arg('--severity') is not None else None, int(arg('--size', '192')))
         return out({'images': made, 'synthetic': True})
     if cmd == 'train':
         data, path = arg('--data'), arg('--out')
