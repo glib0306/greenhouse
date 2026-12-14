@@ -46,7 +46,7 @@ export default function ProductionOrders() {
       <Panel title={<span className="row"><ClipboardList size={18} />{L('Order List', '订单列表')}</span>} right={<SearchBox value={search} onChange={(v) => { setSearch(v); setPage(1); }} placeholder={L('Search order, crop, variety…', '搜索订单、作物、品种…')} />}>
         <Async q={q}>{(data) => <>
           <Table rows={data.rows} columns={[
-            { key: 'order_no', label: L('Order No.', '订单号'), render: (r: any) => <b>{r.order_no}</b> },
+            { key: 'order_no', label: L('Order No.', '订单号'), render: (r: any) => <><b>{r.order_no}</b>{r.plan_line_id ? <> <Link href="/planning"><a className="chip" title={L('Generated from a seasonal production plan line', '由季节生产计划行生成')} onClick={(e) => e.stopPropagation()}>{L('Plan', '计划')}</a></Link></> : null}</> },
             { key: 'crop', label: L('Crop / Variety', '作物 / 品种'), render: (r: any) => (lang === 'zh' && r.crop_name_zh ? r.crop_name_zh : r.crop_name) + (r.variety_name ? ' / ' + r.variety_name : '') },
             { key: 'gh', label: L('Greenhouse / Zone', '温室 / 区域'), render: (r: any) => r.greenhouse_code + (r.zone_code ? ' / ' + r.zone_code : '') },
             { key: 'so_no', label: L('Sales order', '销售订单'), render: (r: any) => r.so_no ? <Link href={'/value-chain?so=' + r.sales_order_id}><a onClick={(e) => e.stopPropagation()}>{r.so_no}</a></Link> : <span className="dim">{r.customer || L('Stock', '备货')}</span> },

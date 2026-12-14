@@ -56,7 +56,7 @@ function EnergyTab() {
     return <>
       <div className="grid" style={{ gridTemplateColumns: 'minmax(300px, 1fr) minmax(300px, 1fr)', gap: 14, marginBottom: 14 }}>
         <Panel title={L('Time-of-use tariff', '分时电价')}>
-          {x.prices ? <BarChart x={x.prices.map((_: any, i: number) => String(i).padStart(2, '0'))} series={[{ name: L('Price / kWh', '电价 / kWh'), color: 'var(--s2)', values: x.prices }]} height={170} digits={2} /> : <Empty>{L('No valid tariff (Settings → energy.tariff)', '无有效电价（设置 → energy.tariff）')}</Empty>}
+          {x.prices ? <BarChart x={x.prices.map((_: any, i: number) => String(i).padStart(2, '0'))} series={[{ name: L('Price / kWh', '电价 / kWh'), color: 'var(--s2)', values: x.prices }]} height={170} digits={2} /> : <Empty>{L('No valid tariff (Settings → Light, Energy & Vision)', '无有效电价（设置 → 光照、能源与视觉）')}</Empty>}
           <p className="dim" style={{ fontSize: 12.5, margin: '6px 0 0' }}>{L('CO₂', 'CO₂')} {x.settings['energy.co2_price_kg']}/kg · {L('produce value', '产品价值')} {x.settings['energy.produce_value_kg']}/kg · {L('max DLI cut', 'DLI 最多下调')} {x.settings['energy.max_dli_cut_pct']} % · {L('daily auto-apply', '每日自动应用')}: <b>{x.settings['energy.auto_apply'] === 'true' ? L('on at ' + x.settings['energy.optimise_hour'] + ':00', x.settings['energy.optimise_hour'] + ':00 开启') : L('off', '关闭')}</b></p>
         </Panel>
         <Panel title={L('Energy use, last 14 days (kWh)', '近 14 天能耗（kWh）')}>

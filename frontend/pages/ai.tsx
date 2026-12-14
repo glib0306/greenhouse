@@ -15,7 +15,7 @@ const Growth3D = dynamic(() => import('../components/ai/Growth3D'), { ssr: false
 const LEVEL: Record<string, [string, string]> = { low: ['Low', '低'], moderate: ['Moderate', '中'], high: ['High', '高'], very_high: ['Very high', '很高'] };
 const SEV: [string, string][] = [['None', '未发现'], ['Trace', '零星'], ['Light', '轻'], ['Moderate', '中'], ['Severe', '重']];
 const SEV_COLOR = ['var(--text-2)', '#16a34a', '#e0a100', '#f26b1d', '#dc3c3d'];
-const ALG: Record<string, string> = { gbt: 'Gradient-boosted trees', ridge: 'Ridge regression', baseline: 'Crop average', logistic: 'Logistic regression' };
+const ALG: Record<string, string> = { gbt: 'Gradient-boosted trees', ridge: 'Ridge regression', baseline: 'Crop average', logistic: 'Logistic regression', 'onnx-mlp': 'ONNX MLP', 'onnx-cnn': 'ONNX CNN' };
 
 function RiskCell({ r, on, onClick }: { r: number; on?: boolean; onClick?: () => void }) {
   return <button className={'risk-cell' + (on ? ' on' : '')} style={{ background: riskColor(r) }} onClick={onClick}>{r}</button>;
@@ -214,8 +214,8 @@ function ModelsTab({ ov }: { ov: any }) {
   const s = ov.data ? ov.data.settings : null;
   const run = async (what: string, path: string, msg: (r: any) => string) => { setBusy(what); try { const r = await api<any>(path, { method: 'POST', body: {} }); toast(msg(r), 'success'); q.reload(); ov.reload(); } catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(''); } };
   const saveSetting = async (k: string, v: string) => { try { await api('/settings', { method: 'PUT', body: { [k]: v } }); ov.reload(); toast(L('Saved', '已保存'), 'success'); } catch (e) { toast((e as Error).message, 'error'); } };
-  const kindName = (k: string) => { if (k === 'yield') return L('Yield', '产量'); const p = ov.data ? ov.data.pests.filter((x: any) => 'pest:' + x.code === k)[0] : null; return p ? (lang === 'zh' ? p.zh : p.en) : k; };
-  const metric = (m: any) => { const t = m.metrics && m.metrics.test; if (!t) return '—'; return m.kind === 'yield' ? 'MAE ' + num(t.mae, 3) + ' · R² ' + num(t.r2, 2) : 'AUC ' + (t.auc === null ? '—' : num(t.auc, 2)) + ' · Brier ' + num(t.brier, 3); };
+  const kindName = (k: string) => { if (k === 'yield') return L('Yield', '产量'); if (k === 'harvest') return L('Harvest yield & date', '采收产量与日期'); if (k === 'fertigation') return L('Root-zone EC/pH', '根区 EC/pH'); if (k === 'vision') return L('Crop vision', '作物视觉'); const p = ov.data ? ov.data.pests.filter((x: any) => 'pest:' + x.code === k)[0] : null; return p ? (lang === 'zh' ? p.zh : p.en) : k; };
+  const metric = (m: any) => { const v = m.metrics && m.metrics.val; if (m.kind === 'harvest' && v) return 'MAE ' + num(v.kg_m2_mae, 3) + ' kg/m² · R² ' + num(v.kg_m2_r2, 2); if (m.kind === 'fertigation' && v && v.drain_ec) return 'EC MAE ' + num(v.drain_ec.mae, 3) + ' · R² ' + num(v.drain_ec.r2, 3); if (m.kind === 'vision' && m.metrics) return 'mIoU ' + num(m.metrics.miou, 3); const t = m.metrics && m.metrics.test; if (!t) return '—'; return m.kind === 'yield' ? 'MAE ' + num(t.mae, 3) + ' · R² ' + num(t.r2, 2) : 'AUC ' + (t.auc === null ? '—' : num(t.auc, 2)) + ' · Brier ' + num(t.brier, 3); };
   return <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1fr) 320px', alignItems: 'start' }}>
     <Panel title={L('Model Registry (every version is kept)', '模型版本库（保留所有版本）')} right={can('ai:write') && <>
       <Btn size="sm" icon={<Sprout size={14} />} busy={busy === 'y'} onClick={() => run('y', '/ai/yield/train', (r) => L('Yield model v', '产量模型 v') + r.version + ': ' + r.status)}>{L('Retrain yield', '重训产量模型')}</Btn>

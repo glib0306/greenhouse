@@ -14,6 +14,7 @@
     "db:init": "node backend/scripts/init-db.js",
     "db:seed": "node backend/scripts/seed.js",
     "db:seed-models": "node backend/scripts/seed-models.js",
+    "db:seed-modules": "node backend/scripts/seed-modules.js",
     "db:reset": "node backend/scripts/init-db.js --drop && node backend/scripts/seed.js",
     "test": "node backend/scripts/smoke-test.js",
     "user:reset-password": "node backend/scripts/reset-password.js",

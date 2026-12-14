@@ -4,14 +4,14 @@ import { api } from '../lib/api';
 import { useApp } from '../lib/app';
 import { Btn } from './ui';
 
-export const ACTUATORS = ['ventilation_fan', 'circulation_fan', 'heater', 'cooling_pad', 'roof_vent', 'side_window', 'shade_curtain', 'grow_light', 'dehumidifier', 'co2_doser', 'irrigation_pump', 'fertigation_pump', 'valve'];
+export const ACTUATORS = ['ventilation_fan', 'circulation_fan', 'heater', 'cooling_pad', 'roof_vent', 'side_window', 'shade_curtain', 'grow_light', 'dehumidifier', 'co2_doser', 'irrigation_pump', 'fertigation_pump', 'dosing_pump_a', 'dosing_pump_b', 'acid_pump', 'valve'];
 const POSITIONAL = ['roof_vent', 'side_window', 'shade_curtain'];
-const IRRIGATION = ['irrigation_pump', 'fertigation_pump', 'valve'];
+const IRRIGATION = ['irrigation_pump', 'fertigation_pump', 'dosing_pump_a', 'dosing_pump_b', 'acid_pump', 'valve'];
 
 export const SUBTYPE: Record<string, [string, string]> = {
   ventilation_fan: ['Ventilation Fan', '通风风机'], circulation_fan: ['Circulation Fan', '环流风机'], heater: ['Heater', '加热器'], cooling_pad: ['Cooling Pad', '湿帘'],
   roof_vent: ['Roof Vent', '天窗'], side_window: ['Side Window', '侧窗'], shade_curtain: ['Shade Curtain', '遮阳幕'], grow_light: ['Grow Light', '补光灯'],
-  dehumidifier: ['Dehumidifier', '除湿机'], co2_doser: ['CO₂ Doser', 'CO₂ 施肥机'], irrigation_pump: ['Irrigation Pump', '灌溉水泵'], fertigation_pump: ['Fertigation Pump', '施肥泵'], valve: ['Valve', '电磁阀'],
+  dehumidifier: ['Dehumidifier', '除湿机'], co2_doser: ['CO₂ Doser', 'CO₂ 施肥机'], irrigation_pump: ['Irrigation Pump', '灌溉水泵'], fertigation_pump: ['Fertigation Pump', '施肥泵'], dosing_pump_a: ['Dosing Pump A', 'A液加药泵'], dosing_pump_b: ['Dosing Pump B', 'B液加药泵'], acid_pump: ['Acid Pump', '加酸泵'], ec_supply: ['Supply EC Sensor', '供液EC传感器'], ph_supply: ['Supply pH Sensor', '供液pH传感器'], ec_drain: ['Drain EC Sensor', '回液EC传感器'], ph_drain: ['Drain pH Sensor', '回液pH传感器'], valve: ['Valve', '电磁阀'],
   temp_humidity: ['Temp./Humidity Sensor', '温湿度传感器'], co2: ['CO₂ Sensor', 'CO₂ 传感器'], light: ['Light Sensor', '光照传感器'], soil_moisture: ['Soil Moisture Sensor', '基质湿度传感器'],
   root_temp: ['Root-zone Temp. Sensor', '根区温度传感器'], water_temp: ['Water Temp. Sensor', '水温传感器'], nutrient_level_a: ['Nutrient Tank A Level', '营养液A液位'], nutrient_level_b: ['Nutrient Tank B Level', '营养液B液位'],
   water_level: ['Water Level', '水位计'], flow: ['Flow Meter', '流量计'], pressure: ['Pressure Sensor', '压力传感器'], power_meter: ['Power Meter', '电能表'], plc: ['PLC Controller', 'PLC 控制器'], camera: ['Camera', '摄像头'], weather_station: ['Weather Station', '气象站'], snow_load: ['Snow-load Sensor', '雪荷载传感器']
