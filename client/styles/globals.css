@@ -472,3 +472,77 @@ table.tbl.doc-lines { table-layout: fixed; }
 .opt.on { color: #fff; background: var(--primary); border-color: var(--primary); }
 /* Keep Leaflet's internal z-indexes (panes 400, controls 1000) inside the map, below the drawer, menus and modals */
 .leaflet-container { isolation: isolate; z-index: 0; }
+
+/* ---------- Flexible layout: resizable panels and columns (lib/layout.ts, Panel in components/ui.tsx) ---------- */
+.panel { transition: box-shadow .2s ease, border-color .2s ease, transform .2s ease; }
+.panel.is-fixed .panel-body { overflow: auto; }
+.panel.is-collapsed { padding-bottom: 4px; }
+.panel.is-collapsed > .panel-head { margin-bottom: 6px; }
+.panel.is-collapsed .panel-title { color: var(--text-2); }
+.col-btn { opacity: 0; transition: opacity .15s; color: var(--text-2); }
+.panel:hover .col-btn, .col-btn:focus-visible, .panel.is-collapsed .col-btn { opacity: 1; }
+.panel-head .panel-title { cursor: default; user-select: none; }
+/* Height grip: a thin bar on the bottom edge that shows on hover */
+.row-grip { position: absolute; left: 24px; right: 24px; bottom: -5px; height: 11px; cursor: ns-resize; z-index: 4; display: flex; align-items: center; justify-content: center; touch-action: none; }
+.row-grip span { width: 46px; height: 4px; border-radius: 3px; background: var(--border-strong); opacity: 0; transition: opacity .15s, width .15s, background .15s; }
+.panel:hover > .row-grip span { opacity: .8; }
+.row-grip:hover span, .panel.is-resizing > .row-grip span { opacity: 1; width: 90px; background: var(--primary); box-shadow: 0 0 10px rgba(var(--primary-rgb), .55); }
+.panel.is-resizing { border-color: var(--primary); box-shadow: 0 0 0 1px rgba(var(--primary-rgb), .35), var(--glow); }
+/* Column splitter between side-by-side panels */
+.grid-tunable { position: relative; }
+.col-split { position: absolute; top: 0; bottom: 0; width: 12px; cursor: ew-resize; z-index: 4; display: flex; align-items: center; justify-content: center; touch-action: none; }
+.col-split span { width: 4px; height: 46px; max-height: 60%; border-radius: 3px; background: var(--border-strong); opacity: 0; transition: opacity .15s, height .15s, background .15s; }
+.grid-tunable:hover > .col-split span { opacity: .55; }
+.col-split:hover span, .grid-tunable.col-dragging > .col-split span { opacity: 1; height: 120px; background: var(--primary); box-shadow: 0 0 10px rgba(var(--primary-rgb), .55); }
+body.ghn-resizing-x, body.ghn-resizing-x * { cursor: ew-resize !important; user-select: none !important; }
+body.ghn-resizing-y, body.ghn-resizing-y * { cursor: ns-resize !important; user-select: none !important; }
+[data-layout-lock='1'] .row-grip, [data-layout-lock='1'] .col-split, [data-layout-lock='1'] .col-btn:not([aria-expanded='false']) { display: none; }
+.iconbtn.has-dot { position: relative; }
+.iconbtn.has-dot::after { content: ''; position: absolute; top: 5px; right: 5px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+.dropdown .item:disabled { opacity: .45; cursor: not-allowed; background: transparent; }
+.dropdown .meta { line-height: 1.5; }
+@media (max-width: 1024px) { .col-split { display: none; } }
+@media print { .row-grip, .col-split, .col-btn, .fs-btn { display: none !important; } }
+
+/* ---------- Visual refresh ---------- */
+:root { --ease: cubic-bezier(.2, .7, .2, 1); }
+[data-theme='light'] body { background: radial-gradient(1100px 520px at 85% -8%, rgba(var(--primary-rgb), .07), transparent 60%), radial-gradient(900px 480px at -5% 105%, rgba(25,184,90,.06), transparent 60%), var(--bg); background-attachment: fixed; }
+.topbar { backdrop-filter: saturate(160%) blur(10px); -webkit-backdrop-filter: saturate(160%) blur(10px); background: color-mix(in srgb, var(--bg-2) 82%, transparent); }
+.page-title { letter-spacing: -.2px; }
+/* Panels: softer depth, a short accent mark before the title, a lift on hover */
+.panel { border-radius: calc(14px * var(--rf, 1)); }
+.panel:not(.is-full):hover { border-color: color-mix(in srgb, var(--primary) 30%, var(--border)); box-shadow: 0 1px 0 rgba(255,255,255,.04) inset, 0 10px 30px -12px rgba(var(--primary-rgb), .28), var(--glow); }
+.panel-title { display: inline-flex; align-items: center; gap: 9px; letter-spacing: -.1px; }
+.panel-title::before { content: ''; width: 4px; height: 16px; border-radius: 3px; background: linear-gradient(180deg, var(--primary-2), var(--accent)); flex-shrink: 0; }
+.panel.is-full .panel-title::before { height: 20px; }
+/* KPI tiles: accent hairline on top, gentle hover lift */
+.kpi { position: relative; overflow: hidden; border-radius: calc(14px * var(--rf, 1)); transition: transform .2s var(--ease), box-shadow .2s var(--ease), border-color .2s; }
+.kpi::before { content: ''; position: absolute; left: 0; right: 0; top: 0; height: 3px; background: linear-gradient(90deg, var(--primary-2), var(--accent)); opacity: .0; transition: opacity .2s; }
+.kpi:hover { transform: translateY(-2px); border-color: color-mix(in srgb, var(--primary) 30%, var(--border)); box-shadow: 0 12px 26px -14px rgba(var(--primary-rgb), .45), var(--glow); }
+.kpi:hover::before { opacity: .9; }
+.kpi .val { letter-spacing: -.3px; font-variant-numeric: tabular-nums; }
+/* Tabs: pill segment */
+.tabs { border-radius: calc(12px * var(--rf, 1)); box-shadow: var(--glow); }
+.tabs button { border-radius: calc(9px * var(--rf, 1)); transition: background .15s, color .15s, box-shadow .15s; }
+/* Buttons and inputs: smoother feedback */
+.btn { transition: background .15s, border-color .15s, transform .1s, box-shadow .15s; }
+.btn:active:not(:disabled) { transform: translateY(1px); }
+.btn.primary:hover:not(:disabled), .btn.accent:hover:not(:disabled) { filter: brightness(1.06); box-shadow: 0 6px 18px -6px rgba(var(--primary-rgb), .6); }
+.input:focus { box-shadow: 0 0 0 3px rgba(var(--primary-rgb), .16); }
+/* Tables: sticky header inside a sized panel, softer zebra on hover */
+.panel.is-fixed .tbl th { position: sticky; top: 0; background: var(--panel); z-index: 1; }
+.tbl tbody tr { transition: background .12s; }
+/* Sidebar: active marker */
+.sidebar a { position: relative; transition: background .15s, color .15s; }
+.sidebar a.active::before { content: ''; position: absolute; left: -10px; top: 9px; bottom: 9px; width: 4px; border-radius: 0 4px 4px 0; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
+[data-nav='right'] .sidebar a.active::before { left: auto; right: -10px; border-radius: 4px 0 0 4px; }
+/* Page enters with a short fade */
+.content > * { animation: ghn-rise .28s var(--ease) both; }
+@keyframes ghn-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+@media (prefers-reduced-motion: reduce) { .content > *, .kpi, .panel { animation: none; transition: none; } .kpi:hover { transform: none; } }
+/* Panel tools (collapse, full screen) stay on the title row at the top-right corner, however narrow the panel */
+.panel-head.has-tools { padding-right: 64px; }
+.panel-tools { position: absolute; top: 14px; right: 10px; display: flex; gap: 2px; z-index: 3; }
+[data-density='compact'] .panel-tools { top: 10px; right: 8px; }
+[data-density='spacious'] .panel-tools { top: 18px; right: 14px; }
+.panel.is-full .panel-tools { top: 20px; right: 24px; }
