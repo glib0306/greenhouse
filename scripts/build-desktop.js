@@ -118,6 +118,9 @@ function stage(withUi) {
   copyDir(path.join(ROOT, 'database', 'crop-photos'), path.join(SERVER, 'database', 'crop-photos')); // starter photos, loaded into the database once
   fs.readdirSync(path.join(ROOT, 'analytics')).filter(function (f) { return /\.py$/.test(f); })
     .forEach(function (f) { copyFile(path.join(ROOT, 'analytics', f), path.join(SERVER, 'analytics', f)); });
+  // Starter vision model (registered by the API when no vision model exists)
+  if (fs.existsSync(path.join(ROOT, 'analytics', 'models'))) fs.readdirSync(path.join(ROOT, 'analytics', 'models')).filter(function (f) { return /\.(onnx|json)$/.test(f); })
+    .forEach(function (f) { copyFile(path.join(ROOT, 'analytics', 'models', f), path.join(SERVER, 'analytics', 'models', f)); });
   copyFile(path.join(ROOT, 'desktop', 'config.template.env'), path.join(SERVER, 'config.template.env'));
   copyFile(path.join(ROOT, 'README.md'), path.join(SERVER, 'README.md'));
   copyFile(process.execPath, path.join(SERVER, 'runtime', 'node.exe'));

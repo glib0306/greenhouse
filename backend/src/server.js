@@ -84,7 +84,8 @@ async function main() {
   server.listen(config.port, config.host, function () { console.log('[api] ' + require('./brand').short + ' API listening on http://' + config.host + ':' + config.port); });
   await engine.start();
   require('./lib/ai').start(); // local AI: climate roll-up and self-learning (hourly)
-  require('./cps/energy').start(); // daily energy optimiser (when energy.auto_apply)
+  require('./cps/energy').start();
+require('./lib/vision').installStarter().then(function (r) { if (r && r.version) console.log('[vision] starter model registered (synthetic, mIoU ' + r.miou + ')'); }).catch(function (e) { console.error('[vision] starter model: ' + e.message); }); // daily energy optimiser (when energy.auto_apply)
   setInterval(scheduler, 60000);
 }
 

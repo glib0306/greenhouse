@@ -129,7 +129,10 @@ function actuatorLevels(ghId) {
   return act;
 }
 
+/** Cut a message to the 255-character event column (a long target explanation must not make the insert fail). */
+function fit255(s) { s = s === null || s === undefined ? s : String(s); return s && s.length > 255 ? s.slice(0, 254) + '…' : s; }
 async function logEvent(ghId, deviceId, category, severity, en, zh) {
+  en = fit255(en); zh = fit255(zh);
   await db.query('INSERT INTO events (greenhouse_id, device_id, category, severity, message_en, message_zh) VALUES (?,?,?,?,?,?)', [ghId || null, deviceId || null, category, severity, en, zh || null]);
   sse.publish('event', { greenhouse_id: ghId, category: category, severity: severity, message_en: en, message_zh: zh });
 }

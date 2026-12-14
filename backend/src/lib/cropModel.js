@@ -13,14 +13,16 @@
  * f(CO2) = 1 + 0.35 ln(CO2 / 400), bounded 0.7-1.35 (CO2 fertilisation, saturating).
  *
  * LUE (g DM per mol intercepted PAR) is the parameter that differs most between sites; it is calibrated per crop to
- * the completed batches' harvests (golden-section search on the squared log error), stored in the model registry
- * (ml_models kind 'cropmodel', algorithm 'lue') with its error, and the literature default is used until a crop has
- * at least 3 harvests with climate data. The other parameters are textbook values per crop type.
+ * the completed batches' harvests (golden-section search on the mean absolute percentage error) and replaces the
+ * literature default only if it lowers that error by MARGIN; the result is stored in the model registry (ml_models kind
+ * 'cropmodel', algorithm 'lue'). A crop needs at least 3 harvests with climate data. The other parameters are textbook
+ * values per crop type.
  */
 const db = require('../db');
 const ml = require('./ml');
 
 const DAY = 86400000;
+const MARGIN = 0.05; // a calibrated LUE must lower the in-sample MAPE by at least 5 % (relative) to replace the default
 const ymd = function (v) { return v ? (v instanceof Date ? db.formatDate(v) : String(v)).slice(0, 10) : null; };
 const addDays = function (d, n) { const t = new Date(ymd(d) + 'T00:00:00'); t.setDate(t.getDate() + n); return db.formatDate(t).slice(0, 10); };
 const daysBetween = function (a, b) { return Math.round((new Date(ymd(b) + 'T00:00:00') - new Date(ymd(a) + 'T00:00:00')) / DAY); };
@@ -150,13 +152,17 @@ async function calibrate(opts) {
   Object.keys(by).forEach(function (cid) {
     const g = by[cid]; if (g.items.length < 3) return;
     const p0 = paramsOf(g.crop);
-    const loss = function (lue) { const p = Object.assign({}, p0, { lue: lue }); return g.items.reduce(function (s, it) { const y = simulate(p, it.days).fresh_kg_m2; return s + Math.pow(Math.log(Math.max(1e-4, y)) - Math.log(it.obs), 2); }, 0); };
-    const lue = golden(loss, 0.05, 4, 45);
-    const p = Object.assign({}, p0, { lue: lue });
-    const e = g.items.map(function (it) { const y = simulate(p, it.days).fresh_kg_m2; return { abs: Math.abs(y - it.obs), pct: Math.abs(y - it.obs) / it.obs }; });
-    const e0 = g.items.map(function (it) { return Math.abs(simulate(p0, it.days).fresh_kg_m2 - it.obs) / it.obs; });
-    crops[cid] = { code: g.crop.crop_code, name: g.crop.crop_name, lue: round(lue, 4), lue_default: p0.lue, n: g.items.length, mae: round(ml.mean(e.map(function (x) { return x.abs; })), 3), mape: round(100 * ml.mean(e.map(function (x) { return x.pct; })), 1), mape_default: round(100 * ml.mean(e0), 1) };
-    e.forEach(function (x) { errs.push(x.pct); });
+    // Minimise the error that is reported (mean absolute percentage error), then keep the calibrated LUE only if it
+    // beats the literature value by the promotion margin - the same champion / challenger rule as the learned models.
+    const errsOf = function (lue) { const p = Object.assign({}, p0, { lue: lue }); return g.items.map(function (it) { const y = simulate(p, it.days).fresh_kg_m2; return { abs: Math.abs(y - it.obs), pct: Math.abs(y - it.obs) / it.obs }; }); };
+    const mape = function (es) { return ml.mean(es.map(function (x) { return x.pct; })); };
+    const lue = golden(function (v) { return mape(errsOf(v)); }, 0.05, 4, 45);
+    const e = errsOf(lue), e0 = errsOf(p0.lue);
+    const better = mape(e) < (1 - MARGIN) * mape(e0);
+    const use = better ? e : e0;
+    crops[cid] = { code: g.crop.crop_code, name: g.crop.crop_name, lue: better ? round(lue, 4) : null, lue_fitted: round(lue, 4), lue_default: p0.lue, calibrated: better, n: g.items.length,
+      mae: round(ml.mean(use.map(function (x) { return x.abs; })), 3), mape: round(100 * mape(use), 1), mape_fitted: round(100 * mape(e), 1), mape_default: round(100 * mape(e0), 1) };
+    use.forEach(function (x) { errs.push(x.pct); });
   });
   if (!Object.keys(crops).length) return { skipped: 'no crop has 3 completed harvests with at least 50 % measured climate days; the literature LUE stays in use', harvests: rows.length, usable: Object.keys(by).reduce(function (s, k) { return s + by[k].items.length; }, 0) };
   const vr = await db.one("SELECT MAX(version) AS v FROM ml_models WHERE kind='cropmodel'"); const version = (vr && vr.v ? Number(vr.v) : 0) + 1;
@@ -198,7 +204,7 @@ async function growing(batchId) {
     const measured = days.filter(function (d) { return d.measured; });
     const stress = { f_t: round(ml.mean(now.series.map(function (x) { return x.f_t; })), 2), f_co2: round(ml.mean(now.series.map(function (x) { return x.f_co2; })), 3), dli: round(ml.mean(days.map(function (x) { return x.dli; })), 1) };
     return { batch_id: b.id, batch_no: b.batch_no, crop_id: b.crop_id, crop_code: b.crop_code, crop_name: b.crop_name, crop_name_zh: b.crop_name_zh, greenhouse_id: b.greenhouse_id, greenhouse_code: b.greenhouse_code,
-      area_m2: num(b.area_m2), days: days.length - 1, measured_days: measured.length, lue: round(p.lue, 3), lue_source: learned ? 'calibrated' : 'default',
+      area_m2: num(b.area_m2), days: days.length - 1, measured_days: measured.length, lue: round(p.lue, 3), lue_source: learned && learned.lue ? 'calibrated' : 'default',
       dm_g_m2: round(now.dm, 1), lai: round(now.lai, 2), fresh_now_kg_m2: round(now.fresh_kg_m2, 2), planned_harvest: planned,
       predicted_kg_m2: round(end.fresh_kg_m2, 2), predicted_kg: num(b.area_m2) ? round(end.fresh_kg_m2 * Number(b.area_m2), 1) : null,
       data_model_kg_m2: dd[b.id] !== undefined ? round(dd[b.id], 2) : null, stress: stress, series: now.series.slice(-60), state: { dm: now.dm, lai: now.lai }, params: p };
