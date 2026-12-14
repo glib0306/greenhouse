@@ -502,6 +502,94 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     if (up.body.id) check('delete photo', (await call('DELETE', '/vision/images/' + up.body.id)).status === 200);
   } else console.log('  (no vision model yet: analysis checks skipped — Crop Vision → Generate synthetic training set, Train model)');
 
+  { // planning, fertigation, treatments and harvest, site map, Automation Studio
+  console.log('Production planning');
+  const pplan = await call('POST', '/planning/plans', { name: 'Smoke test plan', year: 2031, season: 'annual', start_date: '2031-01-01', end_date: '2031-12-31' });
+  check('create production plan', pplan.status === 201 && /^PP-2031-/.test(pplan.body.code), pplan.body);
+  check('plan without lines cannot be approved', (await call('POST', '/planning/plans/' + pplan.body.id + '/approve')).status === 400);
+  check('plan line outside the plan period rejected', (await call('POST', '/planning/plans/' + pplan.body.id + '/lines', { crop_id: 1, greenhouse_id: gh[0].id, quantity: 500, start_date: '2032-03-01', end_date: '2032-04-15' })).status === 400);
+  const pline = await call('POST', '/planning/plans/' + pplan.body.id + '/lines', { crop_id: 1, greenhouse_id: gh[0].id, quantity: 500, unit: 'trays', start_date: '2031-03-01', end_date: '2031-04-15' });
+  check('add plan line', pline.status === 201 && pline.body.id, pline.body);
+  check('generate refused before approval', (await call('POST', '/planning/plans/' + pplan.body.id + '/generate', { force: true })).status === 400);
+  check('approve plan', (await call('POST', '/planning/plans/' + pplan.body.id + '/approve')).body.status === 'approved');
+  const pchk = await call('POST', '/planning/plans/' + pplan.body.id + '/check');
+  check('capacity check of the plan', pchk.status === 200 && Array.isArray(pchk.body.warnings) && pchk.body.lines.indexOf(pline.body.id) >= 0, pchk.body);
+  const gen = await call('POST', '/planning/plans/' + pplan.body.id + '/generate', { force: true });
+  check('generate production orders from the plan', gen.status === 200 && gen.body.generated === 1 && gen.body.orders[0].plan_line_id === pline.body.id && gen.body.orders[0].quantity === 500 && gen.body.status === 'active', gen.body);
+  check('no second order for a fully ordered line', (await call('POST', '/planning/plans/' + pplan.body.id + '/generate', { force: true })).status === 400);
+  const pget = await call('GET', '/planning/plans/' + pplan.body.id);
+  check('plan progress counts the generated order', pget.status === 200 && pget.body.orders.length === 1 && pget.body.lines[0].ordered_qty === 500, pget.body.lines && pget.body.lines[0]);
+  check('plan with orders cannot return to draft', (await call('POST', '/planning/plans/' + pplan.body.id + '/reopen')).status === 400);
+  const cap = await call('GET', '/planning/capacity');
+  check('capacity per greenhouse and week', cap.status === 200, cap.body && Object.keys(cap.body));
+
+  console.log('Fertigation');
+  const recs = (await call('GET', '/fertigation/recipes')).body.rows || [];
+  const rec = recs.filter(function (x) { return x.status === 'active'; })[0];
+  check('fertilizer recipes', !!rec, recs.length);
+  check('recipe without required fields rejected', (await call('POST', '/fertigation/recipes', { name: 'X' })).status === 400);
+  const pred = await call('POST', '/fertigation/model/predict', { supply_ec: 2.2, supply_ph: 5.8, vol_l_m2: 1.2, prev_ec: 3, prev_ph: 6.2, rad_mol: 12, moisture: 40, temp: 22 });
+  check('root-zone model predicts drain EC / pH', pred.status === 200 && pred.body.drain_ec > 0.5 && pred.body.drain_ec < 8 && pred.body.drain_ph > 4 && pred.body.drain_ph < 9 && pred.body.synthetic === true, pred.body);
+  check('root-zone model needs every input', (await call('POST', '/fertigation/model/predict', { supply_ec: 2 })).status === 400);
+  check('fertigation run over 120 min rejected', rec && (await call('POST', '/fertigation/runs', { zone_id: z1.id, recipe_id: rec.id, duration_min: 500 })).status === 400);
+  const fr = rec ? await call('POST', '/fertigation/runs', { zone_id: z1.id, recipe_id: rec.id, duration_min: 2 }) : { status: 0 };
+  check('start a dosed irrigation run', fr.status === 201 && fr.body.id, fr.body);
+  if (fr.body && fr.body.id) {
+    await sleep(6000);
+    const fl = (await call('GET', '/fertigation/live/' + z1.greenhouse_id)).body;
+    const L = fl.loop;
+    check('dosing loop runs the recipe', L && L.run_id === fr.body.id && L.recipe_id === rec.id, L);
+    check('model-predictive EC setpoint inside the recipe limits', L && L.sp_ec >= Number(rec.ec_min) - 1e-6 && L.sp_ec <= Number(rec.ec_max) + 1e-6, L && { sp_ec: L.sp_ec, ec_min: rec.ec_min, ec_max: rec.ec_max, plan: L.plan && L.plan.method });
+    check('second dosed run in the same greenhouse refused', (await call('POST', '/fertigation/runs', { zone_id: z1.id, recipe_id: rec.id, duration_min: 2 })).status >= 400);
+    check('stop the dosed run', (await call('POST', '/irrigation/runs/' + fr.body.id + '/stop')).status === 200);
+    await sleep(1500);
+    const fruns = (await call('GET', '/fertigation/runs?greenhouse_id=' + z1.greenhouse_id)).body.rows || [];
+    check('fertigation run logged', fruns.some(function (x) { return x.run_id === fr.body.id || x.irrigation_run_id === fr.body.id; }), fruns[0]);
+  }
+
+  console.log('Pest treatments & harvest');
+  const grow = ((await call('GET', '/batches?status=in_progress&pageSize=200')).body.rows || []).filter(function (b) { return b.status === 'in_progress' && String(b.start_date).slice(0, 10) < day(-1); });
+  const hb = grow[0];
+  check('a growing batch to treat', !!hb, grow.length);
+  check('treatment method validated', (await call('POST', '/pest-treatments', { greenhouse_id: gh[0].id, method: 'magic' })).status === 400);
+  check('treatment in the future rejected', (await call('POST', '/pest-treatments', { greenhouse_id: gh[0].id, method: 'mechanical', applied_at: '2099-01-01 08:00:00' })).status === 400);
+  const tr = hb ? await call('POST', '/pest-treatments', { greenhouse_id: hb.greenhouse_id, batch_id: hb.id, pest_code: 'APHID', method: 'chemical', product_name: 'Smoke test spray', rei_hours: 12, phi_days: 3, notes: 'smoke test' }) : { status: 0, body: {} };
+  check('record a treatment with REI and PHI', tr.status === 201 && /^PT-/.test(tr.body.treatment_no) && tr.body.phi_until, tr.body);
+  const board = await call('GET', '/pest-treatments/board');
+  check('REI / PHI board shows the restriction', board.status === 200 && JSON.stringify(board.body).indexOf(tr.body.treatment_no) >= 0, board.body && Object.keys(board.body));
+  if (hb) {
+    const blocked = await call('POST', '/harvest/records', { batch_id: hb.id, quantity_kg: 5, grade: 'A' });
+    check('harvest inside the PHI refused', blocked.status === 409, blocked.body);
+    check('PHI override needs a reason', (await call('POST', '/harvest/records', { batch_id: hb.id, quantity_kg: 5, phi_override_reason: 'x' })).status === 409);
+    const hv = await call('POST', '/harvest/records', { batch_id: hb.id, quantity_kg: 5, grade: 'A', phi_override_reason: 'smoke test: audited override' });
+    check('harvest with an audited PHI override', hv.status === 201 && /^HV-/.test(hv.body.harvest_no) && hv.body.phi && hv.body.phi.overridden, hv.body);
+    if (hv.body.id) check('delete partial harvest', (await call('DELETE', '/harvest/records/' + hv.body.id)).status === 200);
+  }
+  if (tr.body.id) check('cancel treatment with a reason', (await call('POST', '/pest-treatments/' + tr.body.id + '/cancel', { reason: 'smoke test cleanup' })).status === 200);
+  const effi = await call('GET', '/pest-treatments/efficacy');
+  check('treatment efficacy from scouting', effi.status === 200, effi.body && Object.keys(effi.body));
+  const hfc = await call('GET', '/harvest/forecast');
+  check('harvest forecast from the ONNX model', hfc.status === 200 && hfc.body.card && hfc.body.accuracy && hfc.body.accuracy.n > 0, hfc.body && Object.keys(hfc.body));
+  check('harvest board', (await call('GET', '/harvest/board')).status === 200);
+
+  console.log('Site map & Automation Studio');
+  const sm = await call('GET', '/site-map');
+  check('site map draws every greenhouse', sm.status === 200 && sm.body.greenhouses.length === gh.length, sm.body && sm.body.greenhouses && sm.body.greenhouses.length);
+  const g0 = sm.body.greenhouses[0];
+  check('save greenhouse position', (await call('PUT', '/site-map/greenhouses/' + g0.id, { site_x_m: g0.site_x_m, site_y_m: g0.site_y_m, site_rotation_deg: g0.site_rotation_deg || 0 })).status === 200);
+  check('duplicate greenhouse in a layout rejected', (await call('PUT', '/site-map/layout', { items: [{ id: g0.id, site_x_m: 0, site_y_m: 0 }, { id: g0.id, site_x_m: 5, site_y_m: 5 }] })).status === 400);
+  const flow = await call('GET', '/studio/flows/' + gh[0].id);
+  check('rule flow built from the automation rules', flow.status === 200 && flow.body.nodes.some(function (n) { return n.type === 'condition'; }) && flow.body.edges.length > 0, flow.body && flow.body.nodes && flow.body.nodes.length);
+  const val = await call('POST', '/studio/flows/' + gh[0].id + '/validate', { nodes: flow.body.nodes, edges: flow.body.edges });
+  check('saved flow validates without errors', val.status === 200 && !val.body.issues.some(function (x) { return x.level === 'error'; }), val.body.issues);
+  const dry = await call('POST', '/studio/flows/' + gh[0].id + '/dry-run', { overrides: { temperature: 45 } });
+  check('dry run with a what-if value sends nothing', dry.status === 200 && dry.body.sent === false && dry.body.rules.some(function (x) { return x.metric === 'temperature' && x.what_if; }), dry.body && { sent: dry.body.sent, groups: dry.body.groups && dry.body.groups.length });
+  check('dry run: 45 °C activates a cooling actuator', dry.body.groups && dry.body.groups.some(function (g) { return g.decision === 'activate' && ['fan', 'roof_vent', 'side_window', 'cooling_pad', 'shade_curtain'].indexOf(g.subtype) >= 0; }), dry.body.groups && dry.body.groups.map(function (g) { return g.subtype + ':' + g.decision; }));
+  check('dry run rejects an unknown metric', (await call('POST', '/studio/flows/' + gh[0].id + '/dry-run', { overrides: { dragons: 1 } })).status === 400);
+  const save0 = await call('PUT', '/studio/flows/' + gh[0].id, { nodes: flow.body.nodes, edges: flow.body.edges });
+  check('saving an unchanged flow changes no rule', save0.status === 200 && save0.body.created === 0 && save0.body.updated === 0 && save0.body.deleted === 0, save0.body && { c: save0.body.created, u: save0.body.updated, d: save0.body.deleted });
+  }
+
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })().catch(function (e) { console.error(e); process.exit(1); });
