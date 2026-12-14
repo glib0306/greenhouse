@@ -1,22 +1,32 @@
 import React, { useContext, useEffect, useRef, useState } from 'react';
-import { Search, X, ChevronLeft, ChevronRight, AlertTriangle, CheckCircle2, Info, Loader2, Maximize2, Minimize2 } from 'lucide-react';
+import { Search, X, ChevronLeft, ChevronRight, ChevronDown, AlertTriangle, CheckCircle2, Info, Loader2, Maximize2, Minimize2 } from 'lucide-react';
+import { useRouter } from 'next/router';
 import { useApp } from '../lib/app';
 import { ApiError } from '../lib/api';
+import * as layout from '../lib/layout';
 
-/** True inside a panel that is shown full screen. */
-const FullCtx = React.createContext(false);
 /**
- * Height for a chart or 3D view: its normal height, or most of the screen when its panel is full screen.
- * `share` divides the space when a panel shows several visuals stacked (e.g. 2 = half the screen each).
+ * What a visual inside a panel needs to size itself: whether the panel is full screen, and how many pixels
+ * the user has added to (or taken from) the panel's height with its resize grip.
+ */
+type PanelSize = { full: boolean; dh: number; register: () => () => void };
+const FullCtx = React.createContext<PanelSize>({ full: false, dh: 0, register: () => () => {} });
+/**
+ * Height for a chart or 3D view: its normal height plus the user's resize of the panel, or most of the screen
+ * when its panel is full screen. `share` divides the space when a panel shows several visuals stacked
+ * (e.g. 2 = half the screen each, half the extra height each).
  */
 export function useFullHeight(normal: number, share = 1) {
-  const full = useContext(FullCtx);
+  const ctx = useContext(FullCtx);
+  const full = ctx.full;
+  useEffect(() => ctx.register(), [ctx.register]); // eslint-disable-line react-hooks/exhaustive-deps
   const [vh, setVh] = useState(typeof window === 'undefined' ? 900 : window.innerHeight);
   useEffect(() => { if (!full) return; const f = () => setVh(window.innerHeight); f(); window.addEventListener('resize', f); return () => window.removeEventListener('resize', f); }, [full]);
-  return full ? Math.max(normal, Math.floor((vh - 150) / share)) : normal;
+  if (full) return Math.max(normal, Math.floor((vh - 150) / share));
+  return Math.max(120, Math.round(normal + ctx.dh / share));
 }
 /** True when the surrounding panel is full screen. Call it from a component rendered inside the panel. */
-export function useIsFull() { return useContext(FullCtx); }
+export function useIsFull() { return useContext(FullCtx).full; }
 /**
  * Render-prop form of useFullHeight. Use it inside <Panel> when the component that renders the panel needs the
  * height: a hook called next to <Panel> sits outside the panel's context and never sees full screen.
@@ -26,28 +36,101 @@ export function FullHeight({ normal, share, children }: { normal: number; share?
   return <>{children(h)}</>;
 }
 
-export function Panel(p: { title?: React.ReactNode; right?: React.ReactNode; children: React.ReactNode; style?: React.CSSProperties; className?: string; noFullscreen?: boolean }) {
+/** Plain text of a React title, used to tell panels apart when their sizes are saved. */
+function textOf(n: React.ReactNode): string {
+  if (n == null || typeof n === 'boolean') return '';
+  if (typeof n === 'string' || typeof n === 'number') return String(n);
+  if (Array.isArray(n)) return n.map(textOf).join('');
+  if (React.isValidElement(n)) return textOf((n.props as any).children);
+  return '';
+}
+
+export function Panel(p: { title?: React.ReactNode; right?: React.ReactNode; children: React.ReactNode; style?: React.CSSProperties; className?: string; noFullscreen?: boolean; noResize?: boolean; layoutId?: string }) {
   const { L } = useApp();
+  const router = useRouter();
+  const path = router ? router.pathname : '';
   const ref = useRef<HTMLElement>(null);
   const [full, setFull] = useState(false);
+  const [key, setKey] = useState<string | null>(null);
+  const [rec, setRec] = useState<layout.PanelRec>({});
+  const [drag, setDrag] = useState(false);
+  const consumers = useRef(0);
+  const [hasVisual, setHasVisual] = useState(false);
+  const register = React.useCallback(() => { consumers.current++; setHasVisual(true); return () => { consumers.current--; if (consumers.current <= 0) { consumers.current = 0; setHasVisual(false); } }; }, []);
+  const title = textOf(p.title);
+
   useEffect(() => {
     const f = () => setFull(!!ref.current && document.fullscreenElement === ref.current);
     document.addEventListener('fullscreenchange', f);
     return () => document.removeEventListener('fullscreenchange', f);
   }, []);
+  // Identify the panel by where it sits on the page and its title, then load its saved size.
+  useEffect(() => {
+    if (p.noResize || !ref.current) return;
+    const root = ref.current.closest('.content');
+    const k = p.layoutId || ((root ? layout.domPath(ref.current, root) : '') + '|' + title);
+    setKey(k);
+    setRec(layout.getPanel(path, k));
+    return layout.subscribe(() => setRec(layout.getPanel(path, k)));
+  }, [path, title, p.layoutId, p.noResize]);
+
   const toggle = () => {
     if (full) { document.exitFullscreen().catch(() => {}); return; }
     if (ref.current && ref.current.requestFullscreen) ref.current.requestFullscreen().catch(() => {});
   };
+  const saveRec = (r: layout.PanelRec) => { setRec(r); if (key) layout.setPanel(path, key, r); };
+  const collapse = () => saveRec({ ...rec, collapsed: !rec.collapsed });
+
+  const startResize = (e: React.PointerEvent) => {
+    if (e.button !== 0 || !ref.current) return;
+    e.preventDefault();
+    const el = e.currentTarget as HTMLElement;
+    el.setPointerCapture(e.pointerId);
+    const y0 = e.clientY;
+    const h0 = ref.current.offsetHeight;
+    const dh0 = rec.dh || 0;
+    const visual = consumers.current > 0;
+    let next: layout.PanelRec = rec;
+    let raf = 0;
+    setDrag(true);
+    document.body.classList.add('ghn-resizing-y');
+    const move = (ev: PointerEvent) => {
+      const d = ev.clientY - y0;
+      next = visual ? { ...rec, collapsed: false, dh: Math.max(-400, dh0 + d), h: undefined } : { ...rec, collapsed: false, h: Math.max(90, h0 + d), dh: undefined };
+      if (!raf) raf = window.requestAnimationFrame(() => { raf = 0; setRec(next); });
+    };
+    const up = () => {
+      el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', up); el.removeEventListener('pointercancel', up);
+      if (raf) cancelAnimationFrame(raf);
+      setDrag(false);
+      document.body.classList.remove('ghn-resizing-y');
+      saveRec(next);
+    };
+    el.addEventListener('pointermove', move); el.addEventListener('pointerup', up); el.addEventListener('pointercancel', up);
+  };
+  const resetSize = () => saveRec({ collapsed: rec.collapsed });
+
+  const resizable = !p.noResize && !full;
+  const collapsed = !!rec.collapsed && !full;
+  const style: React.CSSProperties | undefined = full ? undefined : { ...(p.style || {}), ...(rec.h && !collapsed && !hasVisual ? { height: rec.h, maxHeight: 'none' } : {}) };
   const fsBtn = p.noFullscreen ? null : (
     <button type="button" className="act fs-btn" onClick={toggle} title={full ? L('Exit full screen (Esc)', '退出全屏 (Esc)') : L('Full screen', '全屏')} aria-label={full ? L('Exit full screen', '退出全屏') : L('Full screen', '全屏')}>
       {full ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
     </button>
   );
+  const colBtn = resizable && p.title ? (
+    <button type="button" className="act col-btn" onClick={collapse} aria-expanded={!collapsed} title={collapsed ? L('Expand', '展开') : L('Collapse', '折叠')} aria-label={collapsed ? L('Expand', '展开') : L('Collapse', '折叠')}>
+      <ChevronDown size={16} style={{ transform: collapsed ? 'rotate(-90deg)' : undefined, transition: 'transform .15s' }} />
+    </button>
+  ) : null;
+  const ctx = React.useMemo<PanelSize>(() => ({ full, dh: collapsed ? 0 : rec.dh || 0, register }), [full, collapsed, rec.dh, register]);
+  const cls = 'panel ' + (full ? 'is-full ' : '') + (collapsed ? 'is-collapsed ' : '') + (drag ? 'is-resizing ' : '') + ((rec.h || rec.dh) && !collapsed ? 'is-sized ' : '') + (rec.h && !hasVisual && !collapsed ? 'is-fixed ' : '') + (p.className || '');
   return (
-    <section ref={ref} className={'panel ' + (full ? 'is-full ' : '') + (p.className || '')} style={full ? undefined : p.style}>
-      {(p.title || p.right) ? <div className="panel-head"><h2 className="panel-title">{p.title}</h2><div className="spacer" />{p.right}{fsBtn}</div> : fsBtn && <div className="fs-float">{fsBtn}</div>}
-      <FullCtx.Provider value={full}><div className="panel-body">{p.children}</div></FullCtx.Provider>
+    <section ref={ref} className={cls} style={style}>
+      {(p.title || p.right) ? <div className={"panel-head" + (colBtn || fsBtn ? " has-tools" : "")} onDoubleClick={(e) => { if (resizable && p.title && (e.target as HTMLElement).closest('.panel-title')) collapse(); }}><h2 className="panel-title">{p.title}</h2><div className="spacer" />{!collapsed && p.right}{(colBtn || fsBtn) && <div className="panel-tools">{colBtn}{fsBtn}</div>}</div> : fsBtn && <div className="fs-float">{fsBtn}</div>}
+      <FullCtx.Provider value={ctx}><div className="panel-body" hidden={collapsed}>{p.children}</div></FullCtx.Provider>
+      {resizable && !collapsed && <div className="row-grip" role="separator" aria-orientation="horizontal" onPointerDown={startResize} onDoubleClick={resetSize}
+        title={L('Drag to resize height · double-click to reset', '拖动调整高度 · 双击恢复')}><span /></div>}
     </section>
   );
 }

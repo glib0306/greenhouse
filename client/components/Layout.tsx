@@ -1,12 +1,13 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
-import { Palette, Menu, Home, Factory, Warehouse, Thermometer, Droplets, ShieldCheck, Wrench, BarChart3, LayoutDashboard, ClipboardList, Sprout, FileText, Layers, Boxes, Cpu, Bell, Settings, Sun, Moon, LogOut, KeyRound, Ruler, ChevronDown, Leaf, Radio, Briefcase, ShoppingCart, Truck, Wallet, Users, Workflow, BrainCircuit, Zap, Microscope, CalendarRange, FlaskConical, Wheat, Bug, Map as MapIcon, Network } from 'lucide-react';
+import { LayoutGrid, Lock, Unlock, RotateCcw, Palette, Menu, Home, Factory, Warehouse, Thermometer, Droplets, ShieldCheck, Wrench, BarChart3, LayoutDashboard, ClipboardList, Sprout, FileText, Layers, Boxes, Cpu, Bell, Settings, Sun, Moon, LogOut, KeyRound, Ruler, ChevronDown, Leaf, Radio, Briefcase, ShoppingCart, Truck, Wallet, Users, Workflow, BrainCircuit, Zap, Microscope, CalendarRange, FlaskConical, Wheat, Bug, Map as MapIcon, Network } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { BRAND } from '../lib/brand';
 import { api, useApi, useLive, useLiveStatus } from '../lib/api';
 import { Btn, Modal, Toasts } from './ui';
 import { AppearanceModal } from './AppearancePanel';
+import * as layout from '../lib/layout';
 
 // perm 'erp': shown when the user can open any of the ERP pages, linking to the first one they can open.
 const TOP: { href: string; en: string; zh: string; icon: any; match: string[]; perm?: 'erp' }[] = [
@@ -77,6 +78,13 @@ export default function Layout({ children }: { children: React.ReactNode }) {
   const router = useRouter();
   const [menu, setMenu] = useState(false);
   const [pw, setPw] = useState(false);
+  const [lay, setLay] = useState(false);
+  const [, bump] = useState(0);
+  const mainRef = useRef<HTMLElement>(null);
+  const pathRef = useRef(router.pathname);
+  pathRef.current = router.pathname;
+  useEffect(() => { document.documentElement.setAttribute('data-layout-lock', layout.isLocked() ? '1' : '0'); return layout.subscribe(() => bump((n) => n + 1)); }, []);
+  useEffect(() => { if (!mainRef.current) return; return layout.attachGridTuner(mainRef.current, () => pathRef.current, L); }, [L]);
   const alarms = useApi<any>(can('alarms:read') ? '/alarms/stats' : null, { refreshMs: 30000 });
   const live = useLiveStatus();
   useLive((type) => { if (type === 'alarm') alarms.reload(true); });
@@ -102,6 +110,15 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           {can('alarms:read') && <Link href="/alarms"><a className="iconbtn" style={{ position: 'relative' }} aria-label={L('Active alarms', '活动报警')}><Bell size={17} />{openAlarms > 0 && <span style={{ position: 'absolute', top: -6, right: -6, background: 'var(--critical)', color: '#fff', borderRadius: 9, fontSize: 10.5, padding: '1px 5px', fontWeight: 700 }}>{openAlarms}</span>}</a></Link>}
           <div className="seg" role="group" aria-label="language"><button className={lang === 'en' ? 'on' : ''} onClick={() => setLang('en')}>EN</button><button className={lang === 'zh' ? 'on' : ''} onClick={() => setLang('zh')}>中文</button></div>
           <button className="iconbtn" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label={L('Toggle theme', '切换主题')} title={L('Toggle light/dark theme', '切换浅色/深色主题')}>{theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}</button>
+          <div className="usermenu">
+            <button className={'iconbtn' + (layout.hasCustom(path) ? ' has-dot' : '')} onClick={() => setLay(!lay)} aria-expanded={lay} aria-label={L('Page layout', '页面布局')} title={L('Page layout: resize, collapse, reset', '页面布局：调整大小、折叠、恢复')}><LayoutGrid size={17} /></button>
+            {lay && <div className="dropdown" style={{ minWidth: 270 }} onMouseLeave={() => setLay(false)}>
+              <div className="meta">{L('Drag a panel’s bottom edge to change its height, the bar between two columns to change their widths; double-click either to reset. Double-click a panel title to collapse it.', '拖动面板底边调整高度，拖动两列之间的竖条调整列宽；双击可恢复。双击面板标题可折叠。')}</div>
+              <button className="item" onClick={() => { layout.setLocked(!layout.isLocked()); setLay(false); }}>{layout.isLocked() ? <Unlock size={15} /> : <Lock size={15} />}{layout.isLocked() ? L('Unlock layout (allow resizing)', '解锁布局（允许调整）') : L('Lock layout', '锁定布局')}</button>
+              <button className="item" disabled={!layout.hasCustom(path)} onClick={() => { layout.resetPage(path); setLay(false); window.dispatchEvent(new Event('resize')); }}><RotateCcw size={15} />{L('Reset this page', '恢复本页默认布局')}</button>
+              <button className="item" onClick={() => { layout.resetAll(); setLay(false); window.dispatchEvent(new Event('resize')); }}><RotateCcw size={15} />{L('Reset all pages', '恢复全部页面默认布局')}</button>
+            </div>}
+          </div>
           <button className="iconbtn" onClick={() => setLook(true)} aria-label={L('Appearance', '外观')} title={L('Colour theme and layout', '配色与布局')}><Palette size={17} /></button>
           <div className="usermenu">
             <button className="userbtn" onClick={() => setMenu(!menu)} aria-expanded={menu}><span className="avatar">{(user ? user.display_name : '?').slice(0, 1).toUpperCase()}</span><span>{user ? user.display_name : ''}</span><ChevronDown size={15} /></button>
@@ -121,7 +138,7 @@ export default function Layout({ children }: { children: React.ReactNode }) {
           {SIDE.filter((s) => !s.perm || can(s.perm)).map((s) => { const I = s.icon; return <Link key={s.href} href={s.href}><a className={path === s.href ? 'active' : ''} title={appearance.nav === 'icons' ? L(s.en, s.zh) : undefined}><I size={19} /><span className="nav-lbl">{L(s.en, s.zh)}</span></a></Link>; })}
           <div className="foot">{L(BRAND.full_en, BRAND.full_zh)}<br />{L(BRAND.tagline_en, BRAND.tagline_zh)}<br />{L('Version', '版本')} {BRAND.version} · {L('Runs fully offline', '完全离线运行')}</div>
         </aside>
-        <main className="content">{children}</main>
+        <main className="content" ref={mainRef}>{children}</main>
       </div>
       {pw && <ChangePassword onClose={() => { setPw(false); window.sessionStorage.removeItem('ghn_must_change'); }} forced={window.sessionStorage.getItem('ghn_must_change') === '1'} />}
       {look && <AppearanceModal onClose={() => setLook(false)} />}
