@@ -125,9 +125,23 @@ npm run backend     :: API only
 npm run frontend    :: UI only (next dev)
 npm run build       :: production build of the UI, then:  npm start
 npm run typecheck   :: tsc --noEmit for the UI
-npm test            :: backend smoke test (248 checks; add --slow for the disconnect/recovery test)
+npm test            :: backend smoke test (293 checks against a running API; add --slow for the disconnect/recovery test)
 npm run test:adapters :: Modbus TCP/RTU, MQTT and OPC UA adapters against in-process test peers (no database)
 ```
+
+### Verification (14 December 2026)
+
+On a freshly seeded database (`npm run db:reset`, then `npm run backend`):
+
+| Check | Result |
+|---|---|
+| `npm test` smoke test: RBAC, MES, CPS modes and interlocks, irrigation, alarms, ERP, value chain, AI, energy, crop vision, and the modules completed last (planning, fertigation, treatments and harvest, site map, Automation Studio) | 293 / 293 passed |
+| `npm run test:adapters`: Modbus TCP/RTU, MQTT, OPC UA against in-process peers | 32 / 32 passed |
+| Endpoint sweep (evaluation script): every GET route (150) as admin, as viewer and without a token | 444 / 444 passed after one fix (malformed greenhouse id on `/fertigation/live` returned 500, now 404) |
+| `npm run typecheck` | no errors |
+| Fertigation closed loop: one 3-min dosed run per greenhouse, simulated dosing units | model-predictive setpoint in all 4 runs; supply EC within tolerance in 48 / 48 settled samples; end drain EC within 0.06 mS/cm of the prediction |
+
+The fertigation result is a consistency check, not a field validation: the simulated root zone uses the same equations the root-zone model was trained on. It also exposed a weakness: a 3-minute run applies only about 0.24 L/m², for which the model predicts nearly the same drain EC for every candidate supply EC, so the chosen setpoint landed on a recipe limit by noise. The setpoint step should keep the recipe target when the predictions differ by less than the model error (open item). The PhD thesis, the journal manuscript and the user guide in the top folder (`PHDthesis.docx`, `SCIjournal.docx`, `userguide.docx`) report these results in full.
 
 Open http://localhost:3100. The UI uses port 3100 (`GHN_WEB_PORT`) because EagleServer on this machine already listens on 3000. Demo accounts:
 

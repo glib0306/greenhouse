@@ -148,6 +148,7 @@ r.put('/fertigation/plans/:id/recipe', requirePerm('irrigation:write'), async fu
 /** Live EC/pH, setpoints, dosing, controller state, 24 h sensor history, recent runs, open alarms, model card. */
 r.get('/fertigation/live/:ghId', requirePerm('irrigation:read'), async function (req) {
   const gid = Number(req.params.ghId);
+  if (!Number.isInteger(gid) || gid <= 0) throw notFound('Greenhouse not found');
   const gh = await db.one('SELECT id, code, name, name_zh, irrigation_mode FROM greenhouses WHERE id=?', [gid]);
   if (!gh) throw notFound('Greenhouse not found');
   const hours = Math.min(72, Math.max(1, Number(req.query.hours) || 24));
