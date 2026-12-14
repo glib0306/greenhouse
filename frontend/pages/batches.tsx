@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import Link from 'next/link';
 import { Plus, Layers, PlayCircle, CheckCircle2, PauseCircle, Link2, QrCode, Search, Download, Sprout, ArrowRight, Truck, FlaskConical, Droplets, Package, Wrench, ClipboardCheck, Thermometer } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { api, useApi, authUrl } from '../lib/api';
@@ -67,6 +68,7 @@ function TraceView({ id, onClose, onChanged }: { id: number; onClose: () => void
           {form === 'complete' && <ResourceForm title={L('Harvest / Complete Batch', '采收 / 完成批次')} path={'/batches/' + id + '/status'} method="POST" initial={{ harvest_date: today() }} transform={(x) => Object.assign(x, { status: 'completed', override_quality: x.override_quality ? 1 : undefined })} fields={[
             { name: 'harvest_date', label: L('Harvest date', '采收日期'), type: 'date' }, { name: 'yield_kg', label: L('Yield (kg)', '产量 (kg)'), type: 'number' },
             { name: 'quality_grade', label: L('Quality grade', '质量等级'), type: 'select', options: ['A', 'B', 'C', 'Rejected'].map((x) => ({ value: x, label: x })) },
+            { name: 'phi_override_reason', label: L('Pre-harvest interval override reason', '安全间隔期覆盖理由'), full: true, hint: L('Only while the pre-harvest interval of a pest treatment is still running (Pest & Disease page); audited. Partial harvests: Harvest page.', '仅当病虫害防治的安全间隔期尚未结束时填写（病虫害管理页面）；记入审计。分次采收：采收管理页面。') },
             { name: 'override_quality', label: L('Approve despite failed inspections', '尽管检验不合格仍批准'), type: 'bool', hint: L('Also needed when the CPS climate compliance is below the at-risk threshold and no final inspection has passed. Requires a documented reason; open NCRs still block completion.', '当 CPS 环境达标率低于风险阈值且无合格终检时也需要勾选。需书面理由；未关闭的不合格报告仍会阻止完成。') }
           ]} onClose={() => setForm(null)} onSaved={() => { q.reload(); onChanged(); }} />}
           {form === 'dispatch' && <ResourceForm title={L('Dispatch Batch', '批次发运')} path={'/batches/' + id + '/status'} method="POST" transform={(x) => Object.assign(x, { status: 'completed' })} fields={[{ name: 'dispatch_destination', label: L('Destination / customer', '目的地 / 客户'), required: true, full: true }]} onClose={() => setForm(null)} onSaved={() => { q.reload(); onChanged(); }} />}
@@ -98,6 +100,7 @@ export default function Batches() {
   return (
     <>
       <div className="page-head"><h1 className="page-title">{L('Batches & Traceability', '批次与追溯')}</h1><div className="spacer" />
+        <Link href="/harvest">{L('Harvest management', '采收管理')}</Link>
         {can('production:write') && <Btn kind="accent" icon={<Plus size={16} />} onClick={() => setCreate(true)}>{L('New Batch', '新建批次')}</Btn>}
       </div>
       <Async q={q}>{(data) => <>

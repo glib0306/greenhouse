@@ -9,7 +9,29 @@ function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
 function dayOfYear(d) { return Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 86400000); }
 
 /** Power draw (kW) of actuators when on - used for simulated energy metering. */
-const POWER_KW = { heater: 45, ventilation_fan: 1.5, circulation_fan: 0.8, cooling_pad: 3, grow_light: 20, dehumidifier: 4, co2_doser: 0.2, irrigation_pump: 5.5, fertigation_pump: 1.1, roof_vent: 0.3, shade_curtain: 0.3, side_window: 0.3 };
+const POWER_KW = { heater: 45, ventilation_fan: 1.5, circulation_fan: 0.8, cooling_pad: 3, grow_light: 20, dehumidifier: 4, co2_doser: 0.2, irrigation_pump: 5.5, fertigation_pump: 1.1, dosing_pump_a: 0.1, dosing_pump_b: 0.1, acid_pump: 0.1, roof_vent: 0.3, shade_curtain: 0.3, side_window: 0.3 };
+
+/*
+ * Fertigation (EC/pH) physics - see also analytics/fertigation.py, which trains the root-zone response model on the
+ * same equations (synthetic). Dosing pumps inject stock A, B and acid into the irrigation water in proportion to their
+ * level (0..1 of the maximum rate). Supply EC = raw water EC + EC_PER_GPL x grams of fertilizer salt per litre;
+ * supply pH from the carbonate buffer of the raw water (alkalinity, meq/L) neutralised by acid and by the
+ * fertilizer's own acidity. The supply sensors sit after the mixer (first-order lag); the drain sensors read the run's
+ * drain tray (volume-weighted) once it has drained, otherwise the slab pore water.
+ */
+const DOSING = { a_lph: 60, b_lph: 60, acid_lph: 5 };       // maximum rate of each dosing pump (L of stock per hour)
+const EC_PER_GPL = 1.45;          // mS/cm per g/L of dissolved fertilizer salts (rule of thumb)
+const FERT_ACID_PER_GPL = 0.4;    // meq/L of acidity per g/L of fertilizer (MKP, ammonium)
+const ROOT = { SLAB_L: 12, FC: 0.45, ETA: 0.7, UPTAKE_C: 0.6, T_PER_MOL: 0.12, ALK_PER_L: 0.06, PH_BUF: 0.10, PH_EQ: 6.2, MIN_DRAIN: 0.02, SECTION_AREA_M2: 250, LUX_TO_MOL: 0.0185e-6 };
+const DEFAULT_STOCK = { raw_ec: 0.35, raw_alk: 2.5, a_gpl: 75, b_gpl: 75, acid_meq_ml: 1.5 };
+/** pH of water with alkalinity alk (meq/L) after adding acid (meq/L): carbonate buffer, then free strong acid. */
+function carbonatePh(alk, acid) {
+  const x = (alk - acid) / 0.02; const resid = x > 30 ? alk - acid : 0.02 * Math.log(1 + Math.exp(x)); // smooth max(alk-acid, 0)
+  const co2 = 0.3 + Math.min(alk, Math.max(0, acid));
+  const phC = 6.35 + Math.log10(Math.max(resid, 1e-4) / co2);
+  const h = Math.max(acid - alk, 0) / 1000;
+  return clamp(-Math.log10(Math.pow(10, -phC) + h), 2.5, 9.5);
+}
 
 /** Outdoor model: defaults, and the allowed range of each number. */
 const DEFAULT_OUTDOOR = { mean: 8.5, amplitude: 16, coldest_doy: 15, diurnal: 5, humidity: 65, daylen_amp: 2.7, lux_winter: 35000, lux_summer: 85000, snow: true };
@@ -47,10 +69,13 @@ class GreenhouseSim {
   constructor(gh, outdoor) {
     this.gh = gh; this.outdoor = normalizeOutdoor(outdoor || {}, false);
     const o = this.outside(new Date());
-    this.s = { temperature: Math.max(o.temp + 15, 16), humidity: 70, co2: 450, light: 0, soil_moisture: 35, root_temperature: 18, tank_level: 72, nutrient_a_level: 65, nutrient_b_level: 68, water_flow: 0, irrigation_pressure: 0, power: 2, water_temperature: 14, snow_load: 0 };
+    this.s = { temperature: Math.max(o.temp + 15, 16), humidity: 70, co2: 450, light: 0, soil_moisture: 35, root_temperature: 18, tank_level: 72, nutrient_a_level: 65, nutrient_b_level: 68, water_flow: 0, irrigation_pressure: 0, power: 2, water_temperature: 14, snow_load: 0, supply_ec: 0.35, supply_ph: 7.0, drain_ec: 2.8, drain_ph: 6.3 };
     this.act = {}; // subtype -> number (0..1) aggregated across devices
     this.energyKwh = 0; this.heatingKwh = 0; this.waterL = 0; this.nutrientL = 0;
     this.leak = false;
+    this.stock = Object.assign({}, DEFAULT_STOCK); // stock-tank contents (the fertigation controller sets them from the active recipe)
+    this.rz = { ec: 2.8, ph: 6.3, W: 4.2, irrigating: false, dSum: 0, dEc: 0, dPh: 0 }; // root zone (slab) of a representative drip section
+    this.dosedL = { a: 0, b: 0, acid: 0 };   // stock volumes injected (L), read and reset by the controller
     this.noise = 1; // measurement / process noise; 0 = deterministic (scenario analysis and the energy optimiser)
   }
   outside(now) {
@@ -108,6 +133,7 @@ class GreenhouseSim {
       s.nutrient_b_level = clamp(s.nutrient_b_level - dose / 500 * 100, 0, 100);
       this.nutrientL += dose * 2;
     }
+    this.stepFert(dt, a, irrigating, flow, n);
     // Energy
     let kw = 2;
     Object.keys(POWER_KW).forEach(function (k) { kw += (act[k] || 0) * POWER_KW[k]; });
@@ -120,8 +146,49 @@ class GreenhouseSim {
     const self = this;
     Object.keys(s).forEach(function (k) { if (!isFinite(s[k])) s[k] = self.safeValue(k, o); });
   }
+  /** EC/pH of the supply line and the root zone (see the comment at DOSING). */
+  stepFert(dt, a, irrigating, flow, n) {
+    const s = this.s; const st = this.stock; const rz = this.rz;
+    if (irrigating && flow > 0) {
+      const wLph = flow * 60;
+      const qa = a('dosing_pump_a') * DOSING.a_lph, qb = a('dosing_pump_b') * DOSING.b_lph, qacid = a('acid_pump') * DOSING.acid_lph;
+      const gpl = (qa * st.a_gpl + qb * st.b_gpl) / wLph;
+      const ecMix = st.raw_ec + EC_PER_GPL * gpl;
+      const phMix = carbonatePh(st.raw_alk, qacid * 1000 * st.acid_meq_ml / wLph + FERT_ACID_PER_GPL * gpl);
+      const k = Math.min(1, dt / 15);
+      s.supply_ec += (ecMix - s.supply_ec) * k + 0.005 * n * gauss();
+      s.supply_ph += (phMix - s.supply_ph) * k + 0.01 * n * gauss();
+      this.dosedL.a += qa * dt / 3600; this.dosedL.b += qb * dt / 3600; this.dosedL.acid += qacid * dt / 3600;
+      s.nutrient_a_level = clamp(s.nutrient_a_level - qa * dt / 3600 / 500 * 100, 0, 100);
+      s.nutrient_b_level = clamp(s.nutrient_b_level - qb * dt / 3600 / 500 * 100, 0, 100);
+      this.nutrientL += (qa + qb) * dt / 3600;
+      if (!rz.irrigating) { rz.irrigating = true; rz.W = clamp(s.soil_moisture, 5, 60) / 100 * ROOT.SLAB_L; rz.dSum = 0; rz.dEc = 0; rz.dPh = 0; }
+      this.rootAdd(flow / 60 * dt / ROOT.SECTION_AREA_M2, ecMix, phMix);
+    } else {
+      rz.irrigating = false;
+      // Transpiration between runs concentrates the slab (ions taken up below the slab concentration) and raises pH
+      rz.W = clamp(s.soil_moisture, 5, 60) / 100 * ROOT.SLAB_L;
+      const dT = ROOT.T_PER_MOL * s.light * ROOT.LUX_TO_MOL * dt * Math.max(0.3, 1 + 0.03 * (s.temperature - 20));
+      if (dT > 0) { rz.ec = rz.ec * (rz.W + (1 - ROOT.UPTAKE_C) * dT) / rz.W; rz.ph += ROOT.ALK_PER_L * dT + ROOT.PH_BUF * dT * (ROOT.PH_EQ - rz.ph); }
+    }
+    const drained = rz.dSum > ROOT.MIN_DRAIN;
+    const tEc = drained ? rz.dEc / rz.dSum : rz.ec; const tPh = drained ? rz.dPh / rz.dSum : rz.ph;
+    const kd = Math.min(1, dt / 30);
+    s.drain_ec += (tEc - s.drain_ec) * kd + 0.005 * n * gauss();
+    s.drain_ph += (tPh - s.drain_ph) * kd + 0.005 * n * gauss();
+  }
+  /** Add dv L/m2 of supply solution to the slab: mixing below field capacity, bypass + drainage above it. */
+  rootAdd(dv, sec, sph) {
+    const rz = this.rz; const wfc = ROOT.FC * ROOT.SLAB_L;
+    const over = rz.W + dv - wfc;
+    if (over <= 0) { rz.ec = (rz.ec * rz.W + sec * dv) / (rz.W + dv); rz.ph = (rz.ph * rz.W + sph * dv) / (rz.W + dv); rz.W += dv; return; }
+    const b = Math.min(over, (1 - ROOT.ETA) * dv); const m = dv - b;
+    rz.ec = (rz.ec * rz.W + sec * m) / (rz.W + m); rz.ph = (rz.ph * rz.W + sph * m) / (rz.W + m); rz.W += m;
+    const d = Math.max(0, rz.W - wfc); rz.W -= d;
+    rz.dSum += b + d; rz.dEc += sec * b + rz.ec * d; rz.dPh += sph * b + rz.ph * d;
+  }
   safeValue(k, o) {
-    const d = { temperature: Math.max(o.temp + 15, 16), humidity: 70, co2: 450, light: 0, soil_moisture: 35, root_temperature: 18, tank_level: 72, nutrient_a_level: 65, nutrient_b_level: 68, water_flow: 0, irrigation_pressure: 0, power: 2, water_temperature: 14, snow_load: 0, outdoor_temperature: o.temp };
+    const d = { temperature: Math.max(o.temp + 15, 16), humidity: 70, co2: 450, light: 0, soil_moisture: 35, root_temperature: 18, tank_level: 72, nutrient_a_level: 65, nutrient_b_level: 68, water_flow: 0, irrigation_pressure: 0, power: 2, water_temperature: 14, snow_load: 0, outdoor_temperature: o.temp, supply_ec: 0.35, supply_ph: 7.0, drain_ec: 2.8, drain_ph: 6.3 };
     return isFinite(d[k]) ? d[k] : 0;
   }
 }
@@ -141,13 +208,20 @@ const SENSOR_METRICS = {
   power_meter: [['power', 'kW']],
   water_temp: [['water_temperature', '°C']],
   snow_load: [['snow_load', 'kPa']],
-  weather_station: [['outdoor_temperature', '°C']]
+  weather_station: [['outdoor_temperature', '°C']],
+  // Fertigation: supply (injection line) and drain EC / pH
+  ec_supply: [['supply_ec', 'mS/cm']],
+  ph_supply: [['supply_ph', 'pH']],
+  ec_drain: [['drain_ec', 'mS/cm']],
+  ph_drain: [['drain_ph', 'pH']]
 };
 /** Plausible physical ranges; values outside are flagged quality='bad'. */
 const VALID_RANGE = {
   temperature: [-40, 70], humidity: [0, 100], co2: [0, 10000], light: [0, 200000], soil_moisture: [0, 100], root_temperature: [-20, 60],
   tank_level: [0, 100], nutrient_a_level: [0, 100], nutrient_b_level: [0, 100], water_flow: [0, 1000], irrigation_pressure: [0, 16],
-  power: [0, 5000], water_temperature: [-5, 60], snow_load: [0, 20], outdoor_temperature: [-50, 60]
+  power: [0, 5000], water_temperature: [-5, 60], snow_load: [0, 20], outdoor_temperature: [-50, 60],
+  supply_ec: [0, 10], supply_ph: [2, 12], drain_ec: [0, 15], drain_ph: [2, 12]
 };
 
-module.exports = { DEFAULT_OUTDOOR: DEFAULT_OUTDOOR, OUTDOOR_RANGES: OUTDOOR_RANGES, normalizeOutdoor: normalizeOutdoor, GreenhouseSim: GreenhouseSim, SENSOR_METRICS: SENSOR_METRICS, VALID_RANGE: VALID_RANGE, POWER_KW: POWER_KW };
+module.exports = { DEFAULT_OUTDOOR: DEFAULT_OUTDOOR, OUTDOOR_RANGES: OUTDOOR_RANGES, normalizeOutdoor: normalizeOutdoor, GreenhouseSim: GreenhouseSim, SENSOR_METRICS: SENSOR_METRICS, VALID_RANGE: VALID_RANGE, POWER_KW: POWER_KW,
+  DOSING: DOSING, EC_PER_GPL: EC_PER_GPL, FERT_ACID_PER_GPL: FERT_ACID_PER_GPL, ROOT: ROOT, DEFAULT_STOCK: DEFAULT_STOCK, carbonatePh: carbonatePh };

@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import Link from 'next/link';
 import { Warehouse, Ruler, Sprout, Gauge, AlertOctagon, Droplets, Settings2, Cpu, ShieldAlert } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { api, useApi, useLive } from '../lib/api';
@@ -41,7 +42,7 @@ export default function Greenhouse() {
           <Kpi icon={<Sprout size={24} />} color="var(--accent)" label={L('Active Crops', '在产作物')} value={<span style={{ fontSize: 14, whiteSpace: 'normal' }}>{gh.active_crops || '—'}</span>} />
         </div>
         <div className="grid" style={{ gridTemplateColumns: 'minmax(0,2fr) minmax(0,1fr)', alignItems: 'start' }}>
-          <Panel title={L('Digital Twin', '数字孪生')} right={<span className="dim" style={{ fontSize: 12.5 }}>{L('Drag to rotate · scroll to zoom · click a device', '拖动旋转 · 滚轮缩放 · 点击设备')}</span>}>
+          <Panel title={L('Digital Twin', '数字孪生')} right={<span className="dim" style={{ fontSize: 12.5 }}><Link href="/site-map">{L('Site map', '场区平面图')}</Link> · {L('Drag to rotate · scroll to zoom · click a device', '拖动旋转 · 滚轮缩放 · 点击设备')}</span>}>
             {devices.data && zones.data ? <Twin3D length={gh.length_m} width={gh.width_m} height={gh.height_m} devices={devices.data.rows} zones={zones.data.rows} height_px={430} onSelect={setSel} highlight={sel ? sel.id : null} /> : <div style={{ height: 430 }} />}
           </Panel>
           <div className="grid">

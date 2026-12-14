@@ -128,7 +128,8 @@ const PHOTO_CREDITS = {
 /** Physically plausible range per metric; readings outside are stored with quality 'bad' and raise a minor alarm. */
 const DEFAULT_VALID_RANGES = {
   temperature: [-40, 70], humidity: [0, 100], co2: [0, 10000], light: [0, 200000], soil_moisture: [0, 100], root_temperature: [-20, 60], tank_level: [0, 100], nutrient_a_level: [0, 100],
-  nutrient_b_level: [0, 100], water_flow: [0, 1000], irrigation_pressure: [0, 16], power: [0, 5000], water_temperature: [-5, 60], snow_load: [0, 20], outdoor_temperature: [-50, 60]
+  nutrient_b_level: [0, 100], water_flow: [0, 1000], irrigation_pressure: [0, 16], power: [0, 5000], water_temperature: [-5, 60], snow_load: [0, 20], outdoor_temperature: [-50, 60],
+  supply_ec: [0, 10], supply_ph: [2, 12], drain_ec: [0, 15], drain_ph: [2, 12]
 };
 const DEFAULT_SETTINGS = {
   'cps.climate_good_pct': '90', 'cps.climate_watch_pct': '75', 'cps.valid_ranges': JSON.stringify(DEFAULT_VALID_RANGES),

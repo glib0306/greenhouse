@@ -33,7 +33,9 @@ export const METRIC: Record<string, { en: string; zh: string; unit: string; digi
   irrigation_pressure: { en: 'Pressure', zh: '压力', unit: 'bar', digits: 2 }, power: { en: 'Power', zh: '功率', unit: 'kW', digits: 1 },
   nutrient_a_level: { en: 'Nutrient Tank A', zh: '营养液A', unit: '%', digits: 0 }, nutrient_b_level: { en: 'Nutrient Tank B', zh: '营养液B', unit: '%', digits: 0 },
   water_temperature: { en: 'Water Temp.', zh: '水温', unit: '°C', digits: 1 }, snow_load: { en: 'Snow Load', zh: '雪荷载', unit: 'kPa', digits: 2 }, outdoor_temperature: { en: 'Outdoor Temp.', zh: '室外温度', unit: '°C', digits: 1 },
-  par: { en: 'PAR', zh: '光合有效辐射', unit: 'µmol/m²/s', digits: 0 }, dli_lag: { en: 'DLI behind schedule', zh: 'DLI 落后计划', unit: 'mol/m²', digits: 2 }
+  par: { en: 'PAR', zh: '光合有效辐射', unit: 'µmol/m²/s', digits: 0 }, dli_lag: { en: 'DLI behind schedule', zh: 'DLI 落后计划', unit: 'mol/m²', digits: 2 },
+  supply_ec: { en: 'Supply EC', zh: '供液EC', unit: 'mS/cm', digits: 2 }, supply_ph: { en: 'Supply pH', zh: '供液pH', unit: 'pH', digits: 2 },
+  drain_ec: { en: 'Drain EC', zh: '回液EC', unit: 'mS/cm', digits: 2 }, drain_ph: { en: 'Drain pH', zh: '回液pH', unit: 'pH', digits: 2 }
 };
 
 /** A live environment value with unit conversion and its data-source label. Missing data shows "—", never a placeholder number. */

@@ -125,7 +125,10 @@ r.post('/batches/:id/status', requirePerm('production:write'), async function (r
   if (!batch) throw notFound();
   const sets = { status: status };
   let climate = null;
-  if (status === 'completed') {
+  // Dispatch of an already completed batch re-posts status 'completed': it must not re-run the harvest gates or move
+  // the harvest date, so the completion block only runs on the transition into 'completed'.
+  const completing = status === 'completed' && batch.status !== 'completed';
+  if (completing) {
     sets.harvest_date = b.harvest_date ? coerce('harvest_date', { type: 'date' }, b.harvest_date) : db.today();
     if (b.yield_kg !== undefined) sets.yield_kg = coerce('yield_kg', { type: 'number', min: 0 }, b.yield_kg);
     if (b.quality_grade) sets.quality_grade = coerce('quality_grade', { type: 'enum', values: ['A', 'B', 'C', 'Rejected'] }, b.quality_grade);
@@ -139,18 +142,27 @@ r.post('/batches/:id/status', requirePerm('production:write'), async function (r
       const fin = await db.one("SELECT COUNT(*) AS n FROM quality_inspections WHERE batch_id=? AND inspection_type='final' AND result='passed'", [batch.id]);
       if (!fin.n) throw conflict('Climate compliance was ' + climate.score + '% of growing hours (below ' + climate.thresholds.watch + '%): record a passed final inspection or set override_quality to harvest');
     }
+    // Pest treatments: no harvest inside a pre-harvest interval (unless overridden with a reason); the harvest records
+    // (Harvest page) stay the source of the yield - see routes/harvest.js
+    {
+      const hv = require('./harvest');
+      sets._phi = await hv.requirePhi(batch.id, sets.harvest_date, b.phi_override_reason);
+      await hv.completeYield(batch.id, sets, req.user.id, sets._phi && sets._phi.overridden);
+    }
   }
+  const phi = sets._phi; delete sets._phi;
   if (b.dispatch_destination) { sets.dispatch_destination = coerce('dispatch_destination', { type: 'string' }, b.dispatch_destination); sets.dispatched_at = db.now(); }
   const keys = Object.keys(sets);
   await db.query('UPDATE batches SET ' + keys.map(function (k) { return k + '=?'; }).join(', ') + ' WHERE id=?', keys.map(function (k) { return sets[k]; }).concat([batch.id]));
-  if (status === 'completed') await db.query('INSERT INTO batch_events (batch_id, stage, description, occurred_at) VALUES (?,?,?,?)', [batch.id, 'harvest', 'Harvested' + (sets.yield_kg ? ' ' + sets.yield_kg + ' kg' : ''), db.now()]);
+  if (completing) await db.query('INSERT INTO batch_events (batch_id, stage, description, occurred_at) VALUES (?,?,?,?)', [batch.id, 'harvest', 'Harvested' + (sets.yield_kg ? ' ' + sets.yield_kg + ' kg' : ''), db.now()]);
   if (climate && climate.score !== null) {
     await chain.storeClimate(db.query, batch.id, climate);
     await db.query('INSERT INTO batch_events (batch_id, stage, description, occurred_at) VALUES (?,?,?,?)', [batch.id, 'climate', 'CPS climate compliance ' + climate.score + '% (' + climate.status + '), ' + climate.alarms.total + ' alarms', db.now()]);
   }
   if (sets.dispatched_at) await db.query('INSERT INTO batch_events (batch_id, stage, description, occurred_at) VALUES (?,?,?,?)', [batch.id, 'dispatch', 'Dispatched to ' + sets.dispatch_destination, db.now()]);
   // Local AI: compare the stored yield predictions with the actual harvest (drift check for self-learning)
-  if (status === 'completed') await require('../lib/ai').resolveBatch(batch.id);
+  if (completing) { await require('../lib/ai').resolveBatch(batch.id); await require('../lib/harvestModel').resolve(batch.id); }
+  if (phi && phi.overridden) await audit(req, 'phi_override', 'batches', batch.id, { date: sets.harvest_date, treatments: phi.phi.map(function (t) { return t.treatment_no; }), reason: phi.overridden });
   await audit(req, 'status', 'batches', batch.id, sets); require('../cps/engine').requestTargets(); require('../lib/chain').clearGrowingCache(); 
   return { ok: true };
 });

@@ -1,0 +1,117 @@
+{
+ "name": "fertigation-ec",
+ "kind": "fertigation",
+ "algorithm": "onnx-mlp",
+ "trained_on": "synthetic root-zone mass-balance and uptake simulation (documented in analytics/fertigation.py) - not measured data",
+ "sources": {
+  "synthetic_rootzone_simulation": 24000
+ },
+ "trained_at": "2026-12-13 23:57:44",
+ "n_train": 19200,
+ "n_val": 4800,
+ "drained_share": 0.758,
+ "inputs": [
+  "supply_ec",
+  "supply_ph",
+  "vol_l_m2",
+  "prev_ec",
+  "prev_ph",
+  "rad_mol",
+  "moisture",
+  "temp"
+ ],
+ "outputs": [
+  "drain_ec",
+  "drain_ph"
+ ],
+ "input_ranges": {
+  "supply_ec": [
+   0.4,
+   4.5
+  ],
+  "supply_ph": [
+   4.5,
+   7.5
+  ],
+  "vol_l_m2": [
+   0.1,
+   4.0
+  ],
+  "prev_ec": [
+   0.8,
+   7.0
+  ],
+  "prev_ph": [
+   5.0,
+   8.0
+  ],
+  "rad_mol": [
+   0.0,
+   30.0
+  ],
+  "moisture": [
+   20.0,
+   58.0
+  ],
+  "temp": [
+   12.0,
+   34.0
+  ]
+ },
+ "architecture": "MLP 8-32-32-2 (Gemm, Relu); input standardisation folded into the first layer",
+ "simulation": {
+  "SLAB_L": 12.0,
+  "FC": 0.45,
+  "ETA": 0.7,
+  "UPTAKE_C": 0.6,
+  "T_PER_MOL": 0.12,
+  "ALK_PER_L": 0.06,
+  "PH_BUF": 0.1,
+  "PH_EQ": 6.2
+ },
+ "metrics": {
+  "val": {
+   "drain_ec": {
+    "mae": 0.0793,
+    "rmse": 0.1091,
+    "r2": 0.9948
+   },
+   "drain_ph": {
+    "mae": 0.0321,
+    "rmse": 0.0426,
+    "r2": 0.9948
+   }
+  },
+  "train": {
+   "drain_ec": {
+    "mae": 0.0771,
+    "rmse": 0.108,
+    "r2": 0.9948
+   },
+   "drain_ph": {
+    "mae": 0.0311,
+    "rmse": 0.0422,
+    "r2": 0.9949
+   }
+  },
+  "persistence_baseline_val": {
+   "drain_ec": {
+    "mae": 0.6531,
+    "rmse": 0.8609,
+    "r2": 0.6744
+   },
+   "drain_ph": {
+    "mae": 0.4458,
+    "rmse": 0.5731,
+    "r2": 0.0643
+   }
+  },
+  "ort_vs_numpy_max_abs_diff": 2.157800285118583e-06,
+  "bytes": 5957,
+  "opset": 13,
+  "epochs": 120,
+  "seconds": 10.8,
+  "input": "x [N,8] float32",
+  "output": "y [N,2] float32"
+ }
+}

@@ -36,6 +36,10 @@ mountPrivate(require('./routes/ai').router);
 mountPrivate(require('./routes/energy').router);
 mountPrivate(require('./routes/vision').router);
 mountPrivate(require('./routes/catalogs').router);
+mountPrivate(require('./routes/planning').router);
+mountPrivate(require('./routes/fertigation').router);
+mountPrivate(require('./routes/harvest').router);
+mountPrivate(require('./routes/studio').router);
 const system = require('./routes/system');
 mountPrivate(system.router);
 mountPrivate(require('./routes/resources').router);
@@ -86,6 +90,7 @@ async function main() {
   require('./lib/ai').start(); // local AI: climate roll-up and self-learning (hourly)
   require('./cps/energy').start();
 require('./lib/vision').installStarter().then(function (r) { if (r && r.version) console.log('[vision] starter model registered (synthetic, mIoU ' + r.miou + ')'); }).catch(function (e) { console.error('[vision] starter model: ' + e.message); }); // daily energy optimiser (when energy.auto_apply)
+require('./lib/harvestModel').ensure().then(function (r) { if (r && r.registered) console.log('[harvest] model v' + r.version + ' registered (model estimate, demo data)'); }).catch(function (e) { console.error('[harvest] model: ' + e.message); });
   setInterval(scheduler, 60000);
 }
 

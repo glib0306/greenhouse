@@ -186,16 +186,16 @@ Legend:
 |---|---|---|---|
 | 1 | Dashboard | ✅ | `/` — KPIs, digital twin, live environment, irrigation progress, events |
 | 2 | Greenhouse Management | ✅ | `/greenhouse`, Settings → Facilities (greenhouses, zones) |
-| 3 | Production Planning | 🟡 | Orders with plan dates and a 6-week timeline (`/production`, `/production-orders`). No annual/seasonal plan entity |
+| 3 | Production Planning | ✅ | `/planning` — annual/seasonal plans (draft → approved → active → closed) with plan lines per crop, greenhouse and zone; capacity check, then production orders generated from the lines (`production_orders.plan_line_id`); ordered / completed / harvested progress per line and plan; season timeline per greenhouse. Orders and the 6-week timeline stay on `/production`, `/production-orders` |
 | 4 | Production Daily | ✅ | `/operations` — daily work orders, execution tracking, labour hours |
 | 5 | Cultivation Process | ✅ | Growth stages per crop; batch stage events from seed to dispatch |
 | 6 | Crop Management | ✅ | `/crops` — crops, varieties, stages, climate profiles |
-| 7 | Greenhouse Map | 🟡 | Interactive 3D twin per greenhouse. Site-plan coordinates exist (`greenhouses.site_x_m`, `site_y_m`, `site_rotation_deg`), but the 2D site map page is not built yet |
-| 8 | Resource Allocation | 🟡 | Employee assignment and material issue against orders/batches. No capacity planning |
+| 7 | Greenhouse Map | ✅ | `/site-map` — to-scale 2D SVG site plan (rotated greenhouses with zones, grid, scale bar, north arrow), live layers (temperature, humidity, CO₂, alarms, crops & batches, control mode), hover values, click to the greenhouse and its 3D twin; edit mode to drag / rotate greenhouses and save `site_x_m`, `site_y_m`, `site_rotation_deg` (audited) |
+| 8 | Resource Allocation | ✅ | Employee assignment and material issue against orders/batches, and capacity planning (`/planning` → Capacity): area per greenhouse and zone per week (growing batches, open orders, unordered plan lines) and labour hours per week (scheduled tasks + estimates from recorded labour history) against available hours, with over-allocation warnings before orders are generated. Labour rates without history use stated default assumptions (editable) |
 | 9 | Irrigation Management | ✅ | `/irrigation` — plans, runs, water and nutrient consumption |
-| 10 | Fertilizer Management | 🟡 | Nutrient A/B volumes per plan, fertilizer stock in inventory. No recipe entity |
-| 11 | Pest & Disease | 🟡 | Scouting log (AI Insights → Scouting Log), climate-based risk per pest and greenhouse, and symptom detection in crop photos (Crop Vision) that proposes scouting records. No treatment or spray records yet |
-| 12 | Harvest Management | 🟡 | Batch harvest: yield, grade, dispatch (in batch traceability). No dedicated page |
+| 10 | Fertilizer Management | ✅ | `/fertigation` → Fertilizer Recipes: recipes per crop and stage (target EC/pH, tolerance, A:B ratio, stock concentration, acid) with stock-tank items from inventory materials, cost per m³; irrigation plans link a recipe and each run books the fertilizer it used against inventory |
+| 11 | Pest & Disease | ✅ | `/pests` — scouting log, climate-based risk, Crop Vision symptom detection, and treatment / spray records (chemical, biological, cultural, mechanical) with product stock booked from inventory, re-entry and pre-harvest intervals (REI/PHI board; a harvest inside a PHI is refused unless overridden with an audited reason) and efficacy from scouting before vs after |
+| 12 | Harvest Management | ✅ | `/harvest` — harvest-ready board with PHI/REI status, partial harvests per batch (kg, grade, crew, labour hours, destination) rolled up into the batch, harvest log, yield per m² and grade charts, and a yield and harvest-date forecast from a trained ONNX model (see Trained models) |
 | 13 | Quality Control | ✅ | `/quality` — inspections judged against standards; failed inspections open an NCR; CAPA |
 | 14 | Equipment Management | ✅ | `/equipment`, `/maintenance` — devices, work orders, PM plans, calibration |
 | 15 | Energy Management | ✅ | `/energy` — time-of-use tariff, energy optimiser, scenarios (see Energy, scenarios and crop models below); kWh, cost and CO₂ also in Analytics. No fuel metering |
@@ -211,7 +211,7 @@ Legend:
 | 2 | Digital Twin | ✅ | three.js scene built from the greenhouse's dimensions and zones: frame, glass, Venlo roof spans, crop rows, devices at their registered positions with live state (fans spin, roof vents open and shade screen closes by level, lights and heaters glow). Zone overlay of the current temperature, humidity, CO₂ or soil-moisture average, with "no data" zones shown as such. Top/side/3D views, roof toggle, hover and click. Falls back to a canvas renderer without WebGL |
 | 3 | Climate Control (incl. VPD) | ✅ | `/climate` — setpoints vs actual, VPD (derived), actuators, rules, history |
 | 4 | Irrigation Control | ✅ | Pumps and valves. Protections: timeout, dry-run, pressure, no-flow, leak. Irrigation map: 2D Leaflet plan and 3D three.js view of zones, pipes, tanks, pumps, valves and soil sensors with live flow; click a zone to run it |
-| 5 | Fertigation Control (EC/pH) | 🟡 | Fertigation pump interlocked to the irrigation pump. No EC/pH sensing or dosing loop |
+| 5 | Fertigation Control (EC/pH) | ✅ | `/fertigation` — supply and drain EC/pH sensors (simulated), dosing pumps A/B and acid pump interlocked to the irrigation pump, closed-loop dosing to the recipe target (model-predictive setpoint from a trained ONNX root-zone model, then feedforward + PI), protections (sensor fault → dosing stop, no flow → pause, out of tolerance → alarm), per-run log and inventory booking |
 | 6 | Lighting Control (PAR/DLI) | ✅ | PAR from lux (`control.lux_to_ppfd`), DLI accumulated per greenhouse, a DLI target and photoperiod per crop and growth stage. Grow lights follow the DLI schedule (`dli_lag`); shading closes above the crop light maximum. `/energy` → Light & CO₂ |
 | 7 | CO₂ Control | ✅ | Sensor, doser, rules |
 | 8 | Ventilation Control | ✅ | Fans, roof vents, side windows (open, close, set %) |
@@ -222,7 +222,7 @@ Legend:
 | 13 | Energy Optimization | ✅ | Optimiser picks setpoints inside the crop-stage ranges, the light window and CO₂ level for the lowest cost minus crop value, keeping temperature compliance. Preview or apply as 26 h corrections |
 | 14 | Devices & Integration | ✅ | Simulated, Modbus TCP, Modbus RTU (RS485 serial port or transparent RS485-to-Ethernet gateway), MQTT, OPC UA, HTTP push for ESP32 with per-device keys. "Test connection" button on each field device. See §9. Raw non-Modbus serial protocols are not supported |
 | 15 | Data Acquisition | ✅ | Polling, range validation, 60 s history, offline detection and recovery. Field devices are read concurrently with an 8 s deadline, so one unreachable PLC does not stall the control loop |
-| 16 | Automation Studio | 🟡 | Threshold rules with hysteresis and priority; irrigation schedules. No visual editor; Node-RED not installed |
+| 16 | Automation Studio | ✅ | `/automation` — visual rule editor: sensor → condition → actuator nodes on a canvas, drag to connect, inspector, live validation (conflicts, missing hysteresis, unknown metrics), priority ordering, and a dry run against live or what-if values with the engine's own decision code (no command sent). Saves ordinary automation rules, so the live engine runs them unchanged. Rules have no time-of-day window (the engine has none); irrigation schedules stay on `/irrigation` |
 | 17 | Scenarios | ✅ | `/energy` → Scenarios: outdoor weather shifts, target shifts and disabled actuators simulated against a baseline with the engine's own rules. Results are model output |
 | 18 | Alarms & Events | ✅ | `/alarms` — rules, acknowledge/clear, history, event log, live push |
 | 19 | Reports | ✅ | Environmental and equipment reports |
@@ -332,13 +332,25 @@ API: `GET /energy/overview`, `POST /energy/optimise`, `DELETE /energy/correction
 
 API: `GET /vision/overview`, `GET/POST /vision/images`, `GET/DELETE /vision/images/:id`, `POST /vision/images/:id/analyse`, `PUT /vision/images/:id/label`, `POST /vision/images/:id/scouting`, `POST /vision/synthesize`, `POST /vision/train`.
 
+### Trained models (ONNX)
+
+Three models ship as ONNX files in `analytics/models/`, each with a JSON card saying what it was trained on and its held-out metrics. They are trained offline in Python (`analytics/*.py`, NumPy, hand-written ONNX export checked against ONNX Runtime), run inside the API with onnxruntime-node (desktop build included, no Python needed), and are registered in the model registry (AI Insights → Models; a changed file becomes a new active version). None is trained on field measurements - outputs are labelled model estimates.
+
+| Model | File | Trained on | Held-out result | Used by |
+|---|---|---|---|---|
+| Leaf-symptom segmentation (CNN) | `leafseg-starter.onnx` | synthetic leaf images | mIoU 0.668 | Crop Vision |
+| Harvest yield & date (MLP 24-32-16-2) | `harvest-yield.onnx` | 1,920 batches simulated with the calibrated LUE crop model + 212 demo-database harvests | yield R² 0.93 (MAE 0.68 kg/m²), days R² 0.95 (MAE 5.8 d) | Harvest → Forecast, harvest-ready board |
+| Root-zone EC/pH response (MLP) | `fertigation-ec.onnx` | synthetic root-zone mass-balance simulation (24,000 runs) | drain EC MAE 0.079 mS/cm, drain pH MAE 0.032 (R² 0.995) | Fertigation dosing setpoint |
+
+Retrain: `node backend/scripts/harvest-sim.js --out X.csv && python analytics/harvest.py train --csv X.csv`; `python analytics/fertigation.py train` (see the script headers), or Fertigation → Root-zone Model → Retrain (replaces the active model only if it is no worse). Demo data for planning, recipes, treatments, harvests and the site layout: `npm run db:seed-modules` (idempotent; part of `npm run db:seed`).
+
 ### Appearance
 
 Settings → Appearance, or the palette button in the top bar: eight colour themes (Ocean, Forest, Lagoon, Violet, Harvest, Ruby, Graphite, Sakura), each with a dark and a light variant; dark, light or follow the system; side navigation left, right, icons only or hidden behind a menu button; module bar with icons, labels or both; compact, comfortable or spacious density; full, wide or centred content; sharp, rounded or extra-round corners; four text sizes. Choices apply at once and are kept on the computer (`localStorage`); dark/light is also saved to the user account.
 
 ### Recommended technologies
 
-The libraries are installed and verified (§1). The device-integration libraries, three and leaflet are used by the code; the ⛔/🟡 rows above still apply to the rest.
+The libraries are installed and verified (§1). The device-integration libraries, three, leaflet and onnxruntime are used by the code.
 
 | Recommended | Library | Used by the code yet? |
 |---|---|---|
@@ -349,9 +361,9 @@ The libraries are installed and verified (§1). The device-integration libraries
 | SQLite / InfluxDB | better-sqlite3 7.6.2, influxdb-client 1.33.2 | No — InfluxDB also needs its server |
 | Three.js / R3F | three 0.152.2, @react-three/fiber 8.13.7 | three: yes (digital twin, irrigation 3D view, 3D crop growth; plain three.js for explicit lifecycles). R3F: not used |
 | Leaflet map | leaflet 1.9.4, react-leaflet 4.2.1 | leaflet: yes (dashboard site map, irrigation plan), with `CRS.Simple` in metres so no map tiles or internet are needed. react-leaflet: not used |
-| OpenCV / ONNX | opencv 4.8.1, onnxruntime (Node 1.14.0, Python 1.14.1) | Yes — Crop Vision segmentation (`analytics/vision.py`, `backend/src/lib/vision.js`) |
+| OpenCV / ONNX | opencv 4.8.1, onnxruntime (Node 1.14.0, Python 1.14.1) | Yes — the three trained models in `analytics/models/` (Crop Vision segmentation, harvest forecast, fertigation root-zone model) |
 | NumPy / SciPy | numpy 1.21.6, scipy 1.7.3 | NumPy: yes (vision training). SciPy: no (forecast uses stdlib) |
-| Node-RED | node-red 2.2.3 | No |
+| Node-RED | node-red 2.2.3 | No — the built-in Automation Studio is the visual rule editor |
 | Modbus RTU / RS485 | modbus-serial 8.0.11 (uses serialport 10.5.0) | Yes — `modbusRtuAdapter.js`. Modbus TCP stays on raw sockets in `adapters.js` |
 | OPC UA | node-opcua 2.60.0 | Yes — `opcuaAdapter.js` (client) |
 

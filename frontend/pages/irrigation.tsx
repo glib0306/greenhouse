@@ -3,7 +3,7 @@ import { Plus, Pencil, Droplets, Timer, RotateCw, FlaskConical, LayoutGrid, Perc
 import { useApp } from '../lib/app';
 import { api, useApi, useLive } from '../lib/api';
 import { num, time, fmtUnit, addDays, today } from '../lib/format';
-import { Panel, Kpi, Async, Pill, Btn, Table, Toggle, Src, Bar, DemoBanner, Confirm } from '../components/ui';
+import { Panel, Kpi, Async, Pill, Btn, Table, Toggle, Src, Bar, DemoBanner, Confirm, Select } from '../components/ui';
 import { BarChart } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { useGreenhouses, GhSelect, EnvVal } from '../components/common';
@@ -23,6 +23,9 @@ export default function Irrigation() {
     { name: 'duration_min', label: L('Duration (min, ≤240)', '时长（分钟，≤240）'), type: 'number', required: true }, { name: 'flow_l_per_min', label: L('Flow (L/min)', '流量 (L/min)'), type: 'number' },
     { name: 'nutrient_a_l', label: L('Nutrient A (L)', '营养液A (L)'), type: 'number' }, { name: 'nutrient_b_l', label: L('Nutrient B (L)', '营养液B (L)'), type: 'number' }, { name: 'enabled', label: L('Enabled', '启用'), type: 'bool' }
   ];
+  // Fertilizer recipe of a plan (fertigation page): runs of a linked plan are dosed to the recipe's EC/pH
+  const recipes = useApi<any>('/fertigation/recipes?status=active');
+  const linkRecipe = async (p: any, id: string) => { try { await api('/fertigation/plans/' + p.id + '/recipe', { method: 'PUT', body: { recipe_id: id ? Number(id) : null } }); q.reload(true); } catch (e) { toast((e as Error).message, 'error'); } };
   const togglePlan = async (p: any) => { try { await api('/irrigation-plans/' + p.id, { method: 'PUT', body: { enabled: p.enabled ? 0 : 1 } }); q.reload(true); } catch (e) { toast((e as Error).message, 'error'); } };
   const runStatus = (p: any) => p.run_status || (p.enabled ? 'scheduled' : 'inactive');
   return (
@@ -51,7 +54,8 @@ export default function Irrigation() {
                 { key: 'start_time', label: L('Start', '开始'), render: (r: any) => <b>{String(r.start_time).slice(0, 5)}</b> }, { key: 'zone_code', label: L('Zone', '区域') }, { key: 'crop_label', label: L('Crop', '作物') },
                 { key: 'duration_min', label: L('Duration', '时长'), num: true, render: (r: any) => r.duration_min + ' ' + L('min', '分钟') },
                 { key: 'flow', label: L('Flow', '流量'), num: true, render: (r: any) => fmtUnit(r.flow_l_per_min, 'L/min', units, 1) },
-                { key: 'nut', label: 'A / B (L)', num: true, render: (r: any) => num(r.nutrient_a_l, 1) + ' / ' + num(r.nutrient_b_l, 1) },
+                { key: 'nut', label: 'A / B (L)', num: true, render: (r: any) => r.recipe_id ? <span className="dim" title={L('Dosed to the recipe EC; consumption booked per run', '按配方 EC 加药；每次灌溉记账')}>{L('by recipe', '按配方')}</span> : num(r.nutrient_a_l, 1) + ' / ' + num(r.nutrient_b_l, 1) },
+                { key: 'recipe', label: L('Recipe', '配方'), render: (r: any) => w && recipes.data ? <Select ariaLabel={L('Recipe', '配方')} value={r.recipe_id || ''} onChange={(id) => linkRecipe(r, id)} options={[{ value: '', label: L('none', '无') }].concat(recipes.data.rows.map((x: any) => ({ value: x.id, label: x.code })))} /> : <span>{r.recipe_id && recipes.data ? (recipes.data.rows.filter((x: any) => x.id === r.recipe_id)[0] || { code: '#' + r.recipe_id }).code : '—'}</span> },
                 { key: 'water_l', label: L('Water', '水量'), num: true, render: (r: any) => r.water_l === null || r.water_l === undefined ? '—' : fmtUnit(r.water_l, 'L', units, 0) },
                 { key: 'status', label: L('Today', '今日'), render: (r: any) => <span title={r.abort_reason || ''}><Pill status={runStatus(r)} /></span> },
                 { key: 'decision', label: L('Decision', '决策'), render: (r: any) => r.decision ? <span className="dim" style={{ whiteSpace: 'normal', fontSize: 12.5 }}>{r.decision}</span> : <span className="muted">—</span> },

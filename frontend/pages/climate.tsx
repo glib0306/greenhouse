@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import Link from 'next/link';
 import { Plus, Pencil, Thermometer, Droplets, Wind, Sun, Gauge, ShieldAlert } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { api, useApi, useLive } from '../lib/api';
@@ -87,7 +88,7 @@ export default function Climate() {
               </> : <Empty>{L('No climate profile assigned', '未分配气候方案')}</Empty>}
             </Panel>
           </div>
-          <Panel title={L('Automation Rules', '自动控制规则')} style={{ marginTop: 14 }} right={w && <Btn size="sm" icon={<Plus size={14} />} onClick={() => setForm({ greenhouse_id: gid, operator: '>', command: 'on', hysteresis: 1, priority: 10, enabled: 1 })}>{L('Add Rule', '新增规则')}</Btn>}>
+          <Panel title={L('Automation Rules', '自动控制规则')} style={{ marginTop: 14 }} right={<span className="row"><Link href="/automation">{L('Open in Automation Studio', '在自动化工作室中打开')}</Link>{w && <Btn size="sm" icon={<Plus size={14} />} onClick={() => setForm({ greenhouse_id: gid, operator: '>', command: 'on', hysteresis: 1, priority: 10, enabled: 1 })}>{L('Add Rule', '新增规则')}</Btn>}</span>}>
             <Table rows={c.rules} columns={[
               { key: 'name', label: L('Rule', '规则'), render: (r: any) => <b>{r.name}</b> },
               { key: 'cond', label: L('Condition', '条件'), render: (r: any) => (lang === 'zh' ? (METRIC[r.metric] || { zh: r.metric }).zh : (METRIC[r.metric] || { en: r.metric }).en) + ' ' + r.operator + ' ' + (r.track_target && eff[r.id] !== undefined ? num(eff[r.id], 1) : num(r.threshold, 1)) + ' (±' + num(r.hysteresis, 1) + ')' },

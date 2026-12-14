@@ -19,7 +19,9 @@ const control = require('./control');
 const cache = require('../lib/cache');
 const { createAdapters } = require('./adapters');
 
-const ACTUATOR_SUBTYPES = ['ventilation_fan', 'circulation_fan', 'heater', 'cooling_pad', 'roof_vent', 'side_window', 'shade_curtain', 'grow_light', 'dehumidifier', 'co2_doser', 'irrigation_pump', 'fertigation_pump', 'valve'];
+const ACTUATOR_SUBTYPES = ['ventilation_fan', 'circulation_fan', 'heater', 'cooling_pad', 'roof_vent', 'side_window', 'shade_curtain', 'grow_light', 'dehumidifier', 'co2_doser', 'irrigation_pump', 'fertigation_pump', 'valve', 'dosing_pump_a', 'dosing_pump_b', 'acid_pump'];
+// Fertigation dosing pumps (stock A, stock B, acid): set 0-100 % by the EC/pH controller (cps/fertigation.js)
+const DOSING_SUBTYPES = ['dosing_pump_a', 'dosing_pump_b', 'acid_pump'];
 const HISTORY_EVERY_MS = 60000;
 const FAILS_BEFORE_OFFLINE = 3;
 
@@ -43,6 +45,8 @@ const state = {
   inflight: {},       // deviceId -> true while a field read is outstanding
   tickMs: null, tickQueries: null
 };
+/** Extension points: tick(dtSec) after irrigation supervision each tick; runStopped(run, status) after a run ended (fertigation controller). */
+const hooks = { tick: [], runStopped: [] };
 const sims = state.sims;
 const adapters = createAdapters(function (ghId) { return sims[ghId]; });
 
@@ -326,7 +330,7 @@ async function issueCommand(o) {
   if (ACTUATOR_SUBTYPES.indexOf(d.subtype) < 0) await reject('Device is not a controllable actuator');
   if (d.status !== 'online') await reject('Device is ' + d.status + '; command not sent');
   const gh = state.greenhouses[d.greenhouse_id];
-  if (o.origin === 'manual' && gh && gh.control_mode === 'auto' && ['irrigation_pump', 'fertigation_pump', 'valve'].indexOf(d.subtype) < 0) await reject('Greenhouse is in Automatic mode - switch to Manual or Maintenance mode for manual control');
+  if (o.origin === 'manual' && gh && gh.control_mode === 'auto' && ['irrigation_pump', 'fertigation_pump', 'valve'].concat(DOSING_SUBTYPES).indexOf(d.subtype) < 0) await reject('Greenhouse is in Automatic mode - switch to Manual or Maintenance mode for manual control');
   if (o.origin === 'auto' && gh && gh.control_mode !== 'auto') await reject('Automatic control suspended (mode: ' + gh.control_mode + ')');
   const turningOn = o.command === 'on' || o.command === 'open' || (o.command === 'set' && Number(o.value) > 0);
   if (o.command === 'set' && (!isFinite(Number(o.value)) || Number(o.value) < 0 || Number(o.value) > 100)) await reject('Set value must be 0-100');
@@ -339,6 +343,7 @@ async function issueCommand(o) {
       if (!tank) await reject('Interlock: no valid water-tank level reading - pump blocked (dry-run protection)');
       if (tank.value < 10) await reject('Interlock: water tank below 10% - pump blocked (dry-run protection)');
     }
+    if (DOSING_SUBTYPES.indexOf(d.subtype) >= 0 && !devicesOf(d.greenhouse_id, 'irrigation_pump').some(function (x) { return levelOf(x.state) > 0; })) await reject('Interlock: irrigation pump must be running before dosing');
     if (d.subtype === 'fertigation_pump' && !devicesOf(d.greenhouse_id, 'irrigation_pump').some(function (x) { return levelOf(x.state) > 0; })) await reject('Interlock: irrigation pump must be running before fertigation');
   }
   const newState = o.command === 'set' ? String(Number(o.value)) : (o.command === 'open' ? 'open' : o.command === 'close' ? 'closed' : o.command);
@@ -355,8 +360,9 @@ async function issueCommand(o) {
   await db.query("UPDATE device_commands SET status='acknowledged', completed_at=? WHERE id=?", [db.now(), ins.insertId]);
   await db.query('UPDATE devices SET state=? WHERE id=?', [newState, d.id]);
   if (state.devices[d.id]) state.devices[d.id].state = newState;
-  sse.publish('device', { id: d.id, state: newState });
-  if (o.origin !== 'auto') await logEvent(d.greenhouse_id, d.id, 'control', 'info', d.code + ' ' + o.command + (o.value ? ' ' + o.value : '') + ' (' + o.origin + ')', d.code + ' ' + o.command + (o.value ? ' ' + o.value : '') + '（' + o.origin + '）');
+  if (o.origin !== 'loop') sse.publish('device', { id: d.id, state: newState }); // loop setpoints reach clients with the tick
+  // origin 'loop': continuous setpoint of a closed loop (fertigation dosing) - recorded in device_commands, no event per change
+  if (o.origin !== 'auto' && o.origin !== 'loop') await logEvent(d.greenhouse_id, d.id, 'control', 'info', d.code + ' ' + o.command + (o.value ? ' ' + o.value : '') + ' (' + o.origin + ')', d.code + ' ' + o.command + (o.value ? ' ' + o.value : '') + '（' + o.origin + '）');
   return ins.insertId;
 }
 
@@ -407,6 +413,7 @@ async function stopRun(run, status, reason) {
   for (const v of devicesOf(run.greenhouse_id, 'valve', run.zone_id)) if (levelOf(v.state) > 0) await issueCommand({ deviceId: v.id, command: 'close', origin: status === 'aborted' ? 'safety' : 'schedule', reason: 'Run #' + run.id + ' ' + status }).catch(function () {});
   if (!others.length) {
     for (const f of devicesOf(run.greenhouse_id, 'fertigation_pump')) if (levelOf(f.state) > 0) await issueCommand({ deviceId: f.id, command: 'off', origin: 'safety', reason: 'Run #' + run.id + ' ' + status }).catch(function () {});
+    for (const st of DOSING_SUBTYPES) for (const f of devicesOf(run.greenhouse_id, st)) if (levelOf(f.state) > 0) await issueCommand({ deviceId: f.id, command: 'set', value: 0, origin: 'safety', reason: 'Run #' + run.id + ' ' + status }).catch(function () {});
     for (const p of devicesOf(run.greenhouse_id, 'irrigation_pump')) if (levelOf(p.state) > 0) await issueCommand({ deviceId: p.id, command: 'off', origin: 'safety', reason: 'Run #' + run.id + ' ' + status }).catch(function () {});
   }
   const water = Math.round((state.runWater[run.id] || 0) * 10) / 10;
@@ -418,6 +425,7 @@ async function stopRun(run, status, reason) {
     await raiseAlarm('irrigation:' + run.id, { greenhouse_id: run.greenhouse_id, level: 'major', message_en: (gh ? gh.code : '') + ': irrigation run aborted - ' + reason, message_zh: (gh ? gh.code : '') + '：灌溉中止 - ' + reason });
   } else await logEvent(run.greenhouse_id, null, 'irrigation', 'success', (gh ? gh.code : '') + ': irrigation cycle completed (' + water + ' L)', (gh ? gh.code : '') + '：灌溉完成（' + water + ' L）');
   sse.publish('irrigation', { id: run.id, status: status });
+  for (const h of hooks.runStopped) { try { await h(run, status, water); } catch (e) { console.error('[cps] run hook:', e.message); } }
 }
 
 /**
@@ -498,7 +506,7 @@ async function irrigationTick(dtSec) {
 async function emergencyStop(ghId, userId) {
   const runs = await db.query("SELECT r.*, p.nutrient_a_l AS plan_a, p.nutrient_b_l AS plan_b FROM irrigation_runs r LEFT JOIN irrigation_plans p ON p.id=r.plan_id WHERE r.greenhouse_id=? AND r.status='running'", [ghId]);
   for (const r of runs) await stopRun(r, 'aborted', 'Emergency stop by operator');
-  for (const st of ['fertigation_pump', 'irrigation_pump', 'valve']) for (const d of devicesOf(ghId, st)) if (d.status === 'online' && levelOf(d.state) > 0) await issueCommand({ deviceId: d.id, command: st === 'valve' ? 'close' : 'off', origin: 'safety', userId: userId, reason: 'Emergency stop' }).catch(function () {});
+  for (const st of DOSING_SUBTYPES.concat(['fertigation_pump', 'irrigation_pump', 'valve'])) for (const d of devicesOf(ghId, st)) if (d.status === 'online' && levelOf(d.state) > 0) await issueCommand({ deviceId: d.id, command: st === 'valve' ? 'close' : DOSING_SUBTYPES.indexOf(st) >= 0 ? 'set' : 'off', value: DOSING_SUBTYPES.indexOf(st) >= 0 ? 0 : undefined, origin: 'safety', userId: userId, reason: 'Emergency stop' }).catch(function () {});
   await logEvent(ghId, null, 'safety', 'warning', 'Irrigation emergency stop executed', '灌溉紧急停止已执行');
 }
 
@@ -545,6 +553,7 @@ async function tick() {
     if (nowMs - state.lastTargets >= 300000) { try { await refreshTargets(); } catch (e) { console.error('[cps] targets:', e.message); state.lastTargets = nowMs; } }
     await runAutomation();
     await irrigationTick(dt);
+    for (const h of hooks.tick) { try { await h(dt); } catch (e) { console.error('[cps] tick hook:', e.message); } }
     if (nowMs - state.lastMinute >= 60000) { const span = state.lastMinute ? (nowMs - state.lastMinute) / 1000 : 60; state.lastMinute = nowMs; await accountResources(span); }
     await updateGreenhouseStatus();
     state.lastTick = db.now(); state.tickCount++; state.tickMs = Date.now() - nowMs;
@@ -585,5 +594,6 @@ async function start() {
 
 module.exports = { warmUp: warmUp,
   start: start, tick: tick, state: state, issueCommand: issueCommand, emergencyStop: emergencyStop, acceptReadings: acceptReadings,
-  startRun: startRun, stopRun: stopRun, adapters: adapters, levelOf: levelOf, loadSettings: loadSettings, refreshTargets: refreshTargets, requestTargets: requestTargets, irrigationDecision: irrigationDecision, invalidateRanges: invalidateRanges, loadRanges: loadRanges, logEvent: logEvent, ACTUATOR_SUBTYPES: ACTUATOR_SUBTYPES
+  startRun: startRun, stopRun: stopRun, adapters: adapters, levelOf: levelOf, loadSettings: loadSettings, refreshTargets: refreshTargets, requestTargets: requestTargets, irrigationDecision: irrigationDecision, invalidateRanges: invalidateRanges, loadRanges: loadRanges, logEvent: logEvent, ACTUATOR_SUBTYPES: ACTUATOR_SUBTYPES,
+  hooks: hooks, DOSING_SUBTYPES: DOSING_SUBTYPES, raiseAlarm: raiseAlarm, clearAlarm: clearAlarm, devicesOf: devicesOf
 };

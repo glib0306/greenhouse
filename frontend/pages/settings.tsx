@@ -197,7 +197,7 @@ export default function Settings() {
     try { const r = await api('/backups/restore', { method: 'POST', body: { file_name: restore.file_name, confirm: confirmText } }); toast(L('Restored ', '已恢复 ') + r.restored + L('. Safety backup: ', '。安全备份：') + r.safety_backup, 'success'); setRestore(null); setConfirmText(''); backups.reload(); }
     catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
   };
-  const tabs = [{ key: 'general', label: L('General', '常规') }, { key: 'appearance', label: L('Appearance', '外观') }, { key: 'face', label: L('Sign-in & Recovery', '登录与恢复') }, { key: 'facility', label: L('Facilities', '设施') }, { key: 'costs', label: L('Costs & Budgets', '成本与预算') }, { key: 'catalogs', label: L('Catalogues', '目录') }, { key: 'simulation', label: L('Simulation', '仿真') }]
+  const tabs = [{ key: 'general', label: L('General', '常规') }, { key: 'appearance', label: L('Appearance', '外观') }, { key: 'face', label: L('Sign-in & Recovery', '登录与恢复') }, { key: 'facility', label: L('Facilities', '设施') }, { key: 'costs', label: L('Costs & Budgets', '成本与预算') }, { key: 'energy', label: L('Light, Energy & Vision', '光照、能源与视觉') }, { key: 'catalogs', label: L('Catalogues', '目录') }, { key: 'simulation', label: L('Simulation', '仿真') }]
     .concat(can('users:read') ? [{ key: 'users', label: L('Users & Roles', '用户与角色') }] : [])
     .concat(can('system:backup') ? [{ key: 'backup', label: L('Backup & Restore', '备份与恢复') }] : [])
     .concat([{ key: 'system', label: L('System Info', '系统信息') }, { key: 'audit', label: L('Audit Log', '审计日志') }]);
@@ -278,6 +278,25 @@ export default function Settings() {
         { k: 'erp.auto_purchase_drafts', label: L('Draft purchase orders for production shortfalls hourly', '每小时为生产缺料生成采购草稿'), type: 'bool', hint: L('Drafts are never sent automatically; review them in Purchasing.', '草稿不会自动发送，请在采购中审核。') }
       ]} /></Panel>}</Async>}
       {tab === 'costs' && <Async q={st}>{(s) => <SensorRanges all={s} onSaved={() => st.reload(true)} />}</Async>}
+      {tab === 'energy' && <Async q={st}>{(s) => <Panel title={L('Light & CO₂ Control', '补光与 CO₂ 控制')}><p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Used by the automation rules, the climate targets and the scenario / energy simulations. A crop’s own stage targets take precedence where they set a value.', '用于自动化规则、环境目标以及情景/能源仿真。作物生长阶段目标有设定时优先。')}</p><SettingsForm all={s} onSaved={() => st.reload(true)} keys={[
+        { k: 'control.lights_start', label: L('Lights-on hour (0–23)', '补光开始时刻 (0–23)'), type: 'number', hint: L('Start of the photoperiod. The energy optimiser may move it to the cheapest window. Default 6.', '光周期开始时刻。能源优化可将其移至最便宜时段。默认 6。') },
+        { k: 'control.photoperiod_h', label: L('Default photoperiod (h, 1–24)', '默认光周期（小时，1–24）'), type: 'number', hint: L('Used when the growth stage sets none. Default 16.', '生长阶段未设定时使用。默认 16。') },
+        { k: 'control.lux_to_ppfd', label: L('Lux → PPFD factor (µmol/m²/s per lux)', '照度 → PPFD 系数（µmol/m²/s 每 lux）'), type: 'number', hint: L('Converts light-sensor lux to PAR for the DLI. 0.0185 suits sunlight; LED and HPS lamps differ (0.005–0.05).', '将光照传感器 lux 换算为 PAR 以计算 DLI。0.0185 适用于日光；LED 与高压钠灯不同（0.005–0.05）。') },
+        { k: 'control.co2_min_lux', label: L('CO₂ dosing needs at least (lux)', 'CO₂ 施肥最低照度 (lux)'), type: 'number', hint: L('No dosing below this light level, because the crop takes up little CO₂. Default 5000.', '低于此照度不施 CO₂，因作物吸收很少。默认 5000。') },
+        { k: 'control.co2_vent_inhibit', label: L('Stop CO₂ dosing above vent opening (0–1)', '通风开度超过此值停止施 CO₂ (0–1)'), type: 'number', hint: L('Fraction of full vent / fan output; above it the gas would leave the house. Default 0.25.', '占通风/风机满开度的比例；超过时 CO₂ 会散失。默认 0.25。') }
+      ]} /></Panel>}</Async>}
+      {tab === 'energy' && <Async q={st}>{(s) => <Panel title={L('Energy Optimiser', '能源优化')} style={{ marginTop: 16 }}><p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Prices and values used by the Energy page and the daily optimiser. Results are model estimates from the greenhouse simulation, not measurements.', '能源页面与每日优化使用的价格与价值。结果为温室仿真模型估算，非实测。')}</p><SettingsForm all={s} onSaved={() => st.reload(true)} keys={[
+        { k: 'energy.auto_apply', label: L('Run the optimiser daily and apply the result', '每日运行优化并应用结果'), type: 'bool', hint: L('Only greenhouses in automatic mode with a crop growing. Applied corrections expire after 26 h.', '仅限自动模式且有在种作物的温室。应用的修正 26 小时后失效。') },
+        { k: 'energy.optimise_hour', label: L('Daily run hour (0–23)', '每日运行时刻 (0–23)'), type: 'number', hint: L('Default 22, so the plan covers the next day.', '默认 22，计划覆盖次日。') },
+        { k: 'energy.max_dli_cut_pct', label: L('Largest allowed DLI cut (%, 0–50)', '允许的最大 DLI 削减（%，0–50）'), type: 'number', hint: L('How far the optimiser may lower the daily light target to save lighting energy. 0 keeps the full DLI. Default 15.', '优化可降低每日光照目标以节省补光能耗的上限。0 为保持完整 DLI。默认 15。') },
+        { k: 'energy.co2_price_kg', label: L('CO₂ gas price (CNY/kg)', 'CO₂ 气价（元/kg）'), type: 'number' },
+        { k: 'energy.co2_kg_h', label: L('CO₂ dosing rate (kg/h per greenhouse)', 'CO₂ 施放速率（kg/h 每温室）'), type: 'number' },
+        { k: 'energy.produce_value_kg', label: L('Produce value (CNY/kg fresh weight)', '产品价值（元/kg 鲜重）'), type: 'number', hint: L('Values the extra growth from heat, light and CO₂ in the crop model.', '用于在作物模型中评估加温、补光与 CO₂ 带来的增产价值。') },
+        { k: 'energy.tariff', label: L('Time-of-use electricity tariff (JSON)', '分时电价 (JSON)'), type: 'json', hint: L('A list of hour bands covering 0–24 h, e.g. [{"from":0,"to":7,"price":0.35},{"from":7,"to":24,"price":0.7}]. Prices in CNY/kWh.', '覆盖 0–24 小时的时段列表，例如 [{"from":0,"to":7,"price":0.35},{"from":7,"to":24,"price":0.7}]。价格单位 元/kWh。') }
+      ]} /></Panel>}</Async>}
+      {tab === 'energy' && <Async q={st}>{(s) => <Panel title={L('Crop Vision', '作物视觉')} style={{ marginTop: 16 }}><SettingsForm all={s} onSaved={() => st.reload(true)} keys={[
+        { k: 'vision.alert_pct', label: L('Symptom alert from (% of leaf area, 0–100)', '症状告警阈值（叶面积 %，0–100）'), type: 'number', hint: L('An analysed image at or above this share of symptomatic leaf area is flagged and proposes a scouting record. Default 3.', '分析后症状叶面积占比达到此值的图像会被标记，并建议创建巡查记录。默认 3。') }
+      ]} /></Panel>}</Async>}
       {tab === 'appearance' && <Panel title={L('Appearance: Colour Theme and Layout', '外观：配色与布局')} style={{ maxWidth: 980 }}><AppearanceControls /></Panel>}
       {tab === 'catalogs' && <><ValueLists /><div style={{ marginTop: 16 }}><PestCatalog /></div></>}
       {tab === 'simulation' && <Async q={st}>{(s) => <Panel title={L('Simulator', '仿真器')}>

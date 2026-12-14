@@ -555,6 +555,8 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
   await require('./seed-ai')({ ins: ins, bulk: bulk, rand: rand });
   // ---------- Crop model, scenarios, optimiser previews, crop vision: DEMO data (see seed-models.js) ----------
   await require('./seed-models')();
+  // ---------- Planning, fertigation, pest treatments & harvests, site map: DEMO data (see seed-modules.js) ----------
+  console.log('[seed] modules (DEMO): ' + JSON.stringify(await require('./seed-modules')()));
   await db.query("INSERT INTO events (category, severity, message_en, message_zh) VALUES ('system', 'success', 'System initialised with demo dataset', '系统已使用演示数据初始化')");
 
   console.log('\n[seed] done. Users (all with password "' + DEFAULT_PW + '", change on first login):');
