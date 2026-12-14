@@ -66,7 +66,7 @@ Every library below was checked under Node 12.22.12 or Python 3.7.9:
 | @react-three/fiber | 8.13.7 | React renderer for three.js | Next 12 compile + typecheck |
 | leaflet / react-leaflet | 1.9.4 / 4.2.1 | 2D greenhouse map (local images, no tile servers) | Next 12 compile + typecheck |
 
-Python libraries live in **`analytics/pylib`**, installed with `pip --target`; the system Python is untouched. Scripts put that folder at the front of `sys.path`.
+Python libraries live in **`server/analytics/pylib`**, installed with `pip --target`; the system Python is untouched. Scripts put that folder at the front of `sys.path`.
 
 | Library | Version | Verified by |
 |---|---|---|
@@ -87,10 +87,10 @@ Before the additions above, the project used its own small implementations built
 
 | Usual package | Used instead | File |
 |---|---|---|
-| express | Minimal router and JSON body handling | `backend/src/lib/http.js` |
-| mysql2 | MySQL text-protocol client and pool (`mysql_native_password`) | `backend/src/lib/mysql.js` |
-| jsonwebtoken / bcrypt | HS256 tokens and scrypt password hashing (`crypto`) | `backend/src/lib/auth.js` |
-| ws / socket.io | Server-Sent Events | `backend/src/lib/sse.js` |
+| express | Minimal router and JSON body handling | `server/src/lib/http.js` |
+| mysql2 | MySQL text-protocol client and pool (`mysql_native_password`) | `server/src/lib/mysql.js` |
+| jsonwebtoken / bcrypt | HS256 tokens and scrypt password hashing (`crypto`) | `server/src/lib/auth.js` |
+| ws / socket.io | Server-Sent Events | `server/src/lib/sse.js` |
 
 Packages used from the shared folder:
 
@@ -112,7 +112,7 @@ C:\xampp\mysql\bin\mysqld.exe --no-defaults --datadir="%CD%\.dbdata\data" --port
 Connection settings live in `.env` (documented in `.env.example`): `GHN_DB_HOST`, `GHN_DB_PORT`, `GHN_DB_USER`, `GHN_DB_PASSWORD`, `GHN_DB_NAME`, and `GHN_MYSQL_BIN` (used by backup and restore).
 
 ```bat
-npm run db:init     :: create database and schema (database/schema.sql, 78 tables)
+npm run db:init     :: create database and schema (server/database/schema.sql, 78 tables)
 npm run db:seed     :: demo data: 4 greenhouses, 60 days of simulated readings, 2 years of simulated AI training history
 npm run db:reset    :: drop + init + seed
 ```
@@ -120,7 +120,7 @@ npm run db:reset    :: drop + init + seed
 ## 3. Run
 
 ```bat
-npm run dev         :: API on :4000 and UI on :3100 together (scripts/dev.js)
+npm run dev         :: API on :4000 and UI on :3100 together (server/tools/dev.js)
 npm run backend     :: API only
 npm run frontend    :: UI only (next dev)
 npm run build       :: production build of the UI, then:  npm start
@@ -258,7 +258,7 @@ The ISO 9001 Compliance page has been removed from the interface. The backend pa
 
 ### Local AI: yield, pest and disease risk, crop growth
 
-`/ai` (sidebar: AI Insights; needs `ai:read`). Everything runs inside the API in plain JavaScript (`backend/src/lib/ml.js`, `backend/src/lib/ai.js`), so it works offline in the desktop app with no Python or GPU. Models and predictions are stored in the database (`ml_models`, `ml_predictions`).
+`/ai` (sidebar: AI Insights; needs `ai:read`). Everything runs inside the API in plain JavaScript (`server/src/lib/ml.js`, `server/src/lib/ai.js`), so it works offline in the desktop app with no Python or GPU. Models and predictions are stored in the database (`ml_models`, `ml_predictions`).
 
 | Part | How it works |
 |---|---|
@@ -273,18 +273,18 @@ The ISO 9001 Compliance page has been removed from the interface. The backend pa
 
 API: `GET /ai/overview`, `/ai/yield`, `/ai/models?kind=yield|pest`, `/ai/pest-risk`, `/ai/growth`, `/ai/site`, `/scouting/catalog`, `/scouting-records`; `POST /ai/yield/train`, `/ai/pests/train`, `/ai/models/:id/activate`, `/ai/self-study`, `/scouting/rounds`. Permissions: `ai` and `scouting` (read / write / *).
 
-**Demo data.** `npm run db:seed` adds two years of simulated climate, batches, harvests and weekly scouting (`backend/scripts/seed-ai.js`, which documents the rules that generate them) and trains the first models on them. Those models are marked DEMO; they only show that the pipeline works. On a real site, delete them or let self-learning replace them once real harvests and scouting rounds are recorded. An existing database gets the new tables when the API starts. They stay empty until enough real data exists: the yield model needs at least 20 harvested batches.
+**Demo data.** `npm run db:seed` adds two years of simulated climate, batches, harvests and weekly scouting (`server/scripts/seed-ai.js`, which documents the rules that generate them) and trains the first models on them. Those models are marked DEMO; they only show that the pipeline works. On a real site, delete them or let self-learning replace them once real harvests and scouting rounds are recorded. An existing database gets the new tables when the API starts. They stay empty until enough real data exists: the yield model needs at least 20 harvested batches.
 
 ### Database-held catalogues
 
-Business values that an operator may need to change are stored in the database and edited in the UI. The code holds only first-install defaults (`backend/src/catalogs.js`). Every migration writes them where nothing is stored yet, and never overwrites an edit.
+Business values that an operator may need to change are stored in the database and edited in the UI. The code holds only first-install defaults (`server/src/catalogs.js`). Every migration writes them where nothing is stored yet, and never overwrites an edit.
 
 | Catalogue | Stored in | Edited in | Used by |
 |---|---|---|---|
 | Pests and diseases: host crop categories, rule weights, advice (EN/ZH) | `pests` | Settings → Catalogues | Scouting rounds, pest risk, pest model training. An entry used in the scouting log can be deactivated but not deleted. |
 | Crop categories, expense categories | `lookups` (lists `crop_category`, `expense_category`) | Settings → Catalogues | Crop and expense forms, filters and labels. A value in use can be renamed or deactivated, not deleted. |
 | Plant form and growing system of a crop | `crops.plant_form`, `crops.growing_system` | Crops & Varieties → Edit | The 3D growth view. A generic crop is drawn in its growing system's typical form. |
-| Crop photos | `crop_photos` (JPEG/PNG/WebP, ≤ 1.2 MB) | Crops & Varieties → crop details | Crop library and growth view. The 12 starter photos (`database/crop-photos`, Wikimedia Commons, credits in CREDITS.md there) are loaded once. |
+| Crop photos | `crop_photos` (JPEG/PNG/WebP, ≤ 1.2 MB) | Crops & Varieties → crop details | Crop library and growth view. The 12 starter photos (`server/database/crop-photos`, Wikimedia Commons, credits in CREDITS.md there) are loaded once. |
 | Climate compliance cut-offs | settings `cps.climate_good_pct`, `cps.climate_watch_pct` | Settings → Costs & Budgets | Batch climate status, harvest gate, value chain. |
 | Valid sensor ranges | setting `cps.valid_ranges`; per device `devices.valid_ranges` | Settings → Costs & Budgets; Equipment → device | CPS engine: a reading outside is stored as `quality = bad` and raises a minor alarm. The device override wins over the site range. |
 
@@ -306,7 +306,7 @@ The crop data drives the controls, not only the reports. All switches and limits
 | Anti-short-cycling | After the rules switch an actuator group, it is not switched again automatically for `control.min_dwell_s` seconds (default 300, 0–3600; 0 turns it off). Without it, grow lamps whose own light lifts the reading past the release threshold switched every cycle. Manual commands, interlocks and irrigation protections are not delayed. | Settings → Costs & Budgets → Closed-Loop Automation |
 | Supply automation | The supply check counts batches already growing at their forecast yield and ready date. Confirming an order that is still short plans production orders at once (`erp.auto_plan_production`). Hourly at :05, materials short for production are drafted into one purchase order per supplier (`erp.auto_purchase_drafts`); drafts are never sent automatically. | Value Chain (From growing crop); Sales (toast); Purchasing → Reorder Suggestions → Auto-draft |
 
-Value-chain and AI results (growing batches, climate compliance, pest risk, growth, crop model) are cached between engine cycles (`backend/src/lib/cache.js`); any change made through the API or a climate roll-up clears the cache. `GET /system/cache` shows hits and misses.
+Value-chain and AI results (growing batches, climate compliance, pest risk, growth, crop model) are cached between engine cycles (`server/src/lib/cache.js`); any change made through the API or a climate roll-up clears the cache. `GET /system/cache` shows hits and misses.
 
 API: `GET /climate-targets[?refresh=1]`, `GET /light-plan`, `POST /ai/pest-actions`, `POST /purchasing/auto-drafts`.
 
@@ -326,15 +326,15 @@ API: `GET /energy/overview`, `POST /energy/optimise`, `DELETE /energy/correction
 
 `/vision` (sidebar: Crop Vision; needs `ai:read`, `ai:write` to upload or train). Photos (PNG/JPEG ≤ 1 MB, scaled to 640 px in the browser) are segmented per pixel into background, healthy leaf, chlorosis, necrosis and powdery mildew by a small convolutional network run with ONNX Runtime. OpenCV cleans the masks and counts lesions. The result gives canopy cover and the share of each symptom; at or above `vision.alert_pct` it proposes a scouting record.
 
-- **Training is local.** `analytics/vision.py` trains in NumPy and writes the ONNX graph itself; a new version goes live only if it beats the active one on mIoU. Label photos with the brush on the page.
+- **Training is local.** `server/analytics/vision.py` trains in NumPy and writes the ONNX graph itself; a new version goes live only if it beats the active one on mIoU. Label photos with the brush on the page.
 - **Synthetic start.** **Generate synthetic training set** draws leaves with painted symptoms so the pipeline can be tested. A model trained on them is marked synthetic and says nothing about real crops.
-- **Without Python** (desktop build) PNG photos are analysed by `onnxruntime-node`; training needs Python 3.7 with `analytics/pylib`.
+- **Without Python** (desktop build) PNG photos are analysed by `onnxruntime-node`; training needs Python 3.7 with `server/analytics/pylib`.
 
 API: `GET /vision/overview`, `GET/POST /vision/images`, `GET/DELETE /vision/images/:id`, `POST /vision/images/:id/analyse`, `PUT /vision/images/:id/label`, `POST /vision/images/:id/scouting`, `POST /vision/synthesize`, `POST /vision/train`.
 
 ### Trained models (ONNX)
 
-Three models ship as ONNX files in `analytics/models/`, each with a JSON card saying what it was trained on and its held-out metrics. They are trained offline in Python (`analytics/*.py`, NumPy, hand-written ONNX export checked against ONNX Runtime), run inside the API with onnxruntime-node (desktop build included, no Python needed), and are registered in the model registry (AI Insights → Models; a changed file becomes a new active version). None is trained on field measurements - outputs are labelled model estimates.
+Three models ship as ONNX files in `server/analytics/models/`, each with a JSON card saying what it was trained on and its held-out metrics. They are trained offline in Python (`server/analytics/*.py`, NumPy, hand-written ONNX export checked against ONNX Runtime), run inside the API with onnxruntime-node (desktop build included, no Python needed), and are registered in the model registry (AI Insights → Models; a changed file becomes a new active version). None is trained on field measurements - outputs are labelled model estimates.
 
 | Model | File | Trained on | Held-out result | Used by |
 |---|---|---|---|---|
@@ -342,7 +342,7 @@ Three models ship as ONNX files in `analytics/models/`, each with a JSON card sa
 | Harvest yield & date (MLP 24-32-16-2) | `harvest-yield.onnx` | 1,920 batches simulated with the calibrated LUE crop model + 212 demo-database harvests | yield R² 0.93 (MAE 0.68 kg/m²), days R² 0.95 (MAE 5.8 d) | Harvest → Forecast, harvest-ready board |
 | Root-zone EC/pH response (MLP) | `fertigation-ec.onnx` | synthetic root-zone mass-balance simulation (24,000 runs) | drain EC MAE 0.079 mS/cm, drain pH MAE 0.032 (R² 0.995) | Fertigation dosing setpoint |
 
-Retrain: `node backend/scripts/harvest-sim.js --out X.csv && python analytics/harvest.py train --csv X.csv`; `python analytics/fertigation.py train` (see the script headers), or Fertigation → Root-zone Model → Retrain (replaces the active model only if it is no worse). Demo data for planning, recipes, treatments, harvests and the site layout: `npm run db:seed-modules` (idempotent; part of `npm run db:seed`).
+Retrain: `node server/scripts/harvest-sim.js --out X.csv && python server/analytics/harvest.py train --csv X.csv`; `python server/analytics/fertigation.py train` (see the script headers), or Fertigation → Root-zone Model → Retrain (replaces the active model only if it is no worse). Demo data for planning, recipes, treatments, harvests and the site layout: `npm run db:seed-modules` (idempotent; part of `npm run db:seed`).
 
 ### Appearance
 
@@ -354,14 +354,14 @@ The libraries are installed and verified (§1). The device-integration libraries
 
 | Recommended | Library | Used by the code yet? |
 |---|---|---|
-| Electron desktop app | electron 22.3.27 | Yes — `desktop/` shell, built by `npm run build:desktop` |
+| Electron desktop app | electron 22.3.27 | Yes — `client/desktop/` shell, built by `npm run build:desktop` |
 | Express | express 4.18.2 | No (built-in router) |
 | WebSocket | ws 8.14.2 | No (SSE) |
-| MQTT | mqtt 4.3.8 | Yes — `backend/src/cps/mqttAdapter.js`. Needs a broker on the site network (none bundled) |
+| MQTT | mqtt 4.3.8 | Yes — `server/src/cps/mqttAdapter.js`. Needs a broker on the site network (none bundled) |
 | SQLite / InfluxDB | better-sqlite3 7.6.2, influxdb-client 1.33.2 | No — InfluxDB also needs its server |
 | Three.js / R3F | three 0.152.2, @react-three/fiber 8.13.7 | three: yes (digital twin, irrigation 3D view, 3D crop growth; plain three.js for explicit lifecycles). R3F: not used |
 | Leaflet map | leaflet 1.9.4, react-leaflet 4.2.1 | leaflet: yes (dashboard site map, irrigation plan), with `CRS.Simple` in metres so no map tiles or internet are needed. react-leaflet: not used |
-| OpenCV / ONNX | opencv 4.8.1, onnxruntime (Node 1.14.0, Python 1.14.1) | Yes — the three trained models in `analytics/models/` (Crop Vision segmentation, harvest forecast, fertigation root-zone model) |
+| OpenCV / ONNX | opencv 4.8.1, onnxruntime (Node 1.14.0, Python 1.14.1) | Yes — the three trained models in `server/analytics/models/` (Crop Vision segmentation, harvest forecast, fertigation root-zone model) |
 | NumPy / SciPy | numpy 1.21.6, scipy 1.7.3 | NumPy: yes (vision training). SciPy: no (forecast uses stdlib) |
 | Node-RED | node-red 2.2.3 | No — the built-in Automation Studio is the visual rule editor |
 | Modbus RTU / RS485 | modbus-serial 8.0.11 (uses serialport 10.5.0) | Yes — `modbusRtuAdapter.js`. Modbus TCP stays on raw sockets in `adapters.js` |
@@ -376,7 +376,7 @@ The libraries are installed and verified (§1). The device-integration libraries
 
 ## 6. Control independence
 
-- **Supervisory only.** The CPS engine (`backend/src/cps/engine.js`) supervises. It applies threshold rules only in *Automatic* mode, refuses manual commands in *Automatic* mode (irrigation devices excepted) and enforces software interlocks:
+- **Supervisory only.** The CPS engine (`server/src/cps/engine.js`) supervises. It applies threshold rules only in *Automatic* mode, refuses manual commands in *Automatic* mode (irrigation devices excepted) and enforces software interlocks:
   - heater ↔ cooling pad;
   - pump dry-run protection on low or missing tank level;
   - fertigation only while the irrigation pump runs.
@@ -388,13 +388,17 @@ The libraries are installed and verified (§1). The device-integration libraries
 ## 7. Layout
 
 ```
-backend/src        API, CPS engine, adapters, simulator
-backend/scripts    init-db, seed, smoke-test (incl. ERP, value chain and ISO 9001 flows)
-frontend/          Next.js UI (pages, components, lib)
-analytics/         forecast.py (Python 3.7, stdlib)
-database/          schema.sql; greenhouse.sql (demo database dump, import with mysql < greenhouse.sql); crop-photos/ (starter crop photos)
-scripts/dev.js     runs API + UI together
-data/              backups/, reports/, logs, generated JWT secret (keep private)
+client/                 everything the user sees
+  pages/ components/ lib/ styles/   Next.js UI (static export in the desktop app)
+  desktop/              Electron shell (main.js, preload, config template, icon)
+server/                 everything that runs behind the API
+  src/                  API, CPS engine, adapters, simulator, ONNX inference
+  scripts/              init-db, seed, smoke-test (incl. ERP, value chain and ISO 9001 flows), simulators
+  analytics/            Python 3.7 trainers (forecast, vision, harvest, fertigation); models/ (ONNX + JSON cards); pylib/ (local pip --target, not in git)
+  database/             schema.sql; greenhouse.sql (demo database dump, import with mysql < greenhouse.sql); crop-photos/ (starter crop photos)
+  tools/                dev.js (API + UI together), build-desktop.js, merge-modules.js
+node_modules/           one shared dependency tree for client and server
+data/                   backups/, reports/, logs, generated JWT secret (keep private)
 ```
 
 ## 8. Backup and restore
@@ -447,4 +451,4 @@ OPC UA details:
 | `GHN_OPCUA_USERNAME`, `GHN_OPCUA_PASSWORD` | OPC UA user identity (anonymous if unset) |
 | `GHN_OPCUA_TRUST_UNKNOWN` | `true` trusts any server certificate. Leave it unset in production and move the server certificate from `data/pki/opcua/rejected` to `data/pki/opcua/trusted/certs` instead |
 
-**Not bundled:** an MQTT broker (install Mosquitto or similar on the site server) and the OPC UA servers (these are your PLCs or SCADA). Without real hardware the adapters have been tested only against the in-process test peers in `backend/scripts/adapter-test.js`.
+**Not bundled:** an MQTT broker (install Mosquitto or similar on the site server) and the OPC UA servers (these are your PLCs or SCADA). Without real hardware the adapters have been tested only against the in-process test peers in `server/scripts/adapter-test.js`.

@@ -1,0 +1,266 @@
+{
+ "name": "harvest-yield",
+ "trained_on": "1920 simulated batches from the LUE crop model (server/src/lib/cropModel.js, simulated climates) + 212 demo-database harvests - not field-measured",
+ "estimate": "Every output is a model estimate, not a measurement.",
+ "trained_at": "2026-12-14 00:41:36",
+ "n_sim": 1920,
+ "n_db": 212,
+ "n_train": 1748,
+ "n_val": 384,
+ "validation": "random 20 % of the simulated batches held out (seed 1); database harvests all in training (weight 10), their error is in-sample",
+ "source": {
+  "database": "ghn_fresh",
+  "db_is_demo": true,
+  "crops": 12,
+  "calibrated_lue_crops": 5,
+  "generator": "server/scripts/harvest-sim.js",
+  "trainer": "analytics/harvest.py"
+ },
+ "simulation": "Daily climate ~40 N: outdoor DLI 27 +/- 17 mol/m2/d with cloud noise x transmission 0.55-0.75 (+ optional lighting), temperature = crop optimum + control offset +/- seasonal over/under-heating, CO2 400-1000 ppm; harvest day by a thermal-time rule (base = crop minimum - 10 C, light-modulated) reaching the nominal cycle; yield = crop-model fresh weight at that day with LUE +/-15 %.",
+ "algorithm": "MLP 24-32-16-2 (Gemm + Relu), Adam, 600 epochs, MSE on standardised targets, L2 1e-4",
+ "features": [
+  "crop_CR-001",
+  "crop_CR-002",
+  "crop_CR-003",
+  "crop_CR-004",
+  "crop_CR-005",
+  "crop_CR-006",
+  "crop_CR-007",
+  "crop_CR-008",
+  "crop_CR-009",
+  "crop_CR-010",
+  "crop_CR-011",
+  "crop_CR-012",
+  "cycle_mid",
+  "cycle_span",
+  "t_opt",
+  "dli_target",
+  "doy_sin",
+  "doy_cos",
+  "log_area",
+  "t_mean",
+  "dli_mean",
+  "co2_mean",
+  "gdd10_day",
+  "compliance"
+ ],
+ "feature_ranges": {
+  "crop_CR-001": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-002": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-003": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-004": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-005": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-006": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-007": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-008": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-009": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-010": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-011": [
+   0.0,
+   1.0
+  ],
+  "crop_CR-012": [
+   0.0,
+   1.0
+  ],
+  "cycle_mid": [
+   10.5,
+   120.0
+  ],
+  "cycle_span": [
+   7.0,
+   60.0
+  ],
+  "t_opt": [
+   18.5,
+   26.0
+  ],
+  "dli_target": [
+   8.0,
+   22.0
+  ],
+  "doy_sin": [
+   -1.0,
+   1.0
+  ],
+  "doy_cos": [
+   -1.0,
+   1.0
+  ],
+  "log_area": [
+   1.7002,
+   3.4996
+  ],
+  "t_mean": [
+   3.3011,
+   40.6538
+  ],
+  "dli_mean": [
+   5.5492,
+   39.2471
+  ],
+  "co2_mean": [
+   406.4216,
+   999.2834
+  ],
+  "gdd10_day": [
+   0.0,
+   30.6538
+  ],
+  "compliance": [
+   0.0,
+   100.0
+  ]
+ },
+ "targets": [
+  "yield_kg_m2",
+  "days_to_harvest"
+ ],
+ "onnx": {
+  "input": "x [N,24] float32 raw features (order above)",
+  "output": "y [N,2]: yield kg/m2, days from start to harvest",
+  "opset": 13,
+  "bytes": 6158,
+  "ort_vs_numpy_max_abs_diff": 4.789025879858855e-05
+ },
+ "metrics": {
+  "val": {
+   "kg_m2_mae": 0.675,
+   "kg_m2_rmse": 1.125,
+   "kg_m2_r2": 0.925,
+   "days_mae": 5.832,
+   "days_rmse": 10.359,
+   "days_r2": 0.949,
+   "n": 384
+  },
+  "train_sim": {
+   "kg_m2_mae": 0.403,
+   "kg_m2_r2": 0.979,
+   "days_mae": 3.514,
+   "days_r2": 0.985
+  },
+  "db_in_sample": {
+   "n": 212,
+   "kg_m2_mae": 0.172,
+   "days_mae": 2.178,
+   "note": "in-sample: these harvests are in the training set (weight 10)"
+  },
+  "per_crop_val": {
+   "CR-001": {
+    "n": 37,
+    "kg_m2_mae": 0.554,
+    "kg_m2_mean": 2.498,
+    "days_mae": 3.3,
+    "days_mean": 26.8
+   },
+   "CR-002": {
+    "n": 24,
+    "kg_m2_mae": 1.513,
+    "kg_m2_mean": 12.114,
+    "days_mae": 14.0,
+    "days_mean": 130.5
+   },
+   "CR-003": {
+    "n": 36,
+    "kg_m2_mae": 1.987,
+    "kg_m2_mean": 10.455,
+    "days_mae": 11.7,
+    "days_mean": 82.2
+   },
+   "CR-004": {
+    "n": 23,
+    "kg_m2_mae": 0.589,
+    "kg_m2_mean": 3.502,
+    "days_mae": 6.3,
+    "days_mean": 45.7
+   },
+   "CR-005": {
+    "n": 35,
+    "kg_m2_mae": 0.977,
+    "kg_m2_mean": 5.759,
+    "days_mae": 10.1,
+    "days_mean": 125.4
+   },
+   "CR-006": {
+    "n": 25,
+    "kg_m2_mae": 0.585,
+    "kg_m2_mean": 2.269,
+    "days_mae": 6.2,
+    "days_mean": 126.4
+   },
+   "CR-007": {
+    "n": 36,
+    "kg_m2_mae": 0.504,
+    "kg_m2_mean": 2.942,
+    "days_mae": 4.4,
+    "days_mean": 105.6
+   },
+   "CR-008": {
+    "n": 30,
+    "kg_m2_mae": 0.194,
+    "kg_m2_mean": 0.626,
+    "days_mae": 3.5,
+    "days_mean": 54.4
+   },
+   "CR-009": {
+    "n": 30,
+    "kg_m2_mae": 0.283,
+    "kg_m2_mean": 1.803,
+    "days_mae": 2.9,
+    "days_mean": 107.9
+   },
+   "CR-010": {
+    "n": 33,
+    "kg_m2_mae": 0.344,
+    "kg_m2_mean": 0.739,
+    "days_mae": 3.8,
+    "days_mean": 35.7
+   },
+   "CR-011": {
+    "n": 46,
+    "kg_m2_mae": 0.374,
+    "kg_m2_mean": 0.973,
+    "days_mae": 2.9,
+    "days_mean": 38.9
+   },
+   "CR-012": {
+    "n": 29,
+    "kg_m2_mae": 0.255,
+    "kg_m2_mean": 0.651,
+    "days_mae": 3.4,
+    "days_mean": 10.6
+   }
+  }
+ },
+ "train_seconds": 13.3
+}

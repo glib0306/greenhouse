@@ -9,15 +9,15 @@ data/
 
 # Dependencies (shared node_modules; Python libraries installed with pip --target)
 node_modules/
-analytics/pylib/
+server/analytics/pylib/
 __pycache__/
 *.pyc
 
 # Build output
-frontend/.next/
-frontend/.next-desktop/
-frontend/out/
-frontend/tsconfig.tsbuildinfo
+client/.next/
+client/.next-desktop/
+client/out/
+client/tsconfig.tsbuildinfo
 *.tsbuildinfo
 build/
 release/
@@ -25,7 +25,7 @@ release/
 # Kept on this machine only (documents, database dumps)
 *.docx
 *.sql
-!database/schema.sql
+!server/database/schema.sql
 
 # Editor / tooling
 .claude/
