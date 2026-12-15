@@ -10,6 +10,7 @@ import { ValueLists, PestCatalog, SensorRanges } from '../components/CatalogSett
 import { AppearanceControls } from '../components/AppearancePanel';
 import { CrudPanel } from '../components/crud';
 import { NetworkSyncTab } from '../components/netsync';
+import { UpdatesPanel } from '../components/updates';
 
 /** Organisation -> farm -> site (SRS GHM-001..003). Greenhouses and zones below belong to a site. */
 function OrgFarmSites({ canWrite }: { canWrite: boolean }) {
@@ -393,6 +394,7 @@ export default function Settings() {
           {i.services.map((s: any) => <div className="list-row" key={s.key}>{s.ok ? <CheckCircle2 size={16} color="var(--good)" /> : <XCircle size={16} color="var(--critical)" />}<span style={{ flex: 1 }}>{SVC[s.key] ? (lang === 'zh' ? SVC[s.key][1] : SVC[s.key][0]) : s.key}</span><span className="dim">{s.detail || ''}</span><Pill status={s.ok ? 'ok' : 'critical'} label={s.ok ? L('Running', '运行中') : L('Down', '异常')} /></div>)}
         </Panel>
       </div>}</Async>}
+      {tab === 'system' && <div className="mt"><UpdatesPanel /></div>}
       {tab === 'audit' && <Panel title={L('Audit Log', '审计日志')} right={<SearchBox value={auditSearch} onChange={(v) => { setAuditSearch(v); setAuditPage(1); }} placeholder={L('User, entity, action…', '用户、对象、操作…')} />}>
         <Async q={audit}>{(a) => <><Table rows={a.rows} columns={[{ key: 'created_at', label: L('Time', '时间'), render: (r: any) => dt(r.created_at) }, { key: 'username', label: L('User', '用户') }, { key: 'action', label: L('Action', '操作'), render: (r: any) => <span className="tag">{r.action}</span> }, { key: 'entity', label: L('Entity', '对象') }, { key: 'entity_id', label: 'ID' }, { key: 'ip', label: 'IP' }, { key: 'details', label: L('Details', '详情'), render: (r: any) => <span className="dim" style={{ fontSize: 12, maxWidth: 420, display: 'inline-block', overflow: 'hidden', textOverflow: 'ellipsis', verticalAlign: 'bottom' }} title={r.details || ''}>{r.details || ''}</span> }]} /><Pager page={a.page} pageSize={a.pageSize} total={a.total} onPage={setAuditPage} /></>}</Async>
       </Panel>}

@@ -92,7 +92,7 @@ async function importPackage(file, userId) {
   // signature
   let sig = 'unsigned', publisher = null;
   if (pkg.signature && pkg.signature.alg === 'ed25519' && pkg.signature.value) {
-    const pub = await db.one("SELECT * FROM model_publishers WHERE key_id=? AND status='trusted'", [String(pkg.signature.key_id || '')]);
+    const pub = await db.one("SELECT * FROM model_publishers WHERE key_id=? AND status='trusted' AND purpose='model'", [String(pkg.signature.key_id || '')]);
     if (!pub) throw err(409, 'Package signed by an unknown or revoked publisher key (' + pkg.signature.key_id + '). Add the publisher\'s public key first.');
     const ok = crypto.verify(null, signedBytes(pkg.card, sha), crypto.createPublicKey(pub.public_key_pem), Buffer.from(pkg.signature.value, 'base64'));
     if (!ok) throw err(409, 'Signature check failed: the package was changed after signing or the key does not match');

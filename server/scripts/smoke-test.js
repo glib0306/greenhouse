@@ -843,6 +843,52 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     try { fs.rmdirSync(tmp, { recursive: true }); } catch (e) { /* temporary test keys and packages */ }
   }
 
+  { // SRS v1.0 step 5: signed offline software updates
+    console.log('SRS step 5: signed software updates');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const os = require('os'); const fs = require('fs'); const path = require('path');
+    const RS = require('../src/lib/releaseManifest');
+    const up0 = await call('GET', '/system/updates');
+    check('update overview with the installed version', up0.status === 200 && /^\d+\.\d+\.\d+$/.test(up0.body.current_version) && Array.isArray(up0.body.release_keys), up0.body);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ghn-up-'));
+    const keys = RS.keygen('smoke-release', tmp);
+    const rel = path.join(tmp, 'usb'); fs.mkdirSync(rel);
+    const inst = 'Greenhouse IIMS-Setup-9.9.9.exe';
+    fs.writeFileSync(path.join(rel, inst), Buffer.from('MZ smoke-test installer placeholder ' + Date.now()));
+    const writeManifest = function (version) { fs.writeFileSync(path.join(rel, 'RELEASE-MANIFEST.json'), JSON.stringify(RS.sign(rel, [inst], fs.readFileSync(keys.private, 'utf8'), version, 'Smoke test update'), null, 1)); };
+    writeManifest('9.9.9');
+    const mf = path.join(rel, 'RELEASE-MANIFEST.json');
+    const c0 = (await call('POST', '/system/updates/check', { path: mf })).body;
+    check('update signed by an untrusted key is not verified', c0.ok === false && /not a trusted release key/.test(c0.problems.join(' ')), c0.problems);
+    const vt = (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token;
+    check('viewer cannot check updates', (await call('POST', '/system/updates/check', { path: mf }, vt)).status === 403);
+    check('viewer cannot trust a release key', (await call('POST', '/system/release-keys', { name: 'x', public_key_pem: keys.public_pem }, vt)).status === 403);
+    const rk = await call('POST', '/system/release-keys', { name: 'Smoke release key', public_key_pem: keys.public_pem });
+    check('release key trusted', ok(rk) && rk.body.key_id === keys.key_id, rk.body);
+    check('a release key is not a model publisher', !(await call('GET', '/diagnosis/overview')).body.publishers.some(function (p) { return p.key_id === keys.key_id; }));
+    const c1 = (await call('POST', '/system/updates/check', { path: mf })).body;
+    check('signed update verified: signature, file hash, newer version', c1.ok === true && c1.newer === true && c1.installer === inst && c1.publisher === 'Smoke release key', c1);
+    const orig = fs.readFileSync(path.join(rel, inst));
+    fs.writeFileSync(path.join(rel, inst), Buffer.concat([orig, Buffer.from('x')]));
+    const c2 = (await call('POST', '/system/updates/check', { path: mf })).body;
+    check('changed installer detected', c2.ok === false && /changed or damaged/.test(c2.problems.join(' ')), c2.problems);
+    check('changed installer cannot be installed', (await call('POST', '/system/updates/install', { path: mf })).status === 409);
+    fs.writeFileSync(path.join(rel, inst), orig);
+    const m = JSON.parse(fs.readFileSync(mf, 'utf8')); m.version = '9.9.10'; fs.writeFileSync(mf, JSON.stringify(m));
+    const c3 = (await call('POST', '/system/updates/check', { path: mf })).body;
+    check('manifest changed after signing refused', c3.ok === false && /Signature check failed/.test(c3.problems.join(' ')), c3.problems);
+    writeManifest('9.9.9');
+    const ins = await call('POST', '/system/updates/install', { path: mf });
+    check('verified installer copied and checked again', ins.status === 200 && ins.body.verified === true && ins.body.launched === false && /9\.9\.9/.test(ins.body.installer), ins.body);
+    check('installer only started by the desktop application', (await call('POST', '/system/updates/install', { path: mf, launch: true })).status === 409);
+    writeManifest('0.0.1');
+    check('older release reported as not newer', (await call('POST', '/system/updates/check', { path: mf })).body.newer === false);
+    await call('POST', '/system/release-keys/' + rk.body.id + '/revoke');
+    writeManifest('9.9.9');
+    check('revoked release key no longer verifies', (await call('POST', '/system/updates/check', { path: mf })).body.ok === false);
+    try { fs.rmdirSync(tmp, { recursive: true }); } catch (e) { /* temporary keys and files */ }
+  }
+
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })().catch(function (e) { console.error(e); process.exit(1); });
