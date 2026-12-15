@@ -129,6 +129,21 @@ npm test            :: backend smoke test (400 checks against a running API; add
 npm run test:adapters :: Modbus TCP/RTU, MQTT and OPC UA adapters against in-process test peers (no database)
 ```
 
+### Verification (15 December 2026)
+
+After the SRS v1.0 steps 1–4, each on a freshly created and seeded database:
+
+| Check | Result |
+|---|---|
+| `npm test` smoke test, including roles, farm level, ledger, recalls, training and safety, encrypted backups, PDF reports, HTTPS, device sync and image diagnosis | 400 / 400 passed |
+| `npm run test:adapters` | 32 / 32 passed |
+| Endpoint sweep: every GET route (178) as admin, as viewer and without a token | 522 / 522 passed |
+| Android field app (`npm run build:android`): 9 sync-engine tests and 2 live tests against the server over HTTPS | 11 / 11 passed |
+| Encrypted backup: restore end to end; a copy with one byte changed is refused before the database is touched | as expected |
+| Desktop build started against an existing database | upgraded automatically (new tables, 16 roles, 22 ledger accounts, sync triggers); HTTP and HTTPS answer |
+
+The user guide (rev. 5.0), the thesis and the journal manuscript describe these additions.
+
 ### Verification (14 December 2026)
 
 On a freshly seeded database (`npm run db:reset`, then `npm run backend`):
