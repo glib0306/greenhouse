@@ -5,6 +5,7 @@ import { api, useApi } from '../lib/api';
 import { num, dt } from '../lib/format';
 import { Panel, Async, Pill, Btn, Table, Select, Modal, DemoBanner, Empty } from '../components/ui';
 import { useGreenhouses } from '../components/common';
+import { DiagnosisSection } from '../components/diagnosis';
 
 const CLS: { id: number; en: string; zh: string; color: [number, number, number] }[] = [
   { id: 0, en: 'Background', zh: '背景', color: [0, 0, 0] }, { id: 1, en: 'Healthy leaf', zh: '健康叶片', color: [60, 170, 60] },
@@ -167,6 +168,7 @@ export default function Vision() {
         { key: 'x', label: '', render: (r: any) => can('ai:write') && <Btn size="sm" icon={<Trash2 size={13} />} onClick={(e: any) => { e.stopPropagation(); del(r.id); }} /> }
       ]} />}</Async>
     </Panel>
+    <DiagnosisSection />
     {open !== null && <Detail id={open} onClose={() => setOpen(null)} onChange={reload} />}
   </>;
 }

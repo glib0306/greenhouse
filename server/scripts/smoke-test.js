@@ -779,6 +779,70 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     check('revoked device cannot re-register', (await scall('POST', '/sync/devices', { device_uid: H.uid, name: 'again' })).status === 403);
   }
 
+  { // SRS v1.0 step 4: image diagnosis (signed model packages, local validation, confidence and verification)
+    console.log('SRS step 4: image diagnosis');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const os = require('os'); const fs = require('fs'); const path = require('path');
+    const MP = require('../tools/model-package');
+    const PNG = require('pngjs').PNG;
+    const solid = function (rgb) { const p = new PNG({ width: 48, height: 48 }); for (let i = 0; i < 48 * 48; i++) { const n = (i * 7919) % 17 - 8; p.data[4 * i] = Math.max(0, Math.min(255, rgb[0] + n)); p.data[4 * i + 1] = Math.max(0, Math.min(255, rgb[1] + n)); p.data[4 * i + 2] = Math.max(0, Math.min(255, rgb[2] + n)); p.data[4 * i + 3] = 255; } return 'data:image/png;base64,' + PNG.sync.write(p).toString('base64'); };
+    const ov0 = (await call('GET', '/diagnosis/overview')).body;
+    check('no diagnosis model ships with the system', ov0.active === null && ov0.models.length === 0, ov0.models);
+    check('confirmable labels: healthy, deficiencies and the pest catalogue', ['HEALTHY', 'DEF-N', 'POWDERY'].every(function (c) { return ov0.labels.some(function (l) { return l.code === c; }); }));
+    const colours = [[50, 150, 50, 'HEALTHY'], [240, 240, 240, 'POWDERY'], [230, 215, 30, 'DEF-N'], [40, 130, 45, 'HEALTHY'], [225, 230, 228, 'POWDERY'], [215, 205, 50, 'DEF-N']];
+    const ids = [];
+    for (const c of colours) { const r = await call('POST', '/vision/images', { data: solid(c), greenhouse_id: gh[0].id, analyse: false, notes: 'diagnosis smoke ' + c[3] }); ids.push(r.body.id); }
+    check('photos stored for diagnosis', ids.every(function (i) { return i > 0; }), ids);
+    check('diagnosis refused while no model is active', (await call('POST', '/diagnosis/images/' + ids[0] + '/diagnose')).status === 409);
+    check('unknown diagnosis code refused', (await call('PUT', '/diagnosis/images/' + ids[0] + '/confirm', { code: 'NOPE' })).status === 400);
+    for (let i = 0; i < ids.length; i++) await call('PUT', '/diagnosis/images/' + ids[i] + '/confirm', { code: colours[i][3], notes: 'seen on the plant' });
+    const ds = (await call('GET', '/diagnosis/overview')).body.dataset;
+    check('confirmed photos counted per label', ds.confirmed >= 6 && ds.rows.some(function (r) { return r.code === 'DEF-N' && Number(r.n) >= 2; }), ds);
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ghn-dx-'));
+    const keys = MP.keygen('smoke-publisher', tmp);
+    const t = MP.testModel();
+    const pkg = MP.pack(t.onnx, t.card, fs.readFileSync(keys.private, 'utf8'));
+    const f1 = path.join(tmp, 'test.ghnmodel'); fs.writeFileSync(f1, JSON.stringify(pkg));
+    const unsigned = Object.assign({}, pkg); delete unsigned.signature;
+    const f0 = path.join(tmp, 'unsigned.ghnmodel'); fs.writeFileSync(f0, JSON.stringify(unsigned));
+    check('unsigned package refused', (await call('POST', '/diagnosis/models/import', { path: f0 })).status === 409);
+    check('package from an unknown publisher refused', (await call('POST', '/diagnosis/models/import', { path: f1 })).status === 409);
+    const vtok2 = (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token;
+    check('viewer cannot trust a publisher', (await call('POST', '/diagnosis/publishers', { name: 'x', public_key_pem: keys.public_pem }, vtok2)).status === 403);
+    const rsa = require('crypto').generateKeyPairSync('rsa', { modulusLength: 1024, publicKeyEncoding: { type: 'spki', format: 'pem' }, privateKeyEncoding: { type: 'pkcs8', format: 'pem' } });
+    check('only Ed25519 publisher keys accepted', (await call('POST', '/diagnosis/publishers', { name: 'rsa', public_key_pem: rsa.publicKey })).status === 400);
+    const pub = await call('POST', '/diagnosis/publishers', { name: 'Smoke publisher', public_key_pem: keys.public_pem });
+    check('publisher key trusted', ok(pub) && pub.body.key_id === keys.key_id, pub.body);
+    const tampered = JSON.parse(JSON.stringify(pkg)); tampered.card.labels[0].code = 'POWDERY'; tampered.card.labels[1].code = 'HEALTHY';
+    const f2 = path.join(tmp, 'tampered.ghnmodel'); fs.writeFileSync(f2, JSON.stringify(tampered));
+    check('package changed after signing refused', (await call('POST', '/diagnosis/models/import', { path: f2 })).status === 409);
+    check('viewer cannot import models', (await call('POST', '/diagnosis/models/import', { path: f1 }, vtok2)).status === 403);
+    const im = await call('POST', '/diagnosis/models/import', { path: f1 });
+    check('signed package imported as a candidate', ok(im) && im.body.signature === 'verified' && im.body.test_only === true && im.body.labels === 3, im.body);
+    check('same model cannot be imported twice', (await call('POST', '/diagnosis/models/import', { path: f1 })).status === 409);
+    const mid = im.body.id;
+    check('activation without local validation refused', (await call('POST', '/diagnosis/models/' + mid + '/activate', {})).status === 409);
+    check('override needs a real reason', (await call('POST', '/diagnosis/models/' + mid + '/activate', { override: true, reason: 'test' })).status === 409);
+    await call('PUT', '/settings', { 'ai.diagnosis_min_validation': '6' });
+    const val = await call('POST', '/diagnosis/models/' + mid + '/validate');
+    check('local validation on confirmed photos', val.status === 200 && val.body.n >= 6 && val.body.accuracy === 1 && val.body.passed === true, val.body && { n: val.body.n, acc: val.body.accuracy, conf: val.body.confusion });
+    check('activate validated model', ok(await call('POST', '/diagnosis/models/' + mid + '/activate', {})) && (await call('GET', '/diagnosis/overview')).body.active.id === mid);
+    const d1 = await call('POST', '/diagnosis/images/' + ids[0] + '/diagnose');
+    check('diagnosis: green photo -> healthy, with alternatives and guidance', d1.status === 200 && d1.body.top[0].code === 'HEALTHY' && d1.body.top.length === 3 && /Do not treat/.test(d1.body.verify_en) && d1.body.test_only === true, d1.body);
+    const d3 = await call('POST', '/diagnosis/images/' + ids[2] + '/diagnose');
+    check('diagnosis: yellow photo -> nitrogen deficiency', d3.status === 200 && d3.body.top[0].code === 'DEF-N', d3.body && d3.body.top);
+    const listed = (await call('GET', '/diagnosis/images?state=confirmed')).body.rows.filter(function (x) { return x.id === ids[0]; })[0];
+    check('diagnosis stored on the photo next to the confirmed label', listed && listed.diagnosis && listed.confirmed_code === 'HEALTHY');
+    const thumb = await new Promise(function (resolve) { http.get(Object.assign({}, BASE, { path: '/api/diagnosis/images/' + ids[0] + '/thumb?token=' + encodeURIComponent(token) }), function (res) { res.resume(); resolve(res.statusCode + ' ' + res.headers['content-type']); }); });
+    check('photo thumbnail served', thumb === '200 image/png', thumb);
+    const ex = await call('POST', '/diagnosis/export');
+    check('training set exported (folders per label + labels.csv)', ok(ex) && ex.body.images >= 6 && fs.existsSync(path.join(ex.body.dir, 'labels.csv')) && fs.existsSync(path.join(ex.body.dir, 'DEF-N')), ex.body);
+    check('retire model', (await call('POST', '/diagnosis/models/' + mid + '/retire')).status === 200 && (await call('GET', '/diagnosis/overview')).body.active === null);
+    await call('PUT', '/settings', { 'ai.diagnosis_min_validation': '30' });
+    try { fs.rmdirSync(tmp, { recursive: true }); } catch (e) { /* temporary test keys and packages */ }
+  }
+
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })().catch(function (e) { console.error(e); process.exit(1); });
