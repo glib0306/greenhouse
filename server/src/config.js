@@ -29,6 +29,11 @@ module.exports = {
   SERVER_DIR: SERVER_DIR,
   port: Number(env('GHN_API_PORT', 4000)),
   host: env('GHN_API_HOST', '0.0.0.0'),
+  /** HTTPS listener for the local network (lib/tls.js); GHN_HTTPS=off disables it. Default port: API port + 1. */
+  https: env('GHN_HTTPS', 'on') !== 'off',
+  httpsPort: Number(env('GHN_HTTPS_PORT', Number(env('GHN_API_PORT', 4000)) + 1)),
+  /** GHN_HTTP_LAN=off: plain HTTP answers only on this PC (127.0.0.1); the network must use HTTPS. */
+  httpLan: env('GHN_HTTP_LAN', 'on') !== 'off',
   corsOrigins: env('GHN_CORS_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000').split(',').map(function (s) { return s.trim(); }),
   db: {
     host: env('GHN_DB_HOST', '127.0.0.1'),

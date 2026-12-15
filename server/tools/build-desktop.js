@@ -26,7 +26,7 @@ const args = process.argv.slice(2);
 const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
 
 // Packages the server requires at run time (server/src). The closure of their dependencies is bundled.
-const SERVER_DEPS = ['dotenv', 'mqtt', 'node-opcua', 'modbus-serial', 'qrcode', 'xlsx', 'onnxruntime-node', 'pngjs'];
+const SERVER_DEPS = ['dotenv', 'mqtt', 'node-opcua', 'modbus-serial', 'qrcode', 'xlsx', 'onnxruntime-node', 'pngjs', 'jsrsasign'];
 // Native binaries for other platforms (onnxruntime-node ships darwin, linux and win32 arm64)
 const SKIP_NATIVE = /[\\/]onnxruntime-node[\\/]bin[\\/]napi-v\d+[\\/](darwin|linux|win32[\\/]arm64)$/;
 // Files never needed at run time

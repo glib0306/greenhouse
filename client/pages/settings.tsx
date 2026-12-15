@@ -9,6 +9,7 @@ import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { ValueLists, PestCatalog, SensorRanges } from '../components/CatalogSettings';
 import { AppearanceControls } from '../components/AppearancePanel';
 import { CrudPanel } from '../components/crud';
+import { NetworkSyncTab } from '../components/netsync';
 
 /** Organisation -> farm -> site (SRS GHM-001..003). Greenhouses and zones below belong to a site. */
 function OrgFarmSites({ canWrite }: { canWrite: boolean }) {
@@ -233,6 +234,7 @@ export default function Settings() {
   const tabs = [{ key: 'general', label: L('General', '常规') }, { key: 'appearance', label: L('Appearance', '外观') }, { key: 'face', label: L('Sign-in & Recovery', '登录与恢复') }, { key: 'facility', label: L('Facilities', '设施') }, { key: 'costs', label: L('Costs & Budgets', '成本与预算') }, { key: 'energy', label: L('Light, Energy & Vision', '光照、能源与视觉') }, { key: 'catalogs', label: L('Catalogues', '目录') }, { key: 'simulation', label: L('Simulation', '仿真') }]
     .concat(can('users:read') ? [{ key: 'users', label: L('Users & Roles', '用户与角色') }] : [])
     .concat(can('system:backup') ? [{ key: 'backup', label: L('Backup & Restore', '备份与恢复') }] : [])
+    .concat(can('settings:read') ? [{ key: 'network', label: L('Network & Sync', '网络与同步') }] : [])
     .concat([{ key: 'system', label: L('System Info', '系统信息') }, { key: 'audit', label: L('Audit Log', '审计日志') }]);
   const SVC: Record<string, [string, string]> = { api: ['API service', 'API 服务'], database: ['Database', '数据库'], device_communication: ['Device communication', '设备通信'], simulator: ['Simulator', '仿真器'], live_stream: ['Live stream', '实时推送'], analytics: ['Python analytics', 'Python 分析'] };
 
@@ -271,6 +273,7 @@ export default function Settings() {
           {can('settings:write') && <Async q={st}>{(s) => <div className="mt"><SettingsForm all={Object.assign({ 'auth.face_login': 'true' }, s)} onSaved={() => st.reload(true)} keys={[{ k: 'auth.face_login', label: L('Allow face sign-in (all users)', '允许人脸登录（全部用户）'), type: 'bool' }]} /></div>}</Async>}
         </Panel>
       </div>}
+      {tab === 'network' && <NetworkSyncTab />}
       {tab === 'facility' && <OrgFarmSites canWrite={can('settings:write')} />}
       {tab === 'facility' && <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', alignItems: 'start' }}>
         <Panel title={<span className="row"><Warehouse size={17} />{L('Greenhouses', '温室')}</span>} right={can('greenhouse:write') && <Btn size="sm" icon={<Plus size={14} />} onClick={() => setFac({ kind: 'gh', v: { site_id: 1, length_m: 80, width_m: 40, height_m: 6, area_m2: 3200 } })}>{L('Add', '新增')}</Btn>}>

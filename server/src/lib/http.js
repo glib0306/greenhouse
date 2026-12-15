@@ -94,7 +94,7 @@ function createHandler(router, opts) {
     if (origin && (origins.indexOf(origin) >= 0 || origins.indexOf('*') >= 0)) {
       res.setHeader('Access-Control-Allow-Origin', origin);
       res.setHeader('Vary', 'Origin');
-      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Device-Key');
+      res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Device-Key, X-Device-Id');
       res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
       res.setHeader('Access-Control-Expose-Headers', 'Content-Disposition');
     }
