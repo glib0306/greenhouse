@@ -29,6 +29,58 @@ const REPORTS = {
   cost: { en: 'Cost & Resource Report', zh: '成本与资源报告' },
   traceability: { en: 'Batch Traceability Report', zh: '批次追溯报告' }
 };
+/*
+ * PDF reports (SRS 10.2). The report is laid out as HTML and printed to PDF by the Edge or Chrome already on the
+ * PC (headless, offline; Windows 10/11 ship Edge). GHN_PDF_BROWSER may name another Chromium-based browser.
+ * Chinese text prints correctly because the browser's own fonts are used.
+ */
+const PDF_MAX_ROWS = 2000;
+function pdfBrowser() {
+  const c = [process.env.GHN_PDF_BROWSER,
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    '/usr/bin/microsoft-edge', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'];
+  for (const p of c) if (p && fs.existsSync(p)) return p;
+  return null;
+}
+function esc(v) { return String(v === null || v === undefined ? '' : v).replace(/[&<>"]/g, function (ch) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]; }); }
+function cellText(v) { if (v instanceof Date) return db.formatDate(v); if (typeof v === 'number') return Number.isInteger(v) ? String(v) : String(Math.round(v * 100) / 100); return v === null || v === undefined ? '' : String(v); }
+function reportHtml(title, meta, sheets, lang) {
+  const parts = ['<!DOCTYPE html><html lang="' + (lang === 'zh' ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><title>' + esc(title) + '</title><style>',
+    '@page { size: A4 landscape; margin: 14mm 12mm; } body { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif; color: #14233a; font-size: 9.5pt; }',
+    'h1 { font-size: 17pt; margin: 0 0 4px; } .brand { color: #10994a; font-weight: 600; font-size: 9pt; } table.meta td { padding: 2px 10px 2px 0; vertical-align: top; } table.meta td:first-child { color: #4b5d78; white-space: nowrap; }',
+    'h2 { font-size: 12.5pt; margin: 16px 0 6px; padding-left: 8px; border-left: 4px solid #1f6fe5; } table.data { border-collapse: collapse; width: 100%; } thead { display: table-header-group; } tr { page-break-inside: avoid; }',
+    'table.data th { background: #eef3f9; text-align: left; font-weight: 600; padding: 4px 6px; border-bottom: 1px solid #b9c6d8; white-space: nowrap; } table.data td { padding: 3px 6px; border-bottom: 1px solid #e3e9f1; } td.n { text-align: right; font-variant-numeric: tabular-nums; }',
+    '.note { color: #7a8aa3; font-size: 8.5pt; margin-top: 4px; } .empty { color: #7a8aa3; font-style: italic; }', '</style></head><body>',
+    '<div class="brand">' + esc(lang === 'zh' ? BRAND.full_zh : BRAND.short + ' - ' + BRAND.full_en) + '</div><h1>' + esc(title) + '</h1><table class="meta">'];
+  meta.forEach(function (m) { parts.push('<tr><td>' + esc(m.field) + '</td><td>' + esc(m.value) + '</td></tr>'); });
+  parts.push('</table>');
+  Object.keys(sheets).forEach(function (n) {
+    const rows = sheets[n] || [];
+    parts.push('<h2>' + esc(n) + '</h2>');
+    if (!rows.length) { parts.push('<p class="empty">' + (lang === 'zh' ? '该期间无数据' : 'No data in this period') + '</p>'); return; }
+    const cols = Object.keys(rows[0]);
+    parts.push('<table class="data"><thead><tr>' + cols.map(function (c) { return '<th>' + esc(c) + '</th>'; }).join('') + '</tr></thead><tbody>');
+    rows.slice(0, PDF_MAX_ROWS).forEach(function (row) { parts.push('<tr>' + cols.map(function (c) { const v = row[c]; return '<td' + (typeof v === 'number' ? ' class="n"' : '') + '>' + esc(cellText(v)) + '</td>'; }).join('') + '</tr>'); });
+    parts.push('</tbody></table>');
+    if (rows.length > PDF_MAX_ROWS) parts.push('<p class="note">' + (lang === 'zh' ? '仅显示前 ' + PDF_MAX_ROWS + ' 行，共 ' + rows.length + ' 行；完整数据请导出 XLSX。' : 'First ' + PDF_MAX_ROWS + ' of ' + rows.length + ' rows; export XLSX for the full data.') + '</p>');
+  });
+  parts.push('</body></html>');
+  return parts.join('\n');
+}
+function printPdf(htmlFile, pdfFile) {
+  const exe = pdfBrowser();
+  if (!exe) return Promise.reject(conflict('PDF needs Microsoft Edge or Google Chrome on the server PC (or set GHN_PDF_BROWSER). Export XLSX or CSV instead.'));
+  const prof = fs.mkdtempSync(path.join(os.tmpdir(), 'ghn-pdf-'));
+  return new Promise(function (resolve, reject) {
+    const url = 'file:///' + htmlFile.replace(/\\/g, '/').replace(/^\//, '');
+    execFile(exe, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--user-data-dir=' + prof, '--no-pdf-header-footer', '--print-to-pdf-no-header', '--print-to-pdf=' + pdfFile, url], { timeout: 120000, windowsHide: true }, function (err) {
+      try { fs.rmSync ? fs.rmSync(prof, { recursive: true, force: true }) : fs.rmdirSync(prof, { recursive: true }); } catch (e) { /* profile folder is temporary */ }
+      if (fs.existsSync(pdfFile) && fs.statSync(pdfFile).size > 500) return resolve();
+      reject(new Error('PDF printing failed' + (err ? ': ' + String(err.message).slice(0, 200) : '')));
+    });
+  });
+}
 async function reportSheets(type, from, to) {
   const F = from, T = to, FT = [from + ' 00:00:00', to + ' 23:59:59'];
   switch (type) {
@@ -74,7 +126,7 @@ r.post('/reports', requirePerm('reports:write'), async function (req) {
   const type = coerce('report_type', { type: 'enum', required: true, values: Object.keys(REPORTS) }, b.report_type);
   const from = coerce('period_start', { type: 'date', required: true }, b.period_start), to = coerce('period_end', { type: 'date', required: true }, b.period_end);
   if (from > to) throw bad('period_end must be after period_start');
-  const format = coerce('format', { type: 'enum', values: ['xlsx', 'csv'] }, b.format || 'xlsx');
+  const format = coerce('format', { type: 'enum', values: ['xlsx', 'csv', 'pdf'] }, b.format || 'xlsx');
   const lang = b.language === 'zh' ? 'zh' : 'en';
   const sheets = await reportSheets(type, from, to);
   const wb = XLSX.utils.book_new();
@@ -84,6 +136,16 @@ r.post('/reports', requirePerm('reports:write'), async function (req) {
   const base = type + '_' + from + '_' + to + '_' + Date.now();
   let fileName;
   if (format === 'xlsx') { fileName = base + '.xlsx'; XLSX.writeFile(wb, path.join(config.reportDir, fileName)); }
+  else if (format === 'pdf') {
+    fileName = base + '.pdf';
+    const html = path.join(config.reportDir, base + '.html');
+    fs.writeFileSync(html, reportHtml(REPORTS[type][lang], meta, sheets, lang));
+    try { await printPdf(html, path.join(config.reportDir, fileName)); } finally { try { fs.unlinkSync(html); } catch (e) { /* ignore */ } }
+    // preview data (the PDF itself is not parsed back)
+    const prev = { Info: [['field', 'value']].concat(meta.map(function (m) { return [m.field, m.value]; })) };
+    Object.keys(sheets).forEach(function (n) { const rows = sheets[n]; const cols = rows.length ? Object.keys(rows[0]) : ['(no data)']; prev[n] = [cols].concat(rows.slice(0, 100).map(function (row) { return cols.map(function (c) { return cellText(row[c]); }); })); });
+    fs.writeFileSync(path.join(config.reportDir, base + '.preview.json'), JSON.stringify(prev));
+  }
   else { fileName = base + '.csv'; const first = Object.keys(sheets)[0]; fs.writeFileSync(path.join(config.reportDir, fileName), '﻿' + XLSX.utils.sheet_to_csv(wb.Sheets[first.slice(0, 31)])); }
   const name = b.name ? coerce('name', { type: 'string' }, b.name) : REPORTS[type][lang];
   const ins = await db.query('INSERT INTO reports (name, report_type, period_start, period_end, format, file_name, language, generated_by) VALUES (?,?,?,?,?,?,?,?)', [name, type, from, to, format.toUpperCase(), fileName, lang, req.user.id]);
@@ -96,7 +158,7 @@ r.get('/reports/:id/download', requirePerm('reports:read'), async function (req,
   if (!rep) throw notFound();
   const f = path.join(config.reportDir, path.basename(rep.file_name));
   if (!fs.existsSync(f)) throw notFound('Report file missing');
-  res.writeHead(200, { 'Content-Type': rep.format === 'CSV' ? 'text/csv; charset=utf-8' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'Content-Disposition': 'attachment; filename="' + path.basename(rep.file_name) + '"' });
+  res.writeHead(200, { 'Content-Type': rep.format === 'CSV' ? 'text/csv; charset=utf-8' : rep.format === 'PDF' ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'Content-Disposition': 'attachment; filename="' + path.basename(rep.file_name) + '"' });
   fs.createReadStream(f).pipe(res);
 });
 r.get('/reports/:id/preview', requirePerm('reports:read'), async function (req) {
@@ -104,6 +166,10 @@ r.get('/reports/:id/preview', requirePerm('reports:read'), async function (req) 
   if (!rep) throw notFound();
   const f = path.join(config.reportDir, path.basename(rep.file_name));
   if (!fs.existsSync(f)) throw notFound('Report file missing');
+  if (rep.format === 'PDF') {
+    const pj = f.replace(/\.pdf$/, '.preview.json');
+    return { report: rep, sheets: fs.existsSync(pj) ? JSON.parse(fs.readFileSync(pj, 'utf8')) : {} };
+  }
   const wb = XLSX.readFile(f);
   const out = {}; wb.SheetNames.forEach(function (n) { out[n] = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1 }).slice(0, 101); });
   return { report: rep, sheets: out };
@@ -113,15 +179,17 @@ r.del('/reports/:id', requirePerm('reports:write'), async function (req) {
   if (!rep) throw notFound();
   const f = path.join(config.reportDir, path.basename(rep.file_name));
   if (fs.existsSync(f)) fs.unlinkSync(f);
+  const pj = f.replace(/\.pdf$/, '.preview.json');
+  if (pj !== f && fs.existsSync(pj)) fs.unlinkSync(pj);
   await db.query('DELETE FROM reports WHERE id=?', [rep.id]);
   await audit(req, 'delete', 'reports', rep.id);
   return { ok: true };
 });
 
 // ---------------- Settings & system ----------------
-const SETTING_KEYS = /^(system\.name|system\.timezone|system\.date_format|backup\.auto|backup\.time|retention\.days|notify\.alarm|notify\.email|notify\.system_log|auth\.face_login|cost\.[a-z_]+|budget\.[a-z_]+|carbon\.[a-z_]+|erp\.[a-z_]+|cps\.climate_tolerance_(?:temp|hum)|cps\.climate_(?:good|watch)_pct|cps\.valid_ranges|ai\.(?:auto_retrain|min_new_batches|min_new_scouting|promote_margin|drift_factor|action_risk_pct|disease_hum_delta)|irrigation\.(?:moisture_min|moisture_max|skip_empty|stage_scaling)|control\.(?:min_dwell_s|lux_to_ppfd|lights_start|photoperiod_h|co2_min_lux|co2_vent_inhibit)|energy\.(?:tariff|co2_price_kg|co2_kg_h|produce_value_kg|auto_apply|max_dli_cut_pct|optimise_hour)|vision\.alert_pct|sim\.outdoor)$/;
+const SETTING_KEYS = /^(system\.name|system\.timezone|system\.date_format|backup\.auto|backup\.time|backup\.encrypt|retention\.days|notify\.alarm|notify\.email|notify\.system_log|auth\.face_login|cost\.[a-z_]+|budget\.[a-z_]+|carbon\.[a-z_]+|erp\.[a-z_]+|cps\.climate_tolerance_(?:temp|hum)|cps\.climate_(?:good|watch)_pct|cps\.valid_ranges|ai\.(?:auto_retrain|min_new_batches|min_new_scouting|promote_margin|drift_factor|action_risk_pct|disease_hum_delta)|irrigation\.(?:moisture_min|moisture_max|skip_empty|stage_scaling)|control\.(?:min_dwell_s|lux_to_ppfd|lights_start|photoperiod_h|co2_min_lux|co2_vent_inhibit)|energy\.(?:tariff|co2_price_kg|co2_kg_h|produce_value_kg|auto_apply|max_dli_cut_pct|optimise_hour)|vision\.alert_pct|sim\.outdoor)$/;
 /** On/off settings (stored as 'true' / 'false'). */
-const BOOL_KEYS = ['energy.auto_apply', 'ai.auto_retrain', 'auth.face_login', 'erp.auto_plan_production', 'erp.auto_purchase_drafts', 'irrigation.skip_empty', 'irrigation.stage_scaling'];
+const BOOL_KEYS = ['backup.encrypt', 'energy.auto_apply', 'ai.auto_retrain', 'auth.face_login', 'erp.auto_plan_production', 'erp.auto_purchase_drafts', 'irrigation.skip_empty', 'irrigation.stage_scaling'];
 
 r.get('/settings', requirePerm('settings:read'), async function () {
   const rows = await db.query('SELECT skey, svalue FROM settings ORDER BY skey');
@@ -206,14 +274,66 @@ function bin(name) { return config.mysqlBin ? path.join(config.mysqlBin, name + 
 function dbArgs() { const a = ['--host=' + config.db.host, '--port=' + config.db.port, '--user=' + config.db.user, '--default-character-set=utf8mb4']; return a; }
 function dbEnv() { return Object.assign({}, process.env, { MYSQL_PWD: config.db.password || '' }); }
 
+/*
+ * Backup encryption (SRS 8.3). A backup file is "ghn_<time>.sql.enc":
+ *   "GHNENC1\n" (8 bytes) | key id (8 bytes, first bytes of SHA-256 of the key) | IV (12 bytes) | AES-256-GCM ciphertext | tag (16 bytes)
+ * The key is GHN_BACKUP_KEY (64 hex characters) or, when unset, a random key kept in <data>/.backup_key.
+ * Keep a copy of the key away from this PC: without it an encrypted backup cannot be restored anywhere.
+ * Setting backup.encrypt = false writes plain .sql dumps (older plain backups stay restorable).
+ */
+const ENC_MAGIC = Buffer.from('GHNENC1\n');
+const ENC_HEAD = ENC_MAGIC.length + 8 + 12, ENC_TAG = 16;
+function backupKey() {
+  if (process.env.GHN_BACKUP_KEY) {
+    if (!/^[0-9a-fA-F]{64}$/.test(process.env.GHN_BACKUP_KEY)) throw new Error('GHN_BACKUP_KEY must be 64 hexadecimal characters');
+    return { key: Buffer.from(process.env.GHN_BACKUP_KEY, 'hex'), source: 'env' };
+  }
+  const kf = path.join(config.dataDir, '.backup_key');
+  if (!fs.existsSync(kf)) fs.writeFileSync(kf, crypto.randomBytes(32).toString('hex') + '\n', { mode: 0o600 });
+  const hex = fs.readFileSync(kf, 'utf8').trim();
+  if (!/^[0-9a-fA-F]{64}$/.test(hex)) throw new Error('Backup key file is damaged: ' + kf);
+  return { key: Buffer.from(hex, 'hex'), source: 'file' };
+}
+function keyId(key) { return crypto.createHash('sha256').update(key).digest().slice(0, 8); }
+async function encryptBackups() { const row = await db.one("SELECT svalue FROM settings WHERE skey='backup.encrypt'"); return !row || row.svalue !== 'false'; }
+/** Header of an encrypted backup, or null for a plain dump. */
+function readEncHeader(file) {
+  const fd = fs.openSync(file, 'r');
+  try { const b = Buffer.alloc(ENC_HEAD); const n = fs.readSync(fd, b, 0, ENC_HEAD, 0); if (n < ENC_HEAD || !b.slice(0, ENC_MAGIC.length).equals(ENC_MAGIC)) return null; return { keyId: b.slice(ENC_MAGIC.length, ENC_MAGIC.length + 8), iv: b.slice(ENC_MAGIC.length + 8, ENC_HEAD) }; }
+  finally { fs.closeSync(fd); }
+}
+/** Decrypting read stream of an encrypted backup (the GCM tag is checked when the stream ends). */
+function decryptStream(file) {
+  const h = readEncHeader(file);
+  if (!h) throw conflict('Not an encrypted backup');
+  const k = backupKey();
+  if (!keyId(k.key).equals(h.keyId)) throw conflict('This backup was encrypted with a different key (key id ' + h.keyId.toString('hex') + '; current key id ' + keyId(k.key).toString('hex') + '). Set GHN_BACKUP_KEY to the key that made it.');
+  const size = fs.statSync(file).size;
+  if (size < ENC_HEAD + ENC_TAG) throw conflict('Encrypted backup is truncated');
+  const tag = Buffer.alloc(ENC_TAG); const fd = fs.openSync(file, 'r'); fs.readSync(fd, tag, 0, ENC_TAG, size - ENC_TAG); fs.closeSync(fd);
+  const dec = crypto.createDecipheriv('aes-256-gcm', k.key, h.iv); dec.setAuthTag(tag);
+  return fs.createReadStream(file, { start: ENC_HEAD, end: size - ENC_TAG - 1 }).pipe(dec);
+}
+
 let backupRunning = false;
 function runBackup(userId) {
+  return encryptBackups().then(function (enc) { return runBackupAs(userId, enc); });
+}
+function runBackupAs(userId, enc) {
   if (backupRunning) return Promise.reject(conflict('A backup is already running'));
   backupRunning = true;
   return new Promise(function (resolve, reject) {
-    const name = 'ghn_' + db.now().replace(/[: ]/g, '-') + '.sql';
+    const name = 'ghn_' + db.now().replace(/[: ]/g, '-') + (enc ? '.sql.enc' : '.sql');
     const file = path.join(config.backupDir, name);
     const out = fs.createWriteStream(file);
+    let cipher = null;
+    if (enc) {
+      let k;
+      try { k = backupKey(); } catch (e) { backupRunning = false; out.destroy(); reject(e); return; }
+      const iv = crypto.randomBytes(12);
+      cipher = crypto.createCipheriv('aes-256-gcm', k.key, iv);
+      out.write(Buffer.concat([ENC_MAGIC, keyId(k.key), iv]));
+    }
     const p = spawn(bin('mysqldump'), dbArgs().concat(['--single-transaction', '--routines', '--hex-blob', '--databases', config.db.database]), { env: dbEnv() });
     let err = '', exitCode = null, pending = 2;
     // Finish only after BOTH the process has exited and the file stream has flushed.
@@ -229,10 +349,14 @@ function runBackup(userId) {
         const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
         fs.writeFileSync(file + '.sha256', hash + '  ' + name + '\n'); // sidecar survives restores of the catalogue table
         const ins = await db.query("INSERT INTO backups (file_name, size_bytes, sha256, status, created_by) VALUES (?,?,?,'ok',?)", [name, size, hash, userId || null]);
-        resolve({ id: ins.insertId, file_name: name, size_bytes: size, sha256: hash });
+        resolve({ id: ins.insertId, file_name: name, size_bytes: size, sha256: hash, encrypted: !!enc });
       } catch (e) { reject(e); } finally { backupRunning = false; }
     };
-    p.stdout.pipe(out);
+    if (cipher) {
+      p.stdout.pipe(cipher);
+      cipher.pipe(out, { end: false });
+      cipher.on('end', function () { out.end(cipher.getAuthTag()); });
+    } else p.stdout.pipe(out);
     out.on('finish', done);
     p.stderr.on('data', function (d) { err += d; });
     p.on('error', function (e) { backupRunning = false; out.destroy(); reject(new Error('mysqldump not available: ' + e.message + ' (set GHN_MYSQL_BIN)')); });
@@ -241,15 +365,24 @@ function runBackup(userId) {
 }
 /** Backup catalogue = dump files on disk with their .sha256 sidecar (a dump cannot contain its own catalogue row). */
 function listBackupFiles() {
-  return fs.readdirSync(config.backupDir).filter(function (f) { return /^ghn_[\d-]+\.sql$/.test(f); }).map(function (f) {
+  return fs.readdirSync(config.backupDir).filter(function (f) { return /^ghn_[\d-]+\.sql(\.enc)?$/.test(f); }).map(function (f) {
     const full = path.join(config.backupDir, f); const st = fs.statSync(full);
     const side = full + '.sha256';
-    return { file_name: f, size_bytes: st.size, created_at: db.formatDate(st.mtime), sha256: fs.existsSync(side) ? fs.readFileSync(side, 'utf8').split(/\s+/)[0] : null };
+    return { file_name: f, size_bytes: st.size, created_at: db.formatDate(st.mtime), sha256: fs.existsSync(side) ? fs.readFileSync(side, 'utf8').split(/\s+/)[0] : null, encrypted: /\.enc$/.test(f) };
   }).sort(function (a, b) { return a.file_name < b.file_name ? 1 : -1; });
 }
 r.get('/backups', requirePerm('system:backup'), async function () {
   const failed = await db.query("SELECT file_name, message, created_at FROM backups WHERE status='failed' ORDER BY id DESC LIMIT 20");
-  return { rows: listBackupFiles().map(function (b) { b.status = b.sha256 ? 'ok' : 'unverified'; return b; }), failed: failed };
+  let enc = { enabled: await encryptBackups(), key_id: null, key_source: null, error: null };
+  try { const k = backupKey(); enc.key_id = keyId(k.key).toString('hex'); enc.key_source = k.source; } catch (e) { enc.error = e.message; }
+  return { rows: listBackupFiles().map(function (b) { b.status = b.sha256 ? 'ok' : 'unverified'; return b; }), failed: failed, encryption: enc };
+});
+/** The backup key, to keep in a safe place away from this PC (audited). */
+r.get('/backups/key', requirePerm('system:backup'), async function (req) {
+  const k = backupKey();
+  await audit(req, 'export_key', 'backups', null, { key_id: keyId(k.key).toString('hex') });
+  return { key_hex: k.key.toString('hex'), key_id: keyId(k.key).toString('hex'), source: k.source,
+    note: 'Store this key offline. To restore on another PC set GHN_BACKUP_KEY to this value (or put it in <data>/.backup_key).' };
 });
 r.post('/backups', requirePerm('system:backup'), async function (req) { const res = await runBackup(req.user.id); await audit(req, 'backup', 'backups', res.id); return res; });
 /** Restore verifies the SHA-256 sidecar before replaying the dump. A safety backup is taken first. */
@@ -262,6 +395,14 @@ r.post('/backups/restore', requirePerm('system:backup'), async function (req) {
   const file = path.join(config.backupDir, bk.file_name);
   const hash = crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
   if (hash !== bk.sha256) throw conflict('Backup integrity check failed (SHA-256 mismatch) - restore refused');
+  if (bk.encrypted) {
+    // full authentication pass before anything reaches the database (GCM checks the tag at the end)
+    await new Promise(function (resolve, reject) {
+      let st; try { st = decryptStream(file); } catch (e) { reject(e); return; }
+      st.on('data', function () {}); st.on('end', resolve);
+      st.on('error', function () { reject(conflict('Encrypted backup failed authentication (wrong key or damaged file) - restore refused')); });
+    });
+  }
   const safety = await runBackup(req.user.id);
   await audit(req, 'restore', 'backups', null, { file: bk.file_name, safety_backup: safety.file_name });
   await new Promise(function (resolve, reject) {
@@ -271,7 +412,9 @@ r.post('/backups/restore', requirePerm('system:backup'), async function (req) {
     p.stdin.on('error', function (e) { err += ' [stdin ' + e.code + ']'; }); // client exited early: reported via close code
     p.on('error', reject);
     p.on('close', function (code) { if (code === 0) resolve(); else { console.error('[restore] mysql exited ' + code + ': ' + err); reject(new Error('Restore failed: ' + err.slice(0, 300))); } });
-    fs.createReadStream(file).pipe(p.stdin);
+    const src = bk.encrypted ? decryptStream(file) : fs.createReadStream(file);
+    src.on('error', function (e) { err += ' [read ' + e.message + ']'; try { p.kill(); } catch (x) { /* ignore */ } });
+    src.pipe(p.stdin);
   });
   // The audit table was replaced by the dump: record the restore again in the restored database.
   await audit(req, 'restore', 'backups', null, { file: bk.file_name, safety_backup: safety.file_name });

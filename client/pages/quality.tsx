@@ -6,6 +6,7 @@ import { num, dt, d } from '../lib/format';
 import { Panel, Kpi, Async, Pill, Btn, Table, Select, Tabs, Modal } from '../components/ui';
 import { BarChart, LineChart } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
+import { RecallsTab } from '../components/recalls';
 
 /** New inspection: results are judged server-side against the crop's quality standards. */
 function InspectionForm({ onClose, onSaved }: { onClose: () => void; onSaved: (r: any) => void }) {
@@ -111,7 +112,8 @@ export default function Quality() {
         <Kpi icon={<FileWarning size={24} />} color="var(--critical)" label={L('Open NCRs', '未关闭不合格')} value={s.open_ncr} />
         <Kpi icon={<Clock size={24} />} color="var(--warning)" label={L('Active CAPA', '进行中CAPA')} value={s.capa_active} sub={s.capa_overdue ? <span className="down">{s.capa_overdue} {L('overdue', '已逾期')}</span> : undefined} />
       </div>}</Async>
-      <Tabs value={tab} onChange={setTab} tabs={[{ key: 'overview', label: L('Overview', '概览') }, { key: 'inspections', label: L('Inspections', '检验记录') }, { key: 'ncr', label: L('NCR & CAPA', '不合格与纠正预防') }, { key: 'standards', label: L('Standards', '质量标准') }]} />
+      <Tabs value={tab} onChange={setTab} tabs={[{ key: 'overview', label: L('Overview', '概览') }, { key: 'inspections', label: L('Inspections', '检验记录') }, { key: 'ncr', label: L('NCR & CAPA', '不合格与纠正预防') }, { key: 'standards', label: L('Standards', '质量标准') }, { key: 'recalls', label: L('Recalls', '召回管理') }]} />
+      {tab === 'recalls' && <RecallsTab canWrite={w} />}
       {tab === 'overview' && <Async q={stats}>{(s) => <>
         <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)' }}>
           <Panel title={L('Pass Rate by Parameter (this month)', '各参数合格率（本月）')}><BarChart x={s.by_parameter.map((p: any) => p.parameter)} series={[{ name: L('Pass rate %', '合格率 %'), color: 'var(--s1)', values: s.by_parameter.map((p: any) => p.pass_rate) }]} unit="%" digits={1} /></Panel>

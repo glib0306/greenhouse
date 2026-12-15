@@ -8,6 +8,7 @@ import { BarChart, LineChart, Legend, SERIES } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { useLookup } from '../lib/catalogs';
 import { money, CUR, PeriodBar, InvoiceList, PaymentForm, RankBars } from '../components/erp';
+import { LedgerTab } from '../components/ledger';
 
 
 export default function Finance() {
@@ -55,7 +56,7 @@ export default function Finance() {
         <Kpi icon={<ArrowUpFromLine size={24} />} color="var(--warning)" label={L('Cash Out (bills)', '现金流出（账单）')} value={num(s.cash_out)} unit={CUR} title={L('Supplier bills paid in the period. Payroll and expenses are not included.', '期间支付的供应商账单，不含工资和费用。')} />
         <Kpi icon={<Landmark size={24} />} color="var(--serious)" label={L('Open Receivables', '未收应收款')} value={num(s.ar_aging.total)} unit={CUR} sub={<span className="muted">{L('Payables', '应付')} {num(s.ap_aging.total)}</span>} title={L('Balances today, independent of the period', '当前余额，与所选期间无关')} />
       </div>; }}</Async>
-      <Tabs value={tab} onChange={(k) => { setTab(k); setPage(1); }} tabs={[{ key: 'overview', label: L('Profit & Loss', '损益') }, { key: 'invoices', label: L('Invoices', '发票') }, { key: 'payments', label: L('Payments', '收付款') }, { key: 'expenses', label: L('Expenses', '费用') }, { key: 'batches', label: L('Batch Profitability', '批次盈利') }]} />
+      <Tabs value={tab} onChange={(k) => { setTab(k); setPage(1); }} tabs={[{ key: 'overview', label: L('Profit & Loss', '损益') }, { key: 'invoices', label: L('Invoices', '发票') }, { key: 'payments', label: L('Payments', '收付款') }, { key: 'expenses', label: L('Expenses', '费用') }, { key: 'batches', label: L('Batch Profitability', '批次盈利') }, { key: 'ledger', label: L('General Ledger', '总账') }]} />
 
       {tab === 'overview' && <Async q={sum}>{(s) => { const pl = s.pl; const line = (label: string, v: number, o?: { strong?: boolean; indent?: boolean; neg?: boolean }) => <tr><td style={{ paddingLeft: o && o.indent ? 26 : undefined }}>{o && o.strong ? <b>{label}</b> : label}</td><td className="num">{o && o.strong ? <b className={v < 0 ? 'down' : ''}>{money(v)}</b> : <span className={o && o.neg ? 'dim' : ''}>{o && o.neg && v ? '(' + money(v) + ')' : money(v)}</span>}</td><td className="num dim">{pl.revenue ? num(100 * v / pl.revenue, 1) + '%' : ''}</td></tr>;
         return <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.1fr) minmax(0,1.4fr)', alignItems: 'start' }}>
@@ -125,6 +126,7 @@ export default function Finance() {
         </>}</Async>
       </Panel>}
 
+      {tab === 'ledger' && <LedgerTab from={from} to={to} />}
       {tab === 'batches' && <Panel title={L('Batch Profitability (last 180 days)', '批次盈利（近180天）')}>
         <p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Cost = materials issued + labour hours × rate + the batch’s area share of its greenhouse’s energy and water. Revenue = sales order lines that reference the batch.', '成本 = 领用物料 + 工时 × 工资率 + 按面积分摊的温室能耗和用水。收入 = 引用该批次的销售订单行。')}</p>
         <Async q={bc}>{(b) => <Table rows={b.rows} rowKey={(r: any) => r.batch_no} empty={L('No batches in the period', '期间无批次')} columns={[

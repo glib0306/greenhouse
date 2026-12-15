@@ -130,7 +130,9 @@ async function autostartDatabase(cfg) {
   if (host !== '127.0.0.1' && host !== 'localhost') return false; // only ever a server on this machine
   const exe = path.join(bin, 'mysqld.exe');
   if (!fs.existsSync(exe) || !fs.existsSync(dataDir)) return false;
-  const args = ['--no-defaults', '--datadir=' + dataDir, '--port=' + (cfg.GHN_DB_PORT || 3306), '--bind-address=127.0.0.1', '--innodb-flush-log-at-trx-commit=2'];
+  const args = ['--no-defaults', '--datadir=' + dataDir, '--port=' + (cfg.GHN_DB_PORT || 3306), '--bind-address=127.0.0.1', '--innodb-flush-log-at-trx-commit=2',
+    // Windows native async I/O made MariaDB 10.4 abort at startup (os0file.cc 'Failing assertion: slot') on 2026-12-15; synchronous I/O avoids it.
+    '--innodb-use-native-aio=0'];
   const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: true });
   child.unref(); // the database keeps running after this app closes, like any server
   for (let i = 0; i < 30; i++) { await sleep(1000); if (await tcpOpen(host, Number(cfg.GHN_DB_PORT || 3306), 1000)) return true; }

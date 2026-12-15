@@ -590,6 +590,107 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
   check('saving an unchanged flow changes no rule', save0.status === 200 && save0.body.created === 0 && save0.body.updated === 0 && save0.body.deleted === 0, save0.body && { c: save0.body.created, u: save0.body.updated, d: save0.body.deleted });
   }
 
+  { // SRS v1.0 step 1: roles, farm level, training and safety, general ledger, recalls, encrypted backups, PDF reports
+    console.log('SRS step 1: roles, farms, training & safety, ledger, recalls, backups, PDF');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const roles = (await call('GET', '/roles')).body.rows;
+    const rcode = function (c) { return roles.filter(function (x) { return x.code === c; })[0]; };
+    check('SRS roles present (16, incl. auditor, quality inspector, farm manager)', roles.length >= 16 && rcode('auditor') && rcode('quality_inspector') && rcode('farm_manager') && rcode('org_admin'), roles.map(function (x) { return x.code; }));
+    check('auditor role is read-only', rcode('auditor').permissions.every(function (p) { return /:read$/.test(p); }), rcode('auditor').permissions);
+    const auName = 'smoke_aud_' + (Date.now() % 1000000);
+    const au = await call('POST', '/users', { username: auName, display_name: 'Smoke Auditor', role_id: rcode('auditor').id, password: 'Audit0r2026x', language: 'en' });
+    check('create auditor user', ok(au), au.body);
+    const auTok = (await call('POST', '/auth/login', { username: auName, password: 'Audit0r2026x' })).body.token;
+    check('auditor reads the audit log', (await call('GET', '/audit-logs?pageSize=5', null, auTok)).status === 200);
+    check('auditor reads the trial balance', (await call('GET', '/gl/trial-balance', null, auTok)).status === 200);
+    check('auditor cannot record an expense', (await call('POST', '/expenses', { exp_date: day(0), category: 'office', description: 'x', amount: 1 }, auTok)).status === 403);
+    check('auditor cannot change settings', (await call('PUT', '/settings', { 'backup.auto': 'false' }, auTok)).status === 403);
+    check('auditor cannot open a recall', (await call('POST', '/recalls', { title: 'x', reason: 'y', batch_ids: [1] }, auTok)).status === 403);
+
+    const farms0 = (await call('GET', '/farms')).body.rows;
+    check('existing sites belong to a farm', farms0.length >= 1 && (await call('GET', '/sites')).body.rows.every(function (x) { return !!x.farm_id; }), farms0);
+    const fm = await call('POST', '/farms', { org_id: farms0[0].org_id, code: 'F-T' + (Date.now() % 100000), name: 'Smoke farm', country: 'China', status: 'active' });
+    check('create farm', ok(fm), fm.body);
+    check('site needs a farm or organisation', (await call('POST', '/sites', { code: 'S-X' + (Date.now() % 100000), name: 'x', country: 'China', timezone: 'UTC', currency: 'CNY' })).status === 400);
+    const st = await call('POST', '/sites', { farm_id: fm.body.id, code: 'S-T' + (Date.now() % 100000), name: 'Smoke site', country: 'China', timezone: 'Asia/Shanghai', currency: 'CNY', unit_system: 'metric' });
+    const stRow = st.body && (await call('GET', '/sites/' + st.body.id)).body;
+    check('site takes its organisation from the farm', ok(st) && stRow.org_id === farms0[0].org_id && stRow.farm_id === fm.body.id, stRow);
+    check('farm counts its sites', (await call('GET', '/farms/' + fm.body.id)).body.sites === 1);
+
+    const emp0 = (await call('GET', '/employees?pageSize=5')).body.rows[0];
+    check('training: expiry before completion rejected', (await call('POST', '/training-records', { employee_id: emp0.id, course: 'Pesticide safety', category: 'pesticide', completed_on: day(0), expires_on: day(-5) })).status === 400);
+    const tr = await call('POST', '/training-records', { employee_id: emp0.id, course: 'Pesticide safety', category: 'pesticide', completed_on: day(-300), expires_on: day(30), certificate_no: 'PS-001', result: 'passed' });
+    const trRow = tr.body && (await call('GET', '/training-records/' + tr.body.id)).body;
+    check('training record with days to expiry', ok(tr) && Number(trRow.days_to_expiry) === 30, trRow);
+    const si = await call('POST', '/safety-incidents', { occurred_at: day(-1) + ' 10:30', incident_type: 'near_miss', severity: 'minor', description: 'Wet floor by the fertigation room', employee_id: emp0.id });
+    const siRow = si.body && (await call('GET', '/safety-incidents/' + si.body.id)).body;
+    check('safety incident numbered SI-…', ok(si) && /^SI-\d{4}-\d{4}$/.test(siRow.incident_no) && siRow.status === 'open', siRow);
+    check('closing an incident needs a corrective action', (await call('PUT', '/safety-incidents/' + si.body.id, { status: 'closed' })).status === 400);
+    await call('PUT', '/safety-incidents/' + si.body.id, { status: 'closed', corrective_action: 'Drain cover fitted, anti-slip mat' });
+    check('incident closed with a timestamp', !!(await call('GET', '/safety-incidents/' + si.body.id)).body.closed_at);
+
+    // general ledger
+    const un = (await call('GET', '/gl/unposted')).body;
+    check('unposted finance documents found', un.total > 0 && un.by_source.invoice > 0, un);
+    const po1 = await call('POST', '/gl/post-operations', {});
+    check('post operations creates journals', po1.status === 200 && po1.body.posted === un.total, po1.body);
+    const po2 = await call('POST', '/gl/post-operations', {});
+    check('posting again creates nothing (once per document)', po2.status === 200 && po2.body.posted === 0, po2.body);
+    const tb = (await call('GET', '/gl/trial-balance')).body;
+    check('trial balance agrees', tb.balanced && tb.total_debit > 0, { d: tb.total_debit, c: tb.total_credit });
+    const gs = (await call('GET', '/gl/summary')).body;
+    check('balance sheet balances (assets = liabilities + equity + earnings)', Math.abs(gs.balance.check) < 0.01, gs.balance);
+    const accts = (await call('GET', '/gl-accounts?pageSize=100')).body.rows;
+    const acc = function (c) { return accts.filter(function (a) { return a.code === c; })[0].id; };
+    check('journal must balance', (await call('POST', '/gl/journals', { entry_date: day(0), memo: 'x', lines: [{ account_id: acc('1000'), debit: 100 }, { account_id: acc('3000'), credit: 90 }] })).status === 400);
+    check('journal needs two lines', (await call('POST', '/gl/journals', { entry_date: day(0), memo: 'x', lines: [{ account_id: acc('1000'), debit: 100 }] })).status === 400);
+    check('line with both debit and credit rejected', (await call('POST', '/gl/journals', { entry_date: day(0), memo: 'x', lines: [{ account_id: acc('1000'), debit: 5, credit: 5 }, { account_id: acc('3000'), credit: 0 }] })).status === 400);
+    const mj = await call('POST', '/gl/journals', { entry_date: day(0), memo: 'Owner capital', lines: [{ account_id: acc('1000'), debit: 5000 }, { account_id: acc('3000'), credit: 5000 }] });
+    check('manual journal posted (JE-…)', ok(mj) && /^JE-/.test((await call('GET', '/gl/journals/' + mj.body.id)).body.journal_no), mj.body);
+    const led = (await call('GET', '/gl/accounts/' + acc('3000') + '/ledger')).body;
+    check('account ledger shows the journal with a running balance', led.rows.some(function (x) { return x.journal_id === mj.body.id; }) && led.closing >= 5000, led.closing);
+    check('void needs a reason', (await call('POST', '/gl/journals/' + mj.body.id + '/void', {})).status === 400);
+    check('void manual journal', (await call('POST', '/gl/journals/' + mj.body.id + '/void', { reason: 'smoke test' })).status === 200);
+    check('voided journal leaves the ledger', !(await call('GET', '/gl/accounts/' + acc('3000') + '/ledger')).body.rows.some(function (x) { return x.journal_id === mj.body.id; }));
+    const autoJ = (await call('GET', '/gl/journals?source_type=invoice&pageSize=1')).body.rows[0];
+    check('automatic journal cannot be voided', (await call('POST', '/gl/journals/' + autoJ.id + '/void', { reason: 'x' })).status === 409);
+    check('system account keeps its code', (await call('PUT', '/gl-accounts/' + acc('1100'), { code: '1199' })).status === 400);
+    check('trial balance still agrees', (await call('GET', '/gl/trial-balance')).body.balanced);
+
+    // recall over the batch sold on the smoke-test sales order
+    const rb = avail[0].id; // the batch sold on the smoke-test sales order
+    
+    check('recall needs batches', (await call('POST', '/recalls', { title: 'x', reason: 'y', recall_class: 'II', batch_ids: [] })).status === 400);
+    const rc = await call('POST', '/recalls', { title: 'Smoke recall', reason: 'Residue above MRL in a sample', recall_class: 'II', is_drill: true, batch_ids: [rb] });
+    check('recall draft traces the customer order', ok(rc) && /^RC-/.test(rc.body.recall_no) && rc.body.contacts >= 1, rc.body);
+    let rd = (await call('GET', '/recalls/' + rc.body.id)).body;
+    const ct = rd.contacts.filter(function (x) { return x.sales_order_id === so.body.id; })[0];
+    check('trace reaches the smoke-test customer', !!ct && ct.customer_id === cust.body.id, rd.contacts);
+    check('no customer contact before the recall is opened', (await call('PUT', '/recalls/' + rc.body.id + '/contacts/' + ct.id, { status: 'notified' })).status === 409);
+    check('open recall', (await call('POST', '/recalls/' + rc.body.id + '/open')).status === 200);
+    check('cannot close while customers are not notified', (await call('POST', '/recalls/' + rc.body.id + '/close', { root_cause: 'a', corrective_action: 'b' })).status === 409);
+    check('recovered qty cannot exceed the order line', (await call('PUT', '/recalls/' + rc.body.id + '/contacts/' + ct.id, { qty_recovered: Number(ct.qty_shipped) + 1 })).status === 400);
+    rd = (await call('GET', '/recalls/' + rc.body.id)).body;
+    for (const c of rd.contacts) await call('PUT', '/recalls/' + rc.body.id + '/contacts/' + c.id, { status: 'recovered', qty_recovered: Number(c.qty_shipped) });
+    check('closing needs a root cause', (await call('POST', '/recalls/' + rc.body.id + '/close', { corrective_action: 'b' })).status === 400);
+    check('close recall', (await call('POST', '/recalls/' + rc.body.id + '/close', { root_cause: 'Spray drift from Z2', corrective_action: 'Buffer row, PHI check at dispatch' })).status === 200);
+    rd = (await call('GET', '/recalls/' + rc.body.id)).body;
+    check('recall effectiveness 100 %', rd.status === 'closed' && rd.stats.effectiveness_pct === 100, rd.stats);
+    check('closed recall cannot be deleted', (await call('DELETE', '/recalls/' + rc.body.id)).status === 409);
+
+    // encrypted backups and PDF reports
+    const bl = (await call('GET', '/backups')).body;
+    check('backup encryption on with a key id', bl.encryption && bl.encryption.enabled && /^[0-9a-f]{16}$/.test(bl.encryption.key_id), bl.encryption);
+    const bk = await call('POST', '/backups');
+    check('backup written encrypted (.sql.enc)', ok(bk) && bk.body.encrypted && /\.sql\.enc$/.test(bk.body.file_name), bk.body);
+    const key = (await call('GET', '/backups/key')).body;
+    check('backup key exportable (64 hex)', /^[0-9a-f]{64}$/.test(key.key_hex) && key.key_id === bl.encryption.key_id);
+    const pdf = await call('POST', '/reports', { report_type: 'quality', period_start: day(-30), period_end: day(0), format: 'pdf', language: 'zh' });
+    check('PDF report generated', ok(pdf) && /\.pdf$/.test(pdf.body.file_name), pdf.body);
+    const pv = await call('GET', '/reports/' + pdf.body.id + '/preview');
+    check('PDF report preview', pv.status === 200 && pv.body.report.format === 'PDF' && Object.keys(pv.body.sheets).length > 1, pv.body && Object.keys(pv.body.sheets || {}));
+  }
+
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })().catch(function (e) { console.error(e); process.exit(1); });
