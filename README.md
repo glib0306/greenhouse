@@ -287,6 +287,12 @@ Pushed changes run through the normal API under the user's own account: the same
 
 Verified on a freshly created and seeded database: `npm test` 375 / 375 (32 new checks), including an HTTPS request verified against the CA, a client without the CA refused, conflict detection and both resolutions, idempotent retries, permission checks on pushes, delete propagation and device revocation.
 
+### SRS v1.0 step 3: Android field app (15 December 2026)
+
+`client/android` is a Java Android app (Android 5.0+) for greenhouse workers: open tasks (start, complete, labour hours, notes), scouting records, harvest records, and a Sync tab that lists every change made on the phone with the server's answer. It works offline on a local SQLite copy and syncs with protocol v1 when the server is reachable. With an `https://` address the app downloads the server's CA once, shows its fingerprint for the user to compare with Settings → Network & Sync, and from then on trusts the server only through that CA. Details: [client/android/README.md](client/android/README.md).
+
+`npm run build:android` builds it offline (Gradle 5.4.1 and Android Gradle Plugin 3.4.0 from the local Gradle cache, JDK 11 from Android Studio) into `release/Greenhouse IIMS-Field-1.0.0-debug.apk` and runs the unit tests. Verified: 9 sync-engine tests against an in-memory protocol server, and 2 live tests of the app's own code against a running server over HTTPS (pinned CA accepted, a different real CA refused, snapshot, task update, batch event, conflict). Not verified: the screens on a phone or emulator (none on this PC). The APK is debug-signed.
+
 ### ISO 9001 records (API only)
 
 The ISO 9001 Compliance page has been removed from the interface. The backend part is unchanged: the `qms_*` tables, the `/compliance` API routes and the `compliance` / `compliance:approve` permissions remain, so existing records are kept and the page can be restored later.
@@ -416,7 +422,7 @@ The libraries are installed and verified (§1). The device-integration libraries
 ### Also not implemented
 
 - Android app (SRS: Java Android)
-- The Android app itself (the sync protocol it will use is in place) and server-to-server replication between sites
+- Server-to-server replication between sites; a release-signed Android build
 - Image-based disease, pest and nutrient classifiers and fruit counting (needs labelled crop photos)
 - Signed installer and model packages
 - Robotics
@@ -439,14 +445,15 @@ The libraries are installed and verified (§1). The device-integration libraries
 client/                 everything the user sees
   pages/ components/ lib/ styles/   Next.js UI (static export in the desktop app)
   desktop/              Electron shell (main.js, preload, config template, icon)
+  android/              Android field app (Java; offline SQLite copy + sync protocol v1)
 server/                 everything that runs behind the API
   src/                  API, CPS engine, adapters, simulator, ONNX inference
   scripts/              init-db, seed, smoke-test (incl. ERP, value chain and ISO 9001 flows), simulators
   analytics/            Python 3.7 trainers (forecast, vision, harvest, fertigation); models/ (ONNX + JSON cards); pylib/ (local pip --target, not in git)
   database/             schema.sql; greenhouse.sql (demo database dump, import with mysql < greenhouse.sql); crop-photos/ (starter crop photos)
-  tools/                dev.js (API + UI together), build-desktop.js, merge-modules.js
+  tools/                dev.js (API + UI together), build-desktop.js, build-android.js, merge-modules.js
 node_modules/           one shared dependency tree for client and server
-data/                   backups/, reports/, logs, generated JWT secret (keep private)
+data/                   backups/, reports/, logs, tls/ (HTTPS keys), generated JWT secret and backup key (keep private)
 ```
 
 ## 8. Backup and restore

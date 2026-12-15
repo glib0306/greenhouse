@@ -19,6 +19,7 @@
     "test": "node server/scripts/smoke-test.js",
     "user:reset-password": "node server/scripts/reset-password.js",
     "test:adapters": "node server/scripts/adapter-test.js",
-    "build:desktop": "node server/tools/build-desktop.js"
+    "build:desktop": "node server/tools/build-desktop.js",
+    "build:android": "node server/tools/build-android.js"
   }
 }
