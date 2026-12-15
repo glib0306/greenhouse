@@ -125,7 +125,7 @@ npm run backend     :: API only
 npm run frontend    :: UI only (next dev)
 npm run build       :: production build of the UI, then:  npm start
 npm run typecheck   :: tsc --noEmit for the UI
-npm test            :: backend smoke test (375 checks against a running API; add --slow for the disconnect/recovery test)
+npm test            :: backend smoke test (400 checks against a running API; add --slow for the disconnect/recovery test)
 npm run test:adapters :: Modbus TCP/RTU, MQTT and OPC UA adapters against in-process test peers (no database)
 ```
 
@@ -293,6 +293,20 @@ Verified on a freshly created and seeded database: `npm test` 375 / 375 (32 new 
 
 `npm run build:android` builds it offline (Gradle 5.4.1 and Android Gradle Plugin 3.4.0 from the local Gradle cache, JDK 11 from Android Studio) into `release/Greenhouse IIMS-Field-1.0.0-debug.apk` and runs the unit tests. Verified: 9 sync-engine tests against an in-memory protocol server, and 2 live tests of the app's own code against a running server over HTTPS (pinned CA accepted, a different real CA refused, snapshot, task update, batch event, conflict). Not verified: the screens on a phone or emulator (none on this PC). The APK is debug-signed.
 
+### SRS v1.0 step 4: diagnosis from photos (15 December 2026)
+
+Crop Vision → **Diagnosis from photos** names the disease, pest, nutrient deficiency or other problem a photo most likely shows (SRS 3.7, 4.2, 4.3). **No diagnosis model ships with the system**: a useful model must be trained on real, labelled photos of the crops grown here, and none exist yet. What is in place is everything around the model:
+
+| Part | What it does |
+|---|---|
+| Confirming photos | For each photo a person records what is really on the plant: healthy, a pest or disease from the catalogue, a deficiency (N, P, K, Ca, Mg, Fe, Mn, B), abiotic damage or not identified. Confirmed photos are the ground truth for validation and training. |
+| Training set export | Confirmed photos are written to `data/exports/diagnosis-<time>/<label>/<id>.png` with `labels.csv`, for training an image classifier (e.g. MobileNet, EfficientNet) on another machine. |
+| Model packages | A model arrives as one signed `.ghnmodel` file (ONNX model, model card with crops, labels, input size and normalisation, the publisher's training and validation figures, Ed25519 signature) on a USB stick or in `data/model-inbox`. `server/tools/model-package.js` creates publisher keys, signs and verifies packages. Only packages signed by a key listed under Trusted publishers (added by a user with settings:write) are accepted; unsigned, tampered or unknown-publisher packages are refused. |
+| Local validation | Before use, the model is run on every photo confirmed on this site: accuracy, per-label precision and recall, confusion matrix. Activation needs at least `ai.diagnosis_min_validation` photos (30) and `ai.diagnosis_min_accuracy` (85 %); otherwise only with an override and a written reason, which is recorded and shown with every result. |
+| Results | Top label and two alternatives with probabilities, "uncertain" below `ai.diagnosis_uncertain_p` (0.6) or when the top two are close, a warning when the crop is not among the model's crops, and how to verify on the plant. Nothing is treated or recorded automatically; the person confirms. |
+
+The smoke test checks the whole pipeline with a TEST-ONLY package built by `model-package.js test-model`: it classifies by the average colour of a photo, is marked as a test model everywhere it appears, and is never installed by the system. Verified on a freshly created and seeded database: `npm test` 400 / 400 (25 new checks).
+
 ### ISO 9001 records (API only)
 
 The ISO 9001 Compliance page has been removed from the interface. The backend part is unchanged: the `qms_*` tables, the `/compliance` API routes and the `compliance` / `compliance:approve` permissions remain, so existing records are kept and the page can be restored later.
@@ -423,7 +437,7 @@ The libraries are installed and verified (§1). The device-integration libraries
 
 - Android app (SRS: Java Android)
 - Server-to-server replication between sites; a release-signed Android build
-- Image-based disease, pest and nutrient classifiers and fruit counting (needs labelled crop photos)
+- A trained diagnosis model (needs labelled photos of the crops grown here; the pipeline to confirm, export, import, validate and use one is in place) and fruit counting
 - Signed installer and model packages
 - Robotics
 - Email notifications

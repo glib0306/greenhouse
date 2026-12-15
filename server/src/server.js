@@ -45,6 +45,7 @@ mountPrivate(require('./routes/studio').router);
 mountPrivate(require('./routes/ledger').router);
 mountPrivate(tlsRoutes.router);
 mountPrivate(require('./routes/sync').router);
+mountPrivate(require('./routes/diagnosis').router);
 mountPrivate(require('./routes/recalls').router);
 const system = require('./routes/system');
 mountPrivate(system.router);
