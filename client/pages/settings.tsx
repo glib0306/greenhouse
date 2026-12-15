@@ -8,6 +8,39 @@ import { Panel, Async, Pill, Btn, Table, Tabs, Toggle, Modal, Confirm, SearchBox
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { ValueLists, PestCatalog, SensorRanges } from '../components/CatalogSettings';
 import { AppearanceControls } from '../components/AppearancePanel';
+import { CrudPanel } from '../components/crud';
+
+/** Organisation -> farm -> site (SRS GHM-001..003). Greenhouses and zones below belong to a site. */
+function OrgFarmSites({ canWrite }: { canWrite: boolean }) {
+  const { L } = useApp();
+  const [tick, setTick] = useState(0); const bump = () => setTick((x) => x + 1);
+  return <>
+    <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1fr) minmax(0,1.6fr)', alignItems: 'start', marginBottom: 14 }}>
+      <CrudPanel title={L('Organizations', '组织')} path="/organizations" noun={L('organization', '组织')} canWrite={canWrite} onChanged={bump} refreshKey={tick}
+        columns={[{ key: 'code', label: L('Code', '编码'), render: (r: any) => <b>{r.code}</b> }, { key: 'name', label: L('Name', '名称') }, { key: 'farms', label: L('Farms', '农场'), num: true }]}
+        fields={[{ name: 'code', label: L('Code', '编码'), required: true }, { name: 'name', label: L('Name', '名称'), required: true }, { name: 'name_zh', label: L('Name (ZH)', '中文名') }]} />
+      <CrudPanel title={L('Farms', '农场')} path="/farms" noun={L('farm', '农场')} canWrite={canWrite} onChanged={bump} refreshKey={tick} initial={{ status: 'active' }}
+        columns={[{ key: 'code', label: L('Code', '编码'), render: (r: any) => <b>{r.code}</b> }, { key: 'name', label: L('Name', '名称') }, { key: 'org_name', label: L('Organization', '组织') },
+          { key: 'country', label: L('Country / region', '国家 / 地区'), render: (r: any) => [r.country, r.region].filter(Boolean).join(' · ') || '—' }, { key: 'manager', label: L('Manager', '负责人'), render: (r: any) => r.manager || '—' },
+          { key: 'sites', label: L('Sites', '场地'), num: true }, { key: 'greenhouses', label: L('Greenhouses', '温室'), num: true }, { key: 'status', label: L('Status', '状态'), render: (r: any) => <Pill status={r.status} /> }]}
+        fields={[{ name: 'org_id', label: L('Organization', '组织'), type: 'select', required: true, optionsFrom: { path: '/organizations?pageSize=200', label: (r) => r.code + ' · ' + r.name } },
+          { name: 'code', label: L('Code', '编码'), required: true }, { name: 'name', label: L('Name', '名称'), required: true }, { name: 'name_zh', label: L('Name (ZH)', '中文名') },
+          { name: 'country', label: L('Country', '国家') }, { name: 'region', label: L('Region', '地区') }, { name: 'manager', label: L('Manager', '负责人') }, { name: 'area_ha', label: L('Area (ha)', '面积 (公顷)'), type: 'number' },
+          { name: 'status', label: L('Status', '状态'), type: 'select', options: [{ value: 'active', label: L('Active', '启用') }, { value: 'inactive', label: L('Inactive', '停用') }] }, { name: 'notes', label: L('Notes', '备注'), type: 'textarea', full: true }]} />
+    </div>
+    <div style={{ marginBottom: 14 }}><CrudPanel title={L('Sites', '场地')} path="/sites" noun={L('site', '场地')} canWrite={canWrite} onChanged={bump} refreshKey={tick} initial={{ unit_system: 'metric', is_local: 1, timezone: 'UTC', currency: 'USD' }}
+      columns={[{ key: 'code', label: L('Code', '编码'), render: (r: any) => <b>{r.code}</b> }, { key: 'name', label: L('Name', '名称') }, { key: 'farm_name', label: L('Farm', '农场'), render: (r: any) => r.farm_name || <span className="down">{L('No farm', '未分配农场')}</span> },
+        { key: 'loc', label: L('Location', '位置'), render: (r: any) => [r.location, r.region, r.country].filter(Boolean).join(', ') }, { key: 'timezone', label: L('Time zone', '时区') },
+        { key: 'currency', label: L('Currency', '货币') }, { key: 'unit_system', label: L('Units', '单位'), render: (r: any) => r.unit_system === 'imperial' ? L('Imperial', '英制') : L('Metric', '公制') }]}
+      fields={[{ name: 'farm_id', label: L('Farm', '农场'), type: 'select', required: true, optionsFrom: { path: '/farms?pageSize=200', label: (r) => r.code + ' · ' + r.name } },
+        { name: 'code', label: L('Code', '编码'), required: true }, { name: 'name', label: L('Name', '名称'), required: true }, { name: 'name_zh', label: L('Name (ZH)', '中文名') },
+        { name: 'country', label: L('Country', '国家'), required: true }, { name: 'region', label: L('Region', '地区') }, { name: 'location', label: L('Town / address', '城镇 / 地址') },
+        { name: 'latitude', label: L('Latitude', '纬度'), type: 'number' }, { name: 'longitude', label: L('Longitude', '经度'), type: 'number' },
+        { name: 'timezone', label: L('Time zone (IANA, e.g. Asia/Shanghai)', '时区（IANA，如 Asia/Shanghai）'), required: true }, { name: 'currency', label: L('Currency (ISO 4217, e.g. CNY)', '货币（ISO 4217，如 CNY）'), required: true },
+        { name: 'unit_system', label: L('Units', '单位'), type: 'select', options: [{ value: 'metric', label: L('Metric', '公制') }, { value: 'imperial', label: L('Imperial', '英制') }] },
+        { name: 'climate_type', label: L('Climate type', '气候类型') }]} /></div>
+  </>;
+}
 
 const DOMAINS = ['production', 'crops', 'inventory', 'quality', 'labor', 'greenhouse', 'devices', 'climate', 'irrigation', 'maintenance', 'alarms', 'reports', 'analytics', 'sales', 'purchasing', 'finance', 'hr', 'compliance', 'ai', 'scouting', 'settings', 'users'];
 const SPECIAL = ['alarms:ack', 'control:operate', 'control:mode', 'system:backup', 'compliance:approve'];
@@ -172,7 +205,7 @@ export default function Settings() {
   const zq = useApi<any>(tab === 'facility' ? '/zones?pageSize=300' : null);
   const [userForm, setUserForm] = useState<any>(null); const [roleEdit, setRoleEdit] = useState<any>(null);
   const [restore, setRestore] = useState<any>(null); const [confirmText, setConfirmText] = useState(''); const [busy, setBusy] = useState(false);
-  const [clean, setClean] = useState(false); const [fac, setFac] = useState<{ kind: string; v: any } | null>(null);
+  const [clean, setClean] = useState(false); const [keyView, setKeyView] = useState<any>(null); const [fac, setFac] = useState<{ kind: string; v: any } | null>(null);
 
   const userFields: FieldDef[] = [
     { name: 'username', label: L('Username', '用户名'), required: true, showIf: (v) => !v.id }, { name: 'display_name', label: L('Display name', '显示名称'), required: true },
@@ -238,6 +271,7 @@ export default function Settings() {
           {can('settings:write') && <Async q={st}>{(s) => <div className="mt"><SettingsForm all={Object.assign({ 'auth.face_login': 'true' }, s)} onSaved={() => st.reload(true)} keys={[{ k: 'auth.face_login', label: L('Allow face sign-in (all users)', '允许人脸登录（全部用户）'), type: 'bool' }]} /></div>}</Async>}
         </Panel>
       </div>}
+      {tab === 'facility' && <OrgFarmSites canWrite={can('settings:write')} />}
       {tab === 'facility' && <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', alignItems: 'start' }}>
         <Panel title={<span className="row"><Warehouse size={17} />{L('Greenhouses', '温室')}</span>} right={can('greenhouse:write') && <Btn size="sm" icon={<Plus size={14} />} onClick={() => setFac({ kind: 'gh', v: { site_id: 1, length_m: 80, width_m: 40, height_m: 6, area_m2: 3200 } })}>{L('Add', '新增')}</Btn>}>
           <Async q={ghq}>{(g) => <Table rows={g.rows} columns={[{ key: 'code', label: L('Code', '编码'), render: (r: any) => <b>{r.code}</b> }, { key: 'name', label: L('Name', '名称') }, { key: 'site_name', label: L('Site', '场地') }, { key: 'dim', label: L('L×W×H (m)', '长×宽×高 (m)'), render: (r: any) => num(r.length_m) + '×' + num(r.width_m) + '×' + num(r.height_m) }, { key: 'area_m2', label: L('Area m²', '面积 m²'), num: true, render: (r: any) => num(r.area_m2) }, { key: 'a', label: '', render: (r: any) => can('greenhouse:write') && <button className="act" onClick={() => setFac({ kind: 'gh', v: r })} title={L('Edit', '编辑')}><Pencil size={15} /></button> }]} />}</Async>
@@ -321,11 +355,21 @@ export default function Settings() {
       {tab === 'backup' && <Panel title={<span className="row"><Database size={17} />{L('Database Backups', '数据库备份')}</span>} right={<><Btn size="sm" icon={<Trash2 size={14} />} onClick={() => setClean(true)}>{L('Purge old data', '清理过期数据')}</Btn><Btn kind="primary" size="sm" busy={busy} icon={<HardDriveDownload size={14} />} onClick={async () => { setBusy(true); try { const r = await api('/backups', { method: 'POST' }); toast(L('Backup created: ', '备份已创建：') + r.file_name, 'success'); backups.reload(); } catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); } }}>{L('Back Up Now', '立即备份')}</Btn></>}>
         <p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Backups are mysqldump files in data/backups with a SHA-256 integrity file. Restore verifies the hash and takes a safety backup first. Copy backups to separate media regularly.', '备份为 data/backups 中的 mysqldump 文件，并附 SHA-256 校验文件。恢复前会校验哈希并先创建安全备份。请定期将备份复制到独立介质。')}</p>
         <Async q={backups}>{(b) => <>
+          {b.encryption && <div className="tile row wrap" style={{ marginBottom: 12, gap: 10 }}>
+            <ShieldCheck size={18} color={b.encryption.enabled ? 'var(--good)' : 'var(--warning)'} />
+            <span>{b.encryption.enabled ? L('New backups are encrypted (AES-256-GCM).', '新备份已加密（AES-256-GCM）。') : L('Encryption is off: new backups are plain SQL.', '加密已关闭：新备份为明文 SQL。')}</span>
+            {b.encryption.key_id && <span className="dim">{L('Key id ', '密钥 ID ')}<code>{b.encryption.key_id}</code> ({b.encryption.key_source === 'env' ? 'GHN_BACKUP_KEY' : 'data/.backup_key'})</span>}
+            {b.encryption.error && <span className="down">{b.encryption.error}</span>}
+            <div className="spacer" />
+            {can('settings:write') && <Btn size="sm" onClick={async () => { try { await api('/settings', { method: 'PUT', body: { 'backup.encrypt': b.encryption.enabled ? 'false' : 'true' } }); backups.reload(); } catch (e) { toast((e as Error).message, 'error'); } }}>{b.encryption.enabled ? L('Turn off', '关闭加密') : L('Turn on', '开启加密')}</Btn>}
+            <Btn size="sm" icon={<Download size={14} />} onClick={async () => { try { const k = await api<any>('/backups/key'); setKeyView(k); } catch (e) { toast((e as Error).message, 'error'); } }}>{L('Show backup key', '查看备份密钥')}</Btn>
+          </div>}
           <Table rows={b.rows} rowKey={(r: any) => r.file_name} columns={[
             { key: 'file_name', label: L('File', '文件'), render: (r: any) => <b>{r.file_name}</b> }, { key: 'created_at', label: L('Created', '创建时间'), render: (r: any) => dt(r.created_at) },
             { key: 'size_bytes', label: L('Size', '大小'), num: true, render: (r: any) => num(r.size_bytes / 1048576, 1) + ' MB' },
             { key: 'sha256', label: 'SHA-256', render: (r: any) => r.sha256 ? <code style={{ fontSize: 11.5 }}>{r.sha256.slice(0, 16)}…</code> : '—' },
             { key: 'status', label: L('Integrity', '完整性'), render: (r: any) => <Pill status={r.status} /> },
+            { key: 'encrypted', label: L('Encrypted', '加密'), render: (r: any) => r.encrypted ? <span className="up row"><ShieldCheck size={14} />{L('Yes', '是')}</span> : <span className="muted">{L('No', '否')}</span> },
             { key: 'a', label: '', render: (r: any) => r.sha256 && <Btn size="sm" icon={<RotateCcw size={14} />} onClick={() => { setRestore(r); setConfirmText(''); }}>{L('Restore', '恢复')}</Btn> }
           ]} empty={L('No backups yet', '暂无备份')} />
           {b.failed.length > 0 && <><h4 style={{ margin: '14px 0 6px' }} className="down">{L('Failed backups', '失败的备份')}</h4><Table rows={b.failed} rowKey={(r: any, i) => i} columns={[{ key: 'created_at', label: L('Time', '时间'), render: (r: any) => dt(r.created_at) }, { key: 'message', label: L('Error', '错误') }]} /></>}
@@ -351,6 +395,11 @@ export default function Settings() {
       </Panel>}
       {userForm && <ResourceForm title={userForm.id ? L('Edit User', '编辑用户') + ' ' + userForm.username : L('Add User', '新增用户')} path="/users" id={userForm.id} fields={userFields.map((f) => f.name === 'password' && !userForm.id ? Object.assign({}, f, { required: true, hint: L('At least 8 characters with letters and digits.', '至少8位，含字母与数字。') }) : f)} initial={userForm.id ? { display_name: userForm.display_name, email: userForm.email, role_id: userForm.role_id, is_active: userForm.is_active } : userForm} transform={(b) => { if (!b.password) delete b.password; return b; }} onClose={() => setUserForm(null)} onSaved={() => users.reload()} />}
       {roleEdit && <RoleEditor role={roleEdit} onClose={() => setRoleEdit(null)} onSaved={() => roles.reload()} />}
+      {keyView && <Modal title={L('Backup encryption key', '备份加密密钥')} onClose={() => setKeyView(null)} footer={<><Btn icon={<Copy size={14} />} onClick={() => { navigator.clipboard.writeText(keyView.key_hex).then(() => toast(L('Copied', '已复制'), 'success'), () => {}); }}>{L('Copy', '复制')}</Btn><Btn kind="primary" onClick={() => setKeyView(null)}>{L('Done', '完成')}</Btn></>}>
+        <p style={{ marginTop: 0 }}>{L('Keep this key somewhere safe away from this PC (printed, or in a password manager). Without it an encrypted backup cannot be restored, also not on a new PC.', '请将此密钥保存在本机以外的安全位置（打印或密码管理器）。没有它，加密备份无法恢复，在新电脑上也一样。')}</p>
+        <code style={{ display: 'block', wordBreak: 'break-all', padding: 10, background: 'var(--panel-2)', borderRadius: 8, fontSize: 13 }}>{keyView.key_hex}</code>
+        <p className="dim" style={{ fontSize: 12.5 }}>{L('Key id ', '密钥 ID ')}{keyView.key_id}. {L('To restore on another PC, set GHN_BACKUP_KEY to this value in config.env (or put it in data/.backup_key). Showing the key is recorded in the audit log.', '在其他电脑上恢复时，请在 config.env 中将 GHN_BACKUP_KEY 设为此值（或写入 data/.backup_key）。查看密钥会记录在审计日志中。')}</p>
+      </Modal>}
       {fac && fac.kind === 'gh' && <ResourceForm title={L('Greenhouse', '温室')} path="/greenhouses" id={fac.v.id} fields={ghFields} initial={fac.v} onClose={() => setFac(null)} onSaved={() => ghq.reload()} />}
       {fac && fac.kind === 'zone' && <ResourceForm title={L('Zone', '区域')} path="/zones" id={fac.v.id} fields={zoneFields} initial={fac.v} onClose={() => setFac(null)} onSaved={() => zq.reload()} />}
       {restore && <Modal title={L('Restore Database', '恢复数据库')} onClose={() => setRestore(null)} footer={<><Btn onClick={() => setRestore(null)}>{L('Cancel', '取消')}</Btn><Btn kind="danger" busy={busy} disabled={confirmText !== 'RESTORE'} onClick={doRestore}>{L('Restore', '恢复')}</Btn></>}>

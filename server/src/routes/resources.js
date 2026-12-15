@@ -26,9 +26,24 @@ async function nextNo(table, col, prefix) {
 }
 
 const defs = {
+  // SRS GHM-001/002: organisation -> farm -> site -> greenhouse
+  organizations: {
+    table: 'organizations', perm: 'settings', search: ['t.name', 't.code'], order: 't.code',
+    select: 'SELECT t.*, (SELECT COUNT(*) FROM farms f WHERE f.org_id=t.id) AS farms FROM organizations t',
+    fields: { code: S({ required: true, max: 40 }), name: S({ required: true }), name_zh: S() }
+  },
+  farms: {
+    table: 'farms', perm: 'settings', search: ['t.name', 't.code', 't.country'], filters: { org_id: 't.org_id', status: 't.status' }, order: 't.code',
+    select: 'SELECT t.*, o.name AS org_name, (SELECT COUNT(*) FROM sites s WHERE s.farm_id=t.id) AS sites, (SELECT COUNT(*) FROM greenhouses g JOIN sites s ON s.id=g.site_id WHERE s.farm_id=t.id) AS greenhouses FROM farms t JOIN organizations o ON o.id=t.org_id',
+    fields: { org_id: I({ required: true }), code: S({ required: true, max: 40 }), name: S({ required: true }), name_zh: S(), country: S(), region: S(), manager: S({ max: 120 }), area_ha: N({ min: 0 }), status: E(['active', 'inactive']), notes: S({ max: 500 }) },
+    beforeSave: async function (d, req, ex) { if (ex && d.org_id !== undefined && Number(d.org_id) !== Number(ex.org_id)) { const n = await db.one('SELECT COUNT(*) AS n FROM sites WHERE farm_id=?', [ex.id]); if (Number(n.n)) throw bad('Move or reassign the farm\'s sites before changing its organisation', { field: 'org_id' }); } }
+  },
   sites: {
-    table: 'sites', perm: 'settings', search: ['t.name', 't.code', 't.country'],
-    fields: { org_id: I({ required: true }), code: S({ required: true, max: 40 }), name: S({ required: true }), name_zh: S(), country: S({ required: true }), region: S(), location: S(), latitude: N(), longitude: N(), timezone: S({ required: true }), currency: S({ max: 3, required: true }), unit_system: E(['metric', 'imperial']), climate_type: S(), is_local: B() }
+    table: 'sites', perm: 'settings', search: ['t.name', 't.code', 't.country'], filters: { farm_id: 't.farm_id' },
+    select: 'SELECT t.*, f.code AS farm_code, f.name AS farm_name FROM sites t LEFT JOIN farms f ON f.id=t.farm_id',
+    // the site belongs to its farm's organisation
+    beforeSave: async function (d, req, ex) { const fid = d.farm_id !== undefined ? d.farm_id : ex && ex.farm_id; if (fid) { const fm = await db.one('SELECT org_id FROM farms WHERE id=?', [fid]); if (!fm) throw bad('Farm not found', { field: 'farm_id' }); d.org_id = fm.org_id; } else if (!ex && !d.org_id) throw bad('Choose the farm (or organisation) of the site', { field: 'farm_id' }); },
+    fields: { farm_id: I(), org_id: I(), code: S({ required: true, max: 40 }), name: S({ required: true }), name_zh: S(), country: S({ required: true }), region: S(), location: S(), latitude: N(), longitude: N(), timezone: S({ required: true }), currency: S({ max: 3, required: true }), unit_system: E(['metric', 'imperial']), climate_type: S(), is_local: B() }
   },
   greenhouses: {
     table: 'greenhouses', perm: 'greenhouse', search: ['t.name', 't.code'], filters: { site_id: 't.site_id', status: 't.status' }, order: 't.code ASC',
@@ -217,6 +232,33 @@ const defs = {
     select: 'SELECT t.*, d.code AS device_code, d.name AS device_name FROM calibration_records t STRAIGHT_JOIN devices d ON d.id=t.device_id',
     fields: { device_id: I({ required: true }), calibrated_at: D({ required: true }), technician_id: I(), reference_value: N(), measured_value: N(), result: E(['pass', 'fail', 'adjusted'], { required: true }), next_due: D(), notes: S() },
     afterSave: async function (id, d) { if (d.next_due && d.device_id) await db.query('UPDATE devices SET calibration_due=? WHERE id=?', [d.next_due, d.device_id]); }
+  },
+  // SRS 3.11: training, certificates and safety records
+  training_records: {
+    table: 'training_records', perm: 'hr', search: ['t.course', 't.certificate_no', 'e.name'], filters: { employee_id: 't.employee_id', category: 't.category' }, order: 't.completed_on DESC',
+    select: 'SELECT t.*, e.code AS employee_code, e.name AS employee_name, DATEDIFF(t.expires_on, CURDATE()) AS days_to_expiry FROM training_records t JOIN employees e ON e.id=t.employee_id',
+    fields: { employee_id: I({ required: true }), course: S({ required: true, max: 150 }), category: E(['safety', 'pesticide', 'machinery', 'hygiene', 'first_aid', 'fire', 'crop', 'other'], { required: true }), provider: S({ max: 120 }), completed_on: D({ required: true }), expires_on: D(), hours: N({ min: 0 }), certificate_no: S({ max: 60 }), result: E(['passed', 'failed', 'attended']), notes: S({ max: 500 }) },
+    beforeSave: function (d, req, ex) { const a = d.completed_on !== undefined ? d.completed_on : ex && ex.completed_on, b = d.expires_on !== undefined ? d.expires_on : ex && ex.expires_on; if (a && b && String(b) < String(a)) throw bad('expires_on must be after completed_on', { field: 'expires_on' }); }
+  },
+  safety_incidents: {
+    table: 'safety_incidents', perm: 'hr', search: ['t.incident_no', 't.description'], filters: { status: 't.status', incident_type: 't.incident_type', severity: 't.severity' }, order: 't.occurred_at DESC',
+    select: 'SELECT t.*, e.name AS employee_name, g.code AS greenhouse_code, u.username AS reported_by_name FROM safety_incidents t LEFT JOIN employees e ON e.id=t.employee_id LEFT JOIN greenhouses g ON g.id=t.greenhouse_id LEFT JOIN users u ON u.id=t.reported_by',
+    fields: { occurred_at: DT({ required: true }), incident_type: E(['injury', 'near_miss', 'chemical_exposure', 'equipment', 'fire', 'electrical', 'ergonomic', 'other'], { required: true }), severity: E(['minor', 'moderate', 'serious', 'fatal']), greenhouse_id: I(), employee_id: I(), description: S({ required: true, max: 1000 }), immediate_action: S({ max: 1000 }), corrective_action: S({ max: 1000 }), lost_days: N({ min: 0 }), status: E(['open', 'investigating', 'closed']) },
+    beforeSave: async function (d, req, ex) {
+      if (!ex) { d.incident_no = await nextNo('safety_incidents', 'incident_no', 'SI-' + new Date().getFullYear() + '-'); d.reported_by = req.user.id; }
+      const st = d.status !== undefined ? d.status : ex && ex.status;
+      if (st === 'closed') {
+        const ca = d.corrective_action !== undefined ? d.corrective_action : ex && ex.corrective_action;
+        if (!ca) throw bad('A corrective action is required to close an incident', { field: 'corrective_action' });
+        if (!ex || ex.status !== 'closed') d.closed_at = db.now();
+      } else if (ex && ex.status === 'closed' && d.status) d.closed_at = null;
+    }
+  },
+  // SRS 3.15: chart of accounts (journals and reports in routes/ledger.js)
+  gl_accounts: {
+    table: 'gl_accounts', perm: 'finance', search: ['t.code', 't.name', 't.name_zh'], filters: { acct_type: 't.acct_type' }, order: 't.code',
+    fields: { code: S({ required: true, max: 20 }), name: S({ required: true, max: 120 }), name_zh: S({ max: 120 }), acct_type: E(['asset', 'liability', 'equity', 'revenue', 'expense'], { required: true }), is_active: B() },
+    beforeSave: function (d, req, ex) { if (ex && ex.is_system && ((d.code !== undefined && d.code !== ex.code) || (d.acct_type !== undefined && d.acct_type !== ex.acct_type))) throw bad('System accounts keep their code and type: automatic posting uses them'); }
   },
   sync_logs: { table: 'sync_logs', perm: 'settings', readonly: true, fields: {} },
   audit_logs: { table: 'audit_logs', perm: 'settings', readonly: true, search: ['t.username', 't.entity', 't.action'], filters: { entity: 't.entity' }, fields: {} },

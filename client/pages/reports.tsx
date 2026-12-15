@@ -58,7 +58,7 @@ export default function Reports() {
           { name: 'report_type', label: L('Report type', '报表类型'), type: 'select', required: true, options: data.types.map((t: any) => ({ value: t.key, label: lang === 'zh' ? t.zh : t.en })) },
           { name: 'name', label: L('Name (optional)', '名称（可选）') },
           { name: 'period_start', label: L('From', '开始日期'), type: 'date', required: true }, { name: 'period_end', label: L('To', '结束日期'), type: 'date', required: true },
-          { name: 'format', label: L('Format', '格式'), type: 'select', options: [{ value: 'xlsx', label: 'Excel (.xlsx)' }, { value: 'csv', label: L('CSV (first sheet)', 'CSV（首个工作表）') }] },
+          { name: 'format', label: L('Format', '格式'), type: 'select', options: [{ value: 'xlsx', label: 'Excel (.xlsx)' }, { value: 'csv', label: L('CSV (first sheet)', 'CSV（首个工作表）') }, { value: 'pdf', label: L('PDF (print layout)', 'PDF（打印版式）') }] },
           { name: 'language', label: L('Language', '语言'), type: 'select', required: true, options: LANGS }
         ]} onClose={() => setGen(null)} onSaved={(r) => { q.reload(); if (r && r.id) setPreview(r.id); }} />}
       </>}</Async>

@@ -7,6 +7,79 @@ import { Panel, Kpi, Async, Pill, Btn, Table, Select, Pager, Tabs, Modal, Confir
 import { BarChart, Legend, SERIES } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { money, CUR, PeriodBar, useAction } from '../components/erp';
+import { CrudPanel } from '../components/crud';
+
+/** Training courses and certificates (SRS 3.11). Certificates expiring within 60 days are flagged. */
+function TrainingTab({ canWrite }: { canWrite: boolean }) {
+  const { L } = useApp();
+  const [cat, setCat] = useState('all');
+  const CATS = [['safety', L('Safety', '安全')], ['pesticide', L('Pesticide handling', '农药使用')], ['machinery', L('Machinery', '机械操作')], ['hygiene', L('Food hygiene', '食品卫生')], ['first_aid', L('First aid', '急救')], ['fire', L('Fire', '消防')], ['crop', L('Crop skills', '作物技术')], ['other', L('Other', '其他')]];
+  const catLabel = (k: string) => (CATS.find((c) => c[0] === k) || [k, k])[1];
+  const expiry = (r: any) => {
+    if (!r.expires_on) return <span className="muted">{L('No expiry', '长期有效')}</span>;
+    const n = Number(r.days_to_expiry);
+    if (n < 0) return <Pill status="critical" label={L('Expired ', '已过期 ') + d(r.expires_on)} />;
+    if (n <= 60) return <Pill status="warning" label={L('Expires ', '到期 ') + d(r.expires_on) + ' (' + n + L(' d', ' 天') + ')'} />;
+    return <span>{d(r.expires_on)}</span>;
+  };
+  return <CrudPanel title={L('Training & Certificates', '培训与证书')} path="/training-records" noun={L('training record', '培训记录')} canWrite={canWrite} canDelete={canWrite}
+    query={'category=' + cat} initial={{ category: 'safety', result: 'passed', completed_on: today() }}
+    right={<Select value={cat} onChange={setCat} options={[{ value: 'all', label: L('All categories', '全部类别') }].concat(CATS.map((c) => ({ value: c[0], label: c[1] })))} />}
+    empty={L('No training recorded', '暂无培训记录')}
+    columns={[
+      { key: 'employee_name', label: L('Employee', '员工'), render: (r: any) => <b>{r.employee_code} · {r.employee_name}</b> },
+      { key: 'course', label: L('Course', '课程') }, { key: 'category', label: L('Category', '类别'), render: (r: any) => <span className="tag">{catLabel(r.category)}</span> },
+      { key: 'completed_on', label: L('Completed', '完成日期'), render: (r: any) => d(r.completed_on) }, { key: 'expires_on', label: L('Valid until', '有效期至'), render: expiry },
+      { key: 'certificate_no', label: L('Certificate', '证书编号'), render: (r: any) => r.certificate_no || '—' },
+      { key: 'result', label: L('Result', '结果'), render: (r: any) => <Pill status={r.result === 'failed' ? 'critical' : r.result === 'passed' ? 'good' : 'info'} label={r.result === 'failed' ? L('Failed', '未通过') : r.result === 'passed' ? L('Passed', '通过') : L('Attended', '已参加')} /> }
+    ]}
+    fields={[
+      { name: 'employee_id', label: L('Employee', '员工'), type: 'select', required: true, optionsFrom: { path: '/employees?pageSize=500&status=active', label: (r) => r.code + ' · ' + r.name } },
+      { name: 'category', label: L('Category', '类别'), type: 'select', required: true, options: CATS.map((c) => ({ value: c[0], label: c[1] })) },
+      { name: 'course', label: L('Course', '课程'), required: true, full: true }, { name: 'provider', label: L('Provider', '培训机构') },
+      { name: 'certificate_no', label: L('Certificate no.', '证书编号') }, { name: 'completed_on', label: L('Completed on', '完成日期'), type: 'date', required: true },
+      { name: 'expires_on', label: L('Valid until', '有效期至'), type: 'date', hint: L('Leave empty if the certificate does not expire.', '证书长期有效则留空。') },
+      { name: 'hours', label: L('Hours', '学时'), type: 'number' },
+      { name: 'result', label: L('Result', '结果'), type: 'select', options: [{ value: 'passed', label: L('Passed', '通过') }, { value: 'failed', label: L('Failed', '未通过') }, { value: 'attended', label: L('Attended', '已参加') }] },
+      { name: 'notes', label: L('Notes', '备注'), type: 'textarea', full: true }
+    ]} />;
+}
+
+/** Workplace safety incidents and near misses (SRS 3.11). Closing needs a corrective action. */
+function SafetyTab({ canWrite }: { canWrite: boolean }) {
+  const { L } = useApp();
+  const [st, setSt] = useState('all');
+  const TYPES = [['injury', L('Injury', '工伤')], ['near_miss', L('Near miss', '未遂事件')], ['chemical_exposure', L('Chemical exposure', '化学品暴露')], ['equipment', L('Equipment', '设备')], ['fire', L('Fire', '火灾')], ['electrical', L('Electrical', '电气')], ['ergonomic', L('Ergonomic', '人体工效')], ['other', L('Other', '其他')]];
+  const SEV = [['minor', L('Minor', '轻微')], ['moderate', L('Moderate', '一般')], ['serious', L('Serious', '严重')], ['fatal', L('Fatal', '死亡')]];
+  const lbl = (list: string[][], k: string) => (list.find((c) => c[0] === k) || [k, k])[1];
+  const now = new Date(); const nowStr = today() + 'T' + String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+  return <CrudPanel title={L('Safety Incidents', '安全事件')} path="/safety-incidents" noun={L('incident', '事件')} canWrite={canWrite} canDelete={false}
+    query={'status=' + st} initial={{ occurred_at: nowStr, incident_type: 'near_miss', severity: 'minor', status: 'open', lost_days: 0 }}
+    right={<Select value={st} onChange={setSt} options={[{ value: 'all', label: L('All', '全部') }, { value: 'open', label: L('Open', '待处理') }, { value: 'investigating', label: L('Investigating', '调查中') }, { value: 'closed', label: L('Closed', '已关闭') }]} />}
+    empty={L('No incidents recorded', '暂无安全事件')}
+    header={(dd: any) => { const open = dd.rows.filter((r: any) => r.status !== 'closed').length; const lost = dd.rows.reduce((a: number, r: any) => a + Number(r.lost_days || 0), 0); return <p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('On this page: ', '本页：')}{open} {L('not closed', '未关闭')} · {num(lost, 1)} {L('lost days', '损失工日')}. {L('Record near misses too: they show hazards before someone is hurt.', '未遂事件也请登记：它们能在有人受伤前暴露隐患。')}</p>; }}
+    columns={[
+      { key: 'incident_no', label: L('No.', '编号'), render: (r: any) => <b>{r.incident_no}</b> }, { key: 'occurred_at', label: L('When', '时间'), render: (r: any) => dt(r.occurred_at) },
+      { key: 'incident_type', label: L('Type', '类型'), render: (r: any) => lbl(TYPES, r.incident_type) },
+      { key: 'severity', label: L('Severity', '严重程度'), render: (r: any) => <Pill status={r.severity === 'minor' ? 'info' : r.severity === 'moderate' ? 'warning' : 'critical'} label={lbl(SEV, r.severity)} /> },
+      { key: 'where', label: L('Where / who', '地点 / 人员'), render: (r: any) => [r.greenhouse_code, r.employee_name].filter(Boolean).join(' · ') || '—' },
+      { key: 'description', label: L('Description', '描述'), render: (r: any) => <span title={r.description}>{String(r.description).slice(0, 60)}{String(r.description).length > 60 ? '…' : ''}</span> },
+      { key: 'lost_days', label: L('Lost days', '损失工日'), num: true, render: (r: any) => num(r.lost_days, 1) },
+      { key: 'status', label: L('Status', '状态'), render: (r: any) => <Pill status={r.status === 'closed' ? 'good' : r.status === 'investigating' ? 'warning' : 'critical'} label={r.status === 'closed' ? L('Closed', '已关闭') : r.status === 'investigating' ? L('Investigating', '调查中') : L('Open', '待处理')} /> }
+    ]}
+    fields={[
+      { name: 'occurred_at', label: L('Occurred at', '发生时间'), type: 'datetime', required: true },
+      { name: 'incident_type', label: L('Type', '类型'), type: 'select', required: true, options: TYPES.map((c) => ({ value: c[0], label: c[1] })) },
+      { name: 'severity', label: L('Severity', '严重程度'), type: 'select', options: SEV.map((c) => ({ value: c[0], label: c[1] })) },
+      { name: 'greenhouse_id', label: L('Greenhouse', '温室'), type: 'select', optionsFrom: { path: '/greenhouses?pageSize=100', label: (r) => r.code + ' · ' + r.name } },
+      { name: 'employee_id', label: L('Person involved', '涉及人员'), type: 'select', optionsFrom: { path: '/employees?pageSize=500&status=active', label: (r) => r.code + ' · ' + r.name } },
+      { name: 'lost_days', label: L('Lost work days', '损失工日'), type: 'number' },
+      { name: 'description', label: L('What happened', '事件经过'), type: 'textarea', required: true, full: true },
+      { name: 'immediate_action', label: L('Immediate action', '即时处置'), type: 'textarea', full: true },
+      { name: 'corrective_action', label: L('Corrective action', '纠正措施'), type: 'textarea', full: true, hint: L('Required to close the incident.', '关闭事件前必须填写。') },
+      { name: 'status', label: L('Status', '状态'), type: 'select', options: [{ value: 'open', label: L('Open', '待处理') }, { value: 'investigating', label: L('Investigating', '调查中') }, { value: 'closed', label: L('Closed', '已关闭') }] }
+    ]} />;
+}
 
 const lineCols = (L: (a: string, b: string) => string) => [
   { key: 'code', label: L('Code', '工号') }, { key: 'name', label: L('Employee', '员工'), render: (r: any) => <b>{r.name}</b> },
@@ -105,7 +178,7 @@ export default function HR() {
         <Kpi icon={<Timer size={24} />} color="var(--warning)" label={L('Overtime (period)', '加班（期间）')} value={num(ot)} unit="h" sub={hrs ? <span className="muted">{num(100 * ot / hrs, 1)}% {L('of regular', '占正常工时')}</span> : undefined} />
         <Kpi icon={<Wallet size={24} />} color="var(--s1)" label={L('Last Payroll (net)', '上期薪资（实发）')} value={s.last_payroll ? num(s.last_payroll.net) : '—'} unit={s.last_payroll ? CUR : undefined} sub={s.last_payroll ? <span className="row" style={{ gap: 6 }}>{d(s.last_payroll.period_start).slice(0, 7)} <Pill status={s.last_payroll.status} /></span> : undefined} />
       </div>; }}</Async>
-      <Tabs value={tab} onChange={(k) => { setTab(k); setPage(1); }} tabs={[{ key: 'summary', label: L('Attendance Summary', '考勤汇总') }, { key: 'cards', label: L('Time Cards', '考勤记录') }, { key: 'payroll', label: L('Payroll Runs', '薪资批次') }]} />
+      <Tabs value={tab} onChange={(k) => { setTab(k); setPage(1); }} tabs={[{ key: 'summary', label: L('Attendance Summary', '考勤汇总') }, { key: 'cards', label: L('Time Cards', '考勤记录') }, { key: 'payroll', label: L('Payroll Runs', '薪资批次') }, { key: 'training', label: L('Training', '培训') }, { key: 'safety', label: L('Safety', '安全') }]} />
 
       {tab === 'summary' && <Async q={sum}>{(s) => <div className="grid">
         <Panel title={L('Daily Hours', '每日工时') + ' · ' + d(s.period.from) + ' – ' + d(s.period.to)}>
@@ -150,6 +223,9 @@ export default function HR() {
           { key: 'created_at', label: L('Created', '创建'), render: (x: any) => dt(x.created_at) }, { key: 'status', label: L('Status', '状态'), render: (x: any) => <Pill status={x.status} /> }
         ]} />}</Async>
       </Panel>}
+
+      {tab === 'training' && <TrainingTab canWrite={w} />}
+      {tab === 'safety' && <SafetyTab canWrite={w} />}
 
       {card && <ResourceForm title={card.id ? L('Edit Time Card', '编辑考勤') : L('Time Card', '考勤登记')} path="/attendance" id={card.id} fields={cardFields} initial={card} onClose={() => setCard(null)} onSaved={changed} />}
       {delCard && <Confirm danger title={L('Delete time card', '删除考勤记录')} message={L('Delete the time card of ' + delCard.employee_name + ' on ' + d(delCard.work_date) + '?', '删除 ' + delCard.employee_name + ' 在 ' + d(delCard.work_date) + ' 的考勤记录？')} confirmLabel={L('Delete', '删除')} onConfirm={async () => { await api('/attendance/' + delCard.id, { method: 'DELETE' }); changed(); }} onClose={() => setDelCard(null)} />}

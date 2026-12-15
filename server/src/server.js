@@ -40,6 +40,8 @@ mountPrivate(require('./routes/planning').router);
 mountPrivate(require('./routes/fertigation').router);
 mountPrivate(require('./routes/harvest').router);
 mountPrivate(require('./routes/studio').router);
+mountPrivate(require('./routes/ledger').router);
+mountPrivate(require('./routes/recalls').router);
 const system = require('./routes/system');
 mountPrivate(system.router);
 mountPrivate(require('./routes/resources').router);

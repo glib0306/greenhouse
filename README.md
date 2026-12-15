@@ -125,7 +125,7 @@ npm run backend     :: API only
 npm run frontend    :: UI only (next dev)
 npm run build       :: production build of the UI, then:  npm start
 npm run typecheck   :: tsc --noEmit for the UI
-npm test            :: backend smoke test (293 checks against a running API; add --slow for the disconnect/recovery test)
+npm test            :: backend smoke test (343 checks against a running API; add --slow for the disconnect/recovery test)
 npm run test:adapters :: Modbus TCP/RTU, MQTT and OPC UA adapters against in-process test peers (no database)
 ```
 
@@ -254,6 +254,20 @@ Not part of the 18 + 20 module list; added so the system covers the business sid
 | 4 | HR & Payroll | ✅ | `/hr` — time cards (regular/overtime from clock times), attendance summary, share of hours booked to work orders, payroll runs draft → approved → paid. No leave balances or tax tables: deductions are one configurable percentage |
 
 ERP defaults (VAT rate, payment terms, standard day, overtime multiplier, deduction rate) are in Settings → Costs. Permissions: `sales`, `purchasing`, `finance`, `hr` (read / write / *). An existing database gets the ERP tables, the Accountant role and default ERP rights for the manager, agronomist and viewer roles when the API starts; the rights are added once and never re-added after an administrator removes them.
+
+### SRS v1.0 additions (step 1, 15 December 2026)
+
+| Area | Where | What it does |
+|---|---|---|
+| Farm level (SRS GHM-001..003) | Settings → Facilities | Organisation → farm → site → greenhouse → zone. A site takes its organisation from its farm. Existing sites are put on one farm per organisation by the migration. |
+| Roles (SRS 7) | Settings → Users & Roles | 9 roles added to the 7 existing ones: Organization Administrator, Farm Manager, Greenhouse Manager, Climate Engineer, Irrigation Engineer, AI Specialist, Warehouse Manager, Quality Inspector, Auditor. The Auditor holds only `:read` permissions, including the audit log. All can be edited like the others. |
+| Training and safety (SRS 3.11) | HR & Payroll → Training, Safety | Courses and certificates per employee with expiry warnings (60 days); safety incidents and near misses (SI-YYYY-NNNN) with lost days. Closing an incident needs a corrective action. |
+| Recall management (SRS 3.17) | Quality → Recalls | Recall or mock-recall drill over chosen batches. The forward trace lists every customer order line that carries them; the backward trace shows seed lot and supplier, treatments and material lots. Draft → open (batch events written) → closed. Closing needs every customer notified, a root cause and a corrective action. Effectiveness = recovered / traced quantity. |
+| General ledger (SRS 3.15) | Finance → General Ledger | Chart of accounts (22 default accounts), double-entry journals, trial balance, account ledgers, income statement and balance-sheet check. "Post operations" turns invoices, payments, expenses and approved or paid payroll into journals once each; automatic journals are locked, manual journals can be voided with a reason. Material issues are not posted, so the management P&L can differ from the ledger. |
+| PDF reports (SRS 10.2) | Reports → Generate → PDF | The report is laid out as HTML and printed by the Edge or Chrome already on the PC (headless, offline). Without one, choose XLSX or CSV, or set `GHN_PDF_BROWSER`. |
+| Encrypted backups (SRS 8.3) | Settings → Backup & Restore | New backups are AES-256-GCM files (`.sql.enc`); see section 8. |
+
+Verified on a freshly created and seeded database: `npm test` 343 / 343 (the 293 earlier checks plus 50 for these features), an encrypted backup restored end to end, a tampered encrypted backup refused, and a Chinese PDF report rendered.
 
 ### ISO 9001 records (API only)
 
@@ -384,7 +398,9 @@ The libraries are installed and verified (§1). The device-integration libraries
 ### Also not implemented
 
 - Android app (SRS: Java Android)
-- Multi-site synchronisation (the `sync_logs` table exists)
+- Multi-site and mobile synchronisation (the `sync_logs` table exists)
+- Image-based disease, pest and nutrient classifiers and fruit counting (needs labelled crop photos)
+- HTTPS on the local network and signed installer and model packages
 - Robotics
 - Email notifications
 
@@ -420,6 +436,7 @@ data/                   backups/, reports/, logs, generated JWT secret (keep pri
 - **Backups** are `mysqldump` files in `data/backups`, each with a `.sha256` file next to it. They are created automatically every day (Settings → General) or on demand.
 - **Restore** checks the hash first and takes a safety backup before replacing the database. You must type `RESTORE` to confirm.
 - **Copy backups off the machine regularly.** They are only as safe as the disk they sit on.
+- **Encryption.** New backups are encrypted with AES-256-GCM (`ghn_<time>.sql.enc`). The key is `GHN_BACKUP_KEY` (64 hex characters) or, if that is not set, a random key created in `data/.backup_key`. Settings → Backup & Restore → **Show backup key** displays it (the view is audited). **Store the key away from this PC**: without it an encrypted backup cannot be restored, also not on a new PC. To restore elsewhere, set `GHN_BACKUP_KEY` to the saved value. A restore first decrypts the whole file to check it, so a wrong key or a damaged file is refused before the database is touched. Turning encryption off writes plain `.sql` dumps; older plain backups stay restorable.
 
 ## 9. Connecting field devices
 

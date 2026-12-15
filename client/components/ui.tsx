@@ -1,6 +1,7 @@
 import React, { useContext, useEffect, useRef, useState } from 'react';
 import { Search, X, ChevronLeft, ChevronRight, ChevronDown, AlertTriangle, CheckCircle2, Info, Loader2, Maximize2, Minimize2 } from 'lucide-react';
 import { useRouter } from 'next/router';
+import ReactDOM from 'react-dom';
 import { useApp } from '../lib/app';
 import { ApiError } from '../lib/api';
 import * as layout from '../lib/layout';
@@ -175,6 +176,7 @@ const STATUS: Record<string, [string, string, string]> = {
   major_nc: ['critical', 'Major NC', '严重不符合'], minor_nc: ['warning', 'Minor NC', '轻微不符合'], observation: ['info', 'Observation', '观察项'], opportunity: ['good', 'Improvement', '改进机会'],
   attention: ['warning', 'Attention', '需关注'], gap: ['critical', 'Gap', '缺失'],
   covered: ['good', 'Covered', '已覆盖'], in_stock: ['good', 'From Stock', '库存供货'], short: ['critical', 'Short', '缺口'], growing: ['info', 'From Growing Crop', '在种作物供货'], late: ['serious', 'Late', '将延误'], fulfilled: ['neutral', 'Fulfilled', '已履行'], batch: ['info', 'Traced Batch', '追溯批次'],
+  info: ['info', 'Info', '信息'], investigating: ['warning', 'Investigating', '调查中'], notified: ['info', 'Notified', '已通知'], recovered: ['good', 'Recovered', '已召回'], posted: ['good', 'Posted', '已过账'], void: ['neutral', 'Void', '已作废'],
   good: ['good', 'Good', '良好'], watch: ['warning', 'Watch', '需关注'], at_risk: ['critical', 'At Risk', '有风险'],
   available: ['good', 'Available', '可发料'], issued: ['info', 'Issued', '已发料'], no_bom: ['neutral', 'No BOM', '无物料清单'], production: ['info', 'Production', '生产需求'], min_stock: ['warning', 'Min. Stock', '最低库存']
 };
@@ -216,14 +218,18 @@ export function Toggle({ on, onChange, disabled, label }: { on: boolean; onChang
 
 export function Modal(p: { title: React.ReactNode; onClose: () => void; children: React.ReactNode; footer?: React.ReactNode; wide?: boolean }) {
   useEffect(() => { const k = (e: KeyboardEvent) => { if (e.key === 'Escape') p.onClose(); }; window.addEventListener('keydown', k); return () => window.removeEventListener('keydown', k); }, [p.onClose]);
-  return (
+  // Rendered at page level (or inside the full-screen panel), so a panel never clips or offsets the dialog.
+  const [host, setHost] = useState<Element | null>(null);
+  useEffect(() => { setHost(document.fullscreenElement || document.body); }, []);
+  if (!host) return null;
+  return ReactDOM.createPortal(
     <div className="modal-back" onMouseDown={(e) => { if (e.target === e.currentTarget) p.onClose(); }}>
       <div className={'modal' + (p.wide ? ' wide' : '')} role="dialog" aria-modal="true">
         <div className="modal-head"><h3>{p.title}</h3><div className="spacer" /><button className="act" onClick={p.onClose} aria-label="close"><X size={18} /></button></div>
         <div className="modal-body">{p.children}</div>
         {p.footer && <div className="modal-foot">{p.footer}</div>}
       </div>
-    </div>
+    </div>, host
   );
 }
 

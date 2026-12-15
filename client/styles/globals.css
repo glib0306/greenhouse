@@ -537,7 +537,8 @@ body.ghn-resizing-y, body.ghn-resizing-y * { cursor: ns-resize !important; user-
 .sidebar a.active::before { content: ''; position: absolute; left: -10px; top: 9px; bottom: 9px; width: 4px; border-radius: 0 4px 4px 0; background: var(--accent); box-shadow: 0 0 8px var(--accent); }
 [data-nav='right'] .sidebar a.active::before { left: auto; right: -10px; border-radius: 4px 0 0 4px; }
 /* Page enters with a short fade */
-.content > * { animation: ghn-rise .28s var(--ease) both; }
+/* fill-mode backwards: no transform stays on the element afterwards (a transform would trap position:fixed children) */
+.content > * { animation: ghn-rise .28s var(--ease) backwards; }
 @keyframes ghn-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @media (prefers-reduced-motion: reduce) { .content > *, .kpi, .panel { animation: none; transition: none; } .kpi:hover { transform: none; } }
 /* Panel tools (collapse, full screen) stay on the title row at the top-right corner, however narrow the panel */
