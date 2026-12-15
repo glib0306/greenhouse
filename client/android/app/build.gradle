@@ -1,0 +1,37 @@
+apply plugin: 'com.android.application'
+
+android {
+    compileSdkVersion 28
+    buildToolsVersion '28.0.3'
+    defaultConfig {
+        applicationId 'com.greenhouse.iims.field'
+        minSdkVersion 21
+        targetSdkVersion 28
+        versionCode 1
+        versionName '1.0.0'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_1_8
+        targetCompatibility JavaVersion.VERSION_1_8
+    }
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+    testOptions {
+        unitTests.all {
+            // Live protocol test against a running server: gradle test -Pghn.url=https://host:port -Pghn.user=admin -Pghn.password=...
+            ['ghn.url', 'ghn.user', 'ghn.password'].each { k -> if (project.hasProperty(k)) systemProperty k, project.property(k) }
+            testLogging { events 'passed', 'skipped', 'failed'; exceptionFormat 'full' }
+        }
+    }
+    lintOptions { abortOnError false }
+}
+
+dependencies {
+    implementation 'androidx.appcompat:appcompat:1.0.2'
+    implementation 'com.google.android.material:material:1.0.0'
+    implementation 'com.google.code.gson:gson:2.8.0'
+    testImplementation 'junit:junit:4.12'
+}
