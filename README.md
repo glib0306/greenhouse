@@ -125,7 +125,7 @@ npm run backend     :: API only
 npm run frontend    :: UI only (next dev)
 npm run build       :: production build of the UI, then:  npm start
 npm run typecheck   :: tsc --noEmit for the UI
-npm test            :: backend smoke test (343 checks against a running API; add --slow for the disconnect/recovery test)
+npm test            :: backend smoke test (375 checks against a running API; add --slow for the disconnect/recovery test)
 npm run test:adapters :: Modbus TCP/RTU, MQTT and OPC UA adapters against in-process test peers (no database)
 ```
 
@@ -269,6 +269,24 @@ ERP defaults (VAT rate, payment terms, standard day, overtime multiplier, deduct
 
 Verified on a freshly created and seeded database: `npm test` 343 / 343 (the 293 earlier checks plus 50 for these features), an encrypted backup restored end to end, a tampered encrypted backup refused, and a Chinese PDF report rendered.
 
+### SRS v1.0 step 2: HTTPS and offline sync (15 December 2026)
+
+**HTTPS on the local network (SRS 8.3).** The API also listens on HTTPS, by default on the API port + 1 (desktop: 48621). On first start it creates a private certificate authority in `data/tls` (10 years) and a server certificate signed by it for localhost, the host name, `<host>.local`, 127.0.0.1, every LAN IPv4 address and anything in `GHN_TLS_HOSTS`. Install the CA certificate once on each client (Settings → Network & Sync → Download CA certificate; check the fingerprint shown there). The server certificate is reissued automatically, with the same CA, when the PC gets a new address or it nears expiry, so clients keep trusting it. Plain HTTP stays open for existing clients and field devices; when every client uses HTTPS, set `GHN_HTTP_LAN=off` so HTTP answers only on the PC itself. Keep `data/tls` private: it holds the private keys and is not part of database backups.
+
+**Offline synchronisation (SRS 3.20), protocol v1.** For the Android app and edge PCs. Triggers on 16 tables write a change log; its sequence number is the data version.
+
+| Step | Call | Notes |
+|---|---|---|
+| Register | `POST /api/sync/devices` | Signed in as a user; the device sends `X-Device-Id` on every sync call. A revoked device is refused. |
+| First load | `GET /api/sync/snapshot?table=&after_id=` | Table by table in id order; keep `seq` from the first page. |
+| Incremental | `GET /api/sync/pull?since=seq` | Latest version of each changed row, or a delete. `410` means take a new snapshot (log pruned after 90 days, or the server was restored from a backup). |
+| Send changes | `POST /api/sync/push` | Offline changes as API calls, each with a `client_uid` (a retry is answered from the inbox, never applied twice). Updates carry `base_seq`; if someone else changed the row since, the update becomes a conflict. |
+| Resolve | Settings → Network & Sync | An administrator applies the device change or keeps the server version; both versions are shown side by side. |
+
+Pushed changes run through the normal API under the user's own account: the same permissions, validation, pre-harvest checks and audit log as online. Only field work can be pushed (tasks, scouting, attendance, harvest records, batch events, inspections); equipment commands and control modes never sync, so a device that was offline can never replay an actuator command. Pay rates, phone numbers and unit costs are never sent to devices.
+
+Verified on a freshly created and seeded database: `npm test` 375 / 375 (32 new checks), including an HTTPS request verified against the CA, a client without the CA refused, conflict detection and both resolutions, idempotent retries, permission checks on pushes, delete propagation and device revocation.
+
 ### ISO 9001 records (API only)
 
 The ISO 9001 Compliance page has been removed from the interface. The backend part is unchanged: the `qms_*` tables, the `/compliance` API routes and the `compliance` / `compliance:approve` permissions remain, so existing records are kept and the page can be restored later.
@@ -398,9 +416,9 @@ The libraries are installed and verified (§1). The device-integration libraries
 ### Also not implemented
 
 - Android app (SRS: Java Android)
-- Multi-site and mobile synchronisation (the `sync_logs` table exists)
+- The Android app itself (the sync protocol it will use is in place) and server-to-server replication between sites
 - Image-based disease, pest and nutrient classifiers and fruit counting (needs labelled crop photos)
-- HTTPS on the local network and signed installer and model packages
+- Signed installer and model packages
 - Robotics
 - Email notifications
 

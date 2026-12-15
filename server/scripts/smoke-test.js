@@ -691,6 +691,94 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     check('PDF report preview', pv.status === 200 && pv.body.report.format === 'PDF' && Object.keys(pv.body.sheets).length > 1, pv.body && Object.keys(pv.body.sheets || {}));
   }
 
+  { // SRS v1.0 step 2: HTTPS on the local network, offline synchronisation protocol
+    console.log('SRS step 2: HTTPS and offline sync');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const ti = await call('GET', '/tls/info');
+    check('HTTPS listening with a local CA', ti.status === 200 && ti.body.listening && /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(ti.body.ca.fingerprint_sha256), ti.body);
+    const caRes = await new Promise(function (resolve) { http.get(Object.assign({}, BASE, { path: '/api/tls/ca.crt' }), function (res) { let s = ''; res.on('data', function (c) { s += c; }); res.on('end', function () { resolve({ status: res.statusCode, body: s }); }); }).on('error', function () { resolve({ status: 0, body: '' }); }); });
+    check('CA certificate downloadable without signing in', caRes.status === 200 && caRes.body.indexOf('BEGIN CERTIFICATE') >= 0);
+    const tlsOk = await new Promise(function (resolve) {
+      require('https').get({ host: '127.0.0.1', port: ti.body.https_port, path: '/api/health', ca: caRes.body }, function (res) { let s = ''; res.on('data', function (c) { s += c; }); res.on('end', function () { resolve({ status: res.statusCode, body: s, proto: res.socket.getProtocol && res.socket.getProtocol() }); }); })
+        .on('error', function (e) { resolve({ status: 0, error: e.message }); });
+    });
+    check('HTTPS request verified against the CA (127.0.0.1 in the certificate)', tlsOk.status === 200 && /TLSv1\.[23]/.test(tlsOk.proto || ''), tlsOk);
+    const tlsBad = await new Promise(function (resolve) { require('https').get({ host: '127.0.0.1', port: ti.body.https_port, path: '/api/health' }, function (res) { res.resume(); resolve('accepted'); }).on('error', function (e) { resolve(e.code || e.message); }); });
+    check('HTTPS refused by a client that does not trust the CA', tlsBad !== 'accepted', tlsBad);
+
+    const H = {}; // device header for call()
+    const scall = function (method, path, body, tok, uid) {
+      return new Promise(function (resolve, reject) {
+        const data = body ? Buffer.from(JSON.stringify(body)) : null;
+        const req = http.request(Object.assign({}, BASE, { method: method, path: '/api' + path, headers: Object.assign({ 'Content-Type': 'application/json', 'X-Device-Id': uid || H.uid }, data ? { 'Content-Length': data.length } : {}, { Authorization: 'Bearer ' + (tok || token) }) }), function (res) {
+          const chunks = []; res.on('data', function (c) { chunks.push(c); }); res.on('end', function () { let j = null; try { j = JSON.parse(Buffer.concat(chunks).toString()); } catch (e) { j = null; } resolve({ status: res.statusCode, body: j }); });
+        });
+        req.on('error', reject); if (data) req.write(data); req.end();
+      });
+    };
+    H.uid = 'smoke-dev-' + Date.now();
+    check('pull needs X-Device-Id', (await call('GET', '/sync/pull?since=0')).status === 400);
+    check('unregistered device refused', (await scall('GET', '/sync/pull?since=0')).status === 404);
+    const reg = await scall('POST', '/sync/devices', { device_uid: H.uid, name: 'Smoke tablet', platform: 'android', app_version: '0.1' });
+    check('register device', ok(reg) && reg.body.protocol === 1 && reg.body.tables.indexOf('operation_tasks') >= 0, reg.body);
+    const snap = await scall('GET', '/sync/snapshot?table=operation_tasks&limit=5');
+    check('snapshot first page with a version', snap.status === 200 && snap.body.rows.length > 0 && snap.body.seq >= 0, snap.body && snap.body.rows && snap.body.rows.length);
+    const emp = await scall('GET', '/sync/snapshot?table=employees&limit=50');
+    check('pay rates never leave the server', emp.status === 200 && emp.body.rows.length > 0 && emp.body.rows.every(function (e) { return e.hourly_rate === undefined && e.phone === undefined; }));
+    check('unknown table refused', (await scall('GET', '/sync/snapshot?table=users')).status === 400);
+    const seq0 = snap.body.seq;
+    const task = snap.body.rows[0];
+    await call('PUT', '/operation-tasks/' + task.id, { notes: 'changed on the server ' + seq0 });
+    const p1 = await scall('GET', '/sync/pull?since=' + seq0);
+    const tch = p1.body && p1.body.changes.filter(function (c) { return c.table === 'operation_tasks' && c.id === task.id; })[0];
+    check('pull returns the server change', p1.status === 200 && tch && tch.op === 'upsert' && tch.row.notes === 'changed on the server ' + seq0, p1.body && p1.body.changes.length);
+    const stale = await scall('POST', '/sync/push', { ops: [{ client_uid: H.uid + '-1', method: 'PUT', path: '/operation-tasks/' + task.id, base_seq: seq0, body: { notes: 'edited offline' } }] });
+    check('stale offline update becomes a conflict', ok(stale) && stale.body.results[0].outcome === 'conflict' && stale.body.results[0].conflict_id > 0, stale.body);
+    check('server value kept while the conflict is open', (await call('GET', '/operation-tasks/' + task.id)).body.notes === 'changed on the server ' + seq0);
+    const fresh = await scall('POST', '/sync/push', { ops: [{ client_uid: H.uid + '-2', method: 'PUT', path: '/operation-tasks/' + task.id, base_seq: tch.seq, body: { notes: 'edited on the tablet' } }] });
+    check('update based on the latest version is applied', fresh.body.results[0].outcome === 'applied' && (await call('GET', '/operation-tasks/' + task.id)).body.notes === 'edited on the tablet', fresh.body);
+    const again = await scall('POST', '/sync/push', { ops: [{ client_uid: H.uid + '-2', method: 'PUT', path: '/operation-tasks/' + task.id, base_seq: tch.seq, body: { notes: 'edited on the tablet' } }] });
+    check('retried push answered from the inbox, not applied twice', again.body.results[0].replayed === true && again.body.results[0].outcome === 'applied');
+    const own = await scall('POST', '/sync/push', { ops: [{ client_uid: H.uid + '-3', method: 'PUT', path: '/operation-tasks/' + task.id, base_seq: tch.seq, body: { notes: 'second edit on the tablet' } }] });
+    check("the device's own earlier change is no conflict", own.body.results[0].outcome === 'applied', own.body);
+    const ev0 = (await call('GET', '/batches/' + avail[0].id + '/trace')).body;
+    const evOp = { client_uid: H.uid + '-4', method: 'POST', path: '/batches/' + avail[0].id + '/events', body: { stage: 'quality', description: 'Checked on the tablet' } };
+    const e1 = await scall('POST', '/sync/push', { ops: [evOp, evOp] });
+    check('offline insert applied once (same client_uid twice)', e1.body.results[0].outcome === 'applied' && e1.body.results[1].replayed === true, e1.body);
+    const ev1 = (await call('GET', '/batches/' + avail[0].id + '/trace')).body;
+    const cnt = function (t) { return JSON.stringify(t).split('Checked on the tablet').length - 1; };
+    check('exactly one batch event created', cnt(ev1) - cnt(ev0) === 1, cnt(ev1) - cnt(ev0));
+    const bad1 = await scall('POST', '/sync/push', { ops: [{ client_uid: H.uid + '-5', method: 'POST', path: '/devices/1/command', body: { command: 'on' } }] });
+    check('equipment commands cannot be pushed', bad1.body.results[0].outcome === 'rejected' && bad1.body.results[0].body.error === 'route_not_allowed', bad1.body);
+    const bad2 = await scall('POST', '/sync/push', { ops: [{ client_uid: H.uid + '-6', method: 'PUT', path: '/operation-tasks/' + task.id, body: { notes: 'x' } }] });
+    check('update without base_seq rejected', bad2.body.results[0].outcome === 'rejected', bad2.body);
+    const vtok = (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token;
+    const vuid = H.uid + '-v';
+    await scall('POST', '/sync/devices', { device_uid: vuid, name: 'Viewer phone' }, vtok, vuid);
+    const vp = await scall('POST', '/sync/push', { ops: [{ client_uid: 'v1', method: 'PUT', path: '/operation-tasks/' + task.id, base_seq: 999999999, body: { notes: 'viewer edit' } }] }, vtok, vuid);
+    check("pushes keep the user's permissions (viewer refused)", vp.body.results[0].outcome === 'rejected' && vp.body.results[0].http_status === 403, vp.body);
+    const nt = await call('POST', '/operation-tasks', { task_type: 'inspection', title: 'Sync delete probe', greenhouse_id: gh[0].id, plan_start: day(1) + ' 08:00', plan_end: day(1) + ' 10:00' });
+    const s1 = (await scall('GET', '/sync/pull?since=' + seq0)).body.next;
+    await call('DELETE', '/operation-tasks/' + nt.body.id);
+    const p2 = await scall('GET', '/sync/pull?since=' + s1);
+    check('deletes reach the device', p2.body.changes.some(function (c) { return c.table === 'operation_tasks' && c.id === nt.body.id && c.op === 'delete'; }), p2.body.changes);
+    check('cursor ahead of the server asks for a new snapshot (410)', (await scall('GET', '/sync/pull?since=999999999')).status === 410);
+    const cfl = (await call('GET', '/sync/conflicts?status=open')).body.rows.filter(function (c) { return c.id === stale.body.results[0].conflict_id; })[0];
+    check('conflict listed with both versions', cfl && cfl.payload.notes === 'edited offline' && cfl.server_row && typeof cfl.server_row.notes === 'string', cfl);
+    check('resolve: keep server version', (await call('POST', '/sync/conflicts/' + cfl.id + '/resolve', { action: 'discard', note: 'smoke' })).status === 200);
+    check('a resolved conflict cannot be resolved again', (await call('POST', '/sync/conflicts/' + cfl.id + '/resolve', { action: 'apply' })).status === 409);
+    await call('PUT', '/operation-tasks/' + task.id, { notes: 'server again' });
+    const c2 = await scall('POST', '/sync/push', { ops: [{ client_uid: H.uid + '-7', method: 'PUT', path: '/operation-tasks/' + task.id, base_seq: tch.seq, body: { notes: 'tablet wins' } }] });
+    check('second conflict', c2.body.results[0].outcome === 'conflict', c2.body);
+    check('resolve: apply device change', (await call('POST', '/sync/conflicts/' + c2.body.results[0].conflict_id + '/resolve', { action: 'apply' })).status === 200 && (await call('GET', '/operation-tasks/' + task.id)).body.notes === 'tablet wins');
+    const st = (await call('GET', '/sync/status')).body;
+    const dv = st.devices.filter(function (d) { return d.device_uid === H.uid; })[0];
+    check('sync status lists the device and its log', dv && dv.last_seq > 0 && st.logs.some(function (l) { return l.site_code === H.uid.slice(0, 40) && l.direction === 'push'; }), dv);
+    check('revoke device', (await call('POST', '/sync/devices/' + dv.id + '/status', { status: 'revoked' })).status === 200);
+    check('revoked device can no longer pull', (await scall('GET', '/sync/pull?since=0')).status === 403);
+    check('revoked device cannot re-register', (await scall('POST', '/sync/devices', { device_uid: H.uid, name: 'again' })).status === 403);
+  }
+
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })().catch(function (e) { console.error(e); process.exit(1); });

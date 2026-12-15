@@ -341,7 +341,9 @@ async function climateCompliance(query, batchId, endDate) {
 /** Store the climate result on the batch (at harvest, so it travels with the batch to sales and traceability). */
 async function storeClimate(query, batchId, c) {
   if (!c) return;
-  await query('UPDATE batches SET climate_score=?, climate_status=?, climate_alarms=? WHERE id=?', [c.score, c.status, c.alarms.total, batchId]);
+  const sc1 = c.score === null || c.score === undefined ? null : Math.round(Number(c.score) * 10) / 10; // column is DECIMAL(5,1)
+  // only when something changed: an unchanged write would still add a sync change-log entry (syncSchema.js)
+  await query('UPDATE batches SET climate_score=?, climate_status=?, climate_alarms=? WHERE id=? AND NOT (climate_score <=> ? AND climate_status <=> ? AND climate_alarms <=> ?)', [sc1, c.status, c.alarms.total, batchId, sc1, c.status, c.alarms.total]);
 }
 
 /**

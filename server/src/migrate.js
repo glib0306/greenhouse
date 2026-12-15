@@ -33,7 +33,7 @@ const TABLES = [
   { name: 'user_faces', ddl: 'CREATE TABLE IF NOT EXISTS user_faces (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, user_id INT UNSIGNED NOT NULL, descriptor TEXT NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, KEY idx_face_user (user_id), CONSTRAINT fk_face_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4' },
   { name: 'user_recovery_codes', ddl: 'CREATE TABLE IF NOT EXISTS user_recovery_codes (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, user_id INT UNSIGNED NOT NULL, code_hash VARCHAR(255) NOT NULL, created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP, used_at DATETIME NULL, KEY idx_rec_user (user_id), CONSTRAINT fk_rec_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4' },
   { name: 'crop_materials', ddl: "CREATE TABLE IF NOT EXISTS crop_materials (id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY, crop_id INT UNSIGNED NOT NULL, material_id INT UNSIGNED NOT NULL, unit VARCHAR(20) NOT NULL DEFAULT 'trays', qty_per_unit DECIMAL(14,5) NOT NULL, notes VARCHAR(255) NULL, UNIQUE KEY uq_crop_mat (crop_id, material_id, unit), CONSTRAINT fk_cm_crop FOREIGN KEY (crop_id) REFERENCES crops(id) ON DELETE CASCADE, CONSTRAINT fk_cm_mat FOREIGN KEY (material_id) REFERENCES materials(id)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" }
-].concat(require('./erpSchema'), require('./qmsSchema'), require('./aiSchema'), catalogs.TABLES, require('./planSchema').TABLES, require('./fertSchema').TABLES, require('./pestSchema').TABLES, require('./srsSchema').TABLES);
+].concat(require('./erpSchema'), require('./qmsSchema'), require('./aiSchema'), catalogs.TABLES, require('./planSchema').TABLES, require('./fertSchema').TABLES, require('./pestSchema').TABLES, require('./srsSchema').TABLES, require('./syncSchema').TABLES_DDL);
 
 /**
  * ERP permissions for roles that existed before the ERP module. Applied once: only while no role holds any
@@ -137,6 +137,7 @@ async function migrate(query, database) {
   const srs = require('./srsSchema');
   if (Number((await query('SELECT COUNT(*) AS n FROM roles'))[0].n) > 0) added.push.apply(added, await srs.ensureRoles(query));
   added.push.apply(added, await srs.ensureData(query));
+  added.push.apply(added, await require('./syncSchema').ensureTriggers(query, database));
   // Product rename: a system.name still holding an earlier default takes the current name (a custom name is kept).
   const brand = require('./brand');
   const ren = await query('UPDATE settings SET svalue=? WHERE skey=? AND svalue IN (?)', [brand.short, 'system.name', brand.legacy]);
