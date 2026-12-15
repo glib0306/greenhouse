@@ -171,6 +171,15 @@ async function pack() {
     }
   });
   files.forEach(function (f) { log('built ' + f + (fs.existsSync(f) ? ' (' + mb(fs.statSync(f).size) + ')' : '')); });
+  // Signed release manifest (server/tools/release-sign.js) when a release key is given: GHN_RELEASE_KEY=<path to private key>
+  if (process.env.GHN_RELEASE_KEY) {
+    const RS = require('../src/lib/releaseManifest');
+    const dir = path.dirname(files[0]);
+    const names = files.filter(function (x) { return /\.exe$/i.test(x) && fs.existsSync(x); }).map(function (x) { return path.basename(x); });
+    const m = RS.sign(dir, names, fs.readFileSync(process.env.GHN_RELEASE_KEY, 'utf8'), pkg.version, process.env.GHN_RELEASE_NOTES || '');
+    fs.writeFileSync(path.join(dir, 'RELEASE-MANIFEST.json'), JSON.stringify(m, null, 1));
+    log('signed RELEASE-MANIFEST.json (' + names.length + ' installers, key id ' + m.signature.key_id + ')');
+  }
 }
 
 (async function main() {

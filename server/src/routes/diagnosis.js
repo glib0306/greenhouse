@@ -15,7 +15,7 @@ r.get('/diagnosis/overview', requirePerm('ai:read'), wrap(async function () {
   models.forEach(function (m) { const meta = JSON.parse(m.model); m.card = meta.card; m.signature = meta.signature; m.publisher = meta.publisher; m.validated = !!meta.local_ok; m.override = meta.override || null; m.source_file = meta.source_file; m.metrics = m.metrics ? JSON.parse(m.metrics) : {}; delete m.model; });
   const s = {}; (await db.query("SELECT skey, svalue FROM settings WHERE skey LIKE 'ai.diagnosis%' OR skey='ai.allow_unsigned_models'")).forEach(function (x) { s[x.skey] = x.svalue; });
   return { models: models, active: models.filter(function (m) { return m.status === 'active'; })[0] || null, dataset: await dx.dataset(), labels: await dx.labelCatalog(),
-    publishers: await db.query('SELECT p.id, p.name, p.key_id, p.status, p.created_at, u.username AS added_by FROM model_publishers p LEFT JOIN users u ON u.id=p.added_by ORDER BY p.id'),
+    publishers: await db.query('SELECT p.id, p.name, p.key_id, p.status, p.created_at, u.username AS added_by FROM model_publishers p LEFT JOIN users u ON u.id=p.added_by WHERE p.purpose=\'model\' ORDER BY p.id'),
     settings: { min_validation: Number(s['ai.diagnosis_min_validation'] || 30), min_accuracy: Number(s['ai.diagnosis_min_accuracy'] || 0.85), uncertain_p: Number(s['ai.diagnosis_uncertain_p'] || 0.6), allow_unsigned: s['ai.allow_unsigned_models'] === 'true' } };
 }));
 r.get('/diagnosis/images', requirePerm('ai:read'), async function (req) {

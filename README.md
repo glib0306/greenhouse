@@ -125,19 +125,19 @@ npm run backend     :: API only
 npm run frontend    :: UI only (next dev)
 npm run build       :: production build of the UI, then:  npm start
 npm run typecheck   :: tsc --noEmit for the UI
-npm test            :: backend smoke test (400 checks against a running API; add --slow for the disconnect/recovery test)
+npm test            :: backend smoke test (414 checks against a running API; add --slow for the disconnect/recovery test)
 npm run test:adapters :: Modbus TCP/RTU, MQTT and OPC UA adapters against in-process test peers (no database)
 ```
 
 ### Verification (15 December 2026)
 
-After the SRS v1.0 steps 1–4, each on a freshly created and seeded database:
+After the SRS v1.0 steps 1–5, each on a freshly created and seeded database:
 
 | Check | Result |
 |---|---|
-| `npm test` smoke test, including roles, farm level, ledger, recalls, training and safety, encrypted backups, PDF reports, HTTPS, device sync and image diagnosis | 400 / 400 passed |
+| `npm test` smoke test, including roles, farm level, ledger, recalls, training and safety, encrypted backups, PDF reports, HTTPS, device sync and image diagnosis, signed updates | 414 / 414 passed |
 | `npm run test:adapters` | 32 / 32 passed |
-| Endpoint sweep: every GET route (178) as admin, as viewer and without a token | 522 / 522 passed |
+| Endpoint sweep: every GET route (179) as admin, as viewer and without a token | 525 / 525 passed |
 | Android field app (`npm run build:android`): 9 sync-engine tests and 2 live tests against the server over HTTPS | 11 / 11 passed |
 | Encrypted backup: restore end to end; a copy with one byte changed is refused before the database is touched | as expected |
 | Desktop build started against an existing database | upgraded automatically (new tables, 16 roles, 22 ledger accounts, sync triggers); HTTP and HTTPS answer |
@@ -322,6 +322,16 @@ Crop Vision → **Diagnosis from photos** names the disease, pest, nutrient defi
 
 The smoke test checks the whole pipeline with a TEST-ONLY package built by `model-package.js test-model`: it classifies by the average colour of a photo, is marked as a test model everywhere it appears, and is never installed by the system. Verified on a freshly created and seeded database: `npm test` 400 / 400 (25 new checks).
 
+### SRS v1.0 step 5: signed software updates (15 December 2026)
+
+Updates are installed offline from a USB stick or `data/update-inbox` (SRS 8.3, 8.5). A release is the installer plus `RELEASE-MANIFEST.json`, which lists each file with its size and SHA-256 and is signed with an Ed25519 release key. **Settings → System Info → Software updates** verifies the signature against the release keys an administrator has trusted, recomputes every file hash and compares the version; only a verified installer can be copied (and checked again) and started by the desktop application.
+
+- `node server/tools/release-sign.js keygen <name>` creates a release key (keep the private key off the servers); `... sign --key <name>.private.pem --dir release <files>` writes the manifest; `... verify release/RELEASE-MANIFEST.json --pub <name>.public.pem` checks it.
+- `npm run build:desktop` signs the installers itself when `GHN_RELEASE_KEY` names the private key.
+- This is not Windows code signing: without a commercial Authenticode certificate, SmartScreen may still warn.
+
+Verified with 14 smoke checks: untrusted key, changed installer, manifest edited after signing and revoked key are refused; a verified installer is copied and re-checked; it can be started only by the desktop application; an older release is not offered as newer.
+
 ### ISO 9001 records (API only)
 
 The ISO 9001 Compliance page has been removed from the interface. The backend part is unchanged: the `qms_*` tables, the `/compliance` API routes and the `compliance` / `compliance:approve` permissions remain, so existing records are kept and the page can be restored later.
@@ -453,7 +463,7 @@ The libraries are installed and verified (§1). The device-integration libraries
 - Android app (SRS: Java Android)
 - Server-to-server replication between sites; a release-signed Android build
 - A trained diagnosis model (needs labelled photos of the crops grown here; the pipeline to confirm, export, import, validate and use one is in place) and fruit counting
-- Signed installer and model packages
+- Windows code signing (Authenticode) of the installer
 - Robotics
 - Email notifications
 

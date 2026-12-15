@@ -18,7 +18,9 @@ const COLUMNS = [
   { table: 'crop_images', column: 'confirmed_code', ddl: 'VARCHAR(40) NULL' },
   { table: 'crop_images', column: 'confirmed_by', ddl: 'INT UNSIGNED NULL' },
   { table: 'crop_images', column: 'confirmed_at', ddl: 'DATETIME NULL' },
-  { table: 'crop_images', column: 'confirm_notes', ddl: 'VARCHAR(255) NULL' }
+  { table: 'crop_images', column: 'confirm_notes', ddl: 'VARCHAR(255) NULL' },
+  // what a publisher key may sign: diagnosis model packages or software releases (lib/updates.js)
+  { table: 'model_publishers', column: 'purpose', ddl: "VARCHAR(10) NOT NULL DEFAULT 'model'" }
 ];
 
 module.exports = { TABLES: TABLES, COLUMNS: COLUMNS };
