@@ -9,6 +9,8 @@ import { Panel, Kpi, Async, Pill, Btn, Table, Tabs, Modal, Toggle, Select, DemoB
 import { LineChart, Scatter } from '../components/charts';
 import { riskColor } from '../components/ai/colors';
 import { GrowthRow, stateAt } from '../components/ai/growthModel';
+import { ClimateForecastTab } from '../components/ai/climateForecast';
+import { CostForecastTab } from '../components/ai/costForecast';
 
 const Growth3D = dynamic(() => import('../components/ai/Growth3D'), { ssr: false, loading: () => null });
 
@@ -76,9 +78,22 @@ function YieldTab() {
 }
 
 /* ---------------- Pest & disease ---------------- */
+/** Humidity correction suggested by a humidity-driven disease risk; applied by a person unless the AI is authorized (ai.risk_auto_adjust). */
+function HumSuggestion({ s, auto, onDone }: { s: any; auto: boolean; onDone: () => void }) {
+  const { L, can, toast } = useApp() as any;
+  const [busy, setBusy] = useState(false);
+  if (!s) return null;
+  return <div className="list-row" style={{ marginTop: 10, gap: 8, alignItems: 'center' }}>
+    <span style={{ flex: 1, fontSize: 13 }}>{L('Suggested: lower the humidity target by ', '建议：湿度目标下调 ')}{-s.delta} %RH {L('for 48 h', '48 小时')}
+      {s.applied_until ? <span className="dim"> · {L('applied until ', '已应用至 ')}{String(s.applied_until).slice(0, 16)}</span> : auto ? <span className="dim"> · {L('applied automatically within the hour', '将在一小时内自动应用')}</span> : <span className="dim"> · {L('the AI may not change climate targets on its own (Settings → Costs & Budgets)', 'AI 未获授权自动修改环境目标（设置 → 成本与预算）')}</span>}</span>
+    {!s.applied_until && can('control:operate') && <Btn size="sm" kind="accent" busy={busy} onClick={() => { setBusy(true); api('/ai/pest-actions/apply', { method: 'POST', body: { greenhouse_id: s.greenhouse_id, pest: s.pest } }).then(() => { toast(L('Humidity target lowered for 48 h', '湿度目标已下调 48 小时'), 'success'); onDone(); }).catch((e: any) => toast(e.message, 'error')).finally(() => setBusy(false)); }}>{L('Apply', '应用')}</Btn>}
+  </div>;
+}
+
 function PestTab({ onScout }: { onScout: (gh: number) => void }) {
   const { L, lang, can } = useApp();
   const q = useApi<any>('/ai/pest-risk', { refreshMs: 600000 });
+  const sq = useApi<any>('/ai/pest-actions/suggestions', { refreshMs: 600000 });
   const [sel, setSel] = useState<{ g: number; p: string } | null>(null);
   return <Async q={q}>{(x) => {
     const g0 = sel ? x.greenhouses.filter((g: any) => g.id === sel.g)[0] : x.greenhouses[0];
@@ -103,6 +118,7 @@ function PestTab({ onScout }: { onScout: (gh: number) => void }) {
         {p0.drivers.length ? p0.drivers.map((dv: any) => <div key={dv.feature} className="list-row" style={{ fontSize: 13 }}><span style={{ flex: 1 }}>{lang === 'zh' ? dv.label[1] : dv.label[0]}</span><span className="dim" style={{ width: 70, textAlign: 'right' }}>{num(dv.value, 1)}</span><span style={{ width: 70, textAlign: 'right' }}><Effect v={dv.effect} unit={p0.source === 'learned' ? ' pt' : ''} /></span></div>) : <div className="dim" style={{ fontSize: 13 }}>{L('No factor raises the risk', '无明显风险因素')}</div>}
         <div style={{ marginTop: 10 }}><LineChart x={p0.series.map((s: any) => s.day)} xFormat={(s) => s.slice(5)} series={[{ name: L('Risk', '风险'), color: riskColor(p0.risk), values: p0.series.map((s: any) => s.risk), area: true }]} yMin={0} yMax={100} height={150} /></div>
         <div className="advice"><Sparkles size={15} /> <span>{lang === 'zh' ? p0.advice[1] : p0.advice[0]}</span></div>
+        <HumSuggestion s={sq.data ? (sq.data.suggestions || []).filter((y: any) => y.greenhouse_id === g0.id && y.pest === p0.code)[0] : null} auto={!!(sq.data && sq.data.auto_adjust)} onDone={() => sq.reload(true)} />
       </Panel>}
     </div>;
   }}</Async>;
@@ -267,11 +283,13 @@ export default function AiPage() {
       <Kpi icon={<BrainCircuit size={24} />} color="var(--s4)" label={L('Self-learning', '自学习')} value={o ? (o.settings.auto_retrain ? L('On', '开启') : L('Off', '关闭')) : '—'} sub={o ? o.counts.versions + L(' model versions', ' 个模型版本') : undefined} />
     </div>
     <div className="mb-tabs"><Tabs value={tab} onChange={(k) => { setTab(k); router.replace({ pathname: '/ai', query: { tab: k } }, undefined, { shallow: true }); }} tabs={[
-      { key: 'yield', label: L('Yield Forecast', '产量预测') }, { key: 'pests', label: L('Pest & Disease Risk', '病虫害风险') }, { key: 'growth', label: L('Crop Growth', '作物生长') },
+      { key: 'yield', label: L('Yield Forecast', '产量预测') }, { key: 'pests', label: L('Pest & Disease Risk', '病虫害风险') }, { key: 'growth', label: L('Crop Growth', '作物生长') }, { key: 'climate', label: L('Climate Forecast', '环境预测') }, { key: 'cost', label: L('Cost Forecast', '成本预测') },
       { key: 'scouting', label: L('Scouting Log', '巡查记录') }, { key: 'models', label: L('Models & Self-learning', '模型与自学习') }]} /></div>
     {tab === 'yield' && <YieldTab />}
     {tab === 'pests' && <PestTab onScout={(g) => { setScoutFor(g); setTab('scouting'); }} />}
     {tab === 'growth' && <GrowthTab />}
+    {tab === 'climate' && <ClimateForecastTab />}
+    {tab === 'cost' && <CostForecastTab />}
     {tab === 'scouting' && <ScoutingTab openFor={scoutFor} onOpened={() => setScoutFor(null)} />}
     {tab === 'models' && <ModelsTab ov={ov} />}
   </>;

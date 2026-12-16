@@ -4,6 +4,7 @@ import { useApp } from '../lib/app';
 import { api, useApi, API_URL } from '../lib/api';
 import { num, dt } from '../lib/format';
 import { Panel, Kpi, Async, Pill, Btn, Table, Select, Modal } from './ui';
+import { ReplicationSection } from './replication';
 
 /** HTTPS on the local network: status, addresses, CA certificate download and renewal (server/src/lib/tls.js). */
 function HttpsPanel() {
@@ -85,7 +86,7 @@ function SyncPanel() {
       </div>
       <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.3fr) minmax(0,1fr)', alignItems: 'start' }}>
         <Panel title={<span className="row"><Smartphone size={17} />{L('Devices', '同步设备')}</span>}>
-          <div className="table-wrap"><Table rows={s.devices} empty={L('No device has synced yet. The Android app registers itself on first sign-in.', '尚无设备同步。Android 应用首次登录时会自动注册。')} columns={[
+          <div className="table-wrap"><Table rows={s.devices} empty={L('No device has synced yet. A field device registers itself the first time it signs in.', '尚无设备同步。现场设备首次登录时会自动注册。')} columns={[
             { key: 'name', label: L('Device', '设备'), render: (d: any) => <span><b>{d.name}</b><br /><span className="dim" style={{ fontSize: 11.5 }}>{d.platform} · {d.app_version || '—'} · <code>{String(d.device_uid).slice(0, 12)}…</code></span></span> },
             { key: 'username', label: L('Last user', '最近用户'), render: (d: any) => d.username || '—' }, { key: 'last_seen', label: L('Last seen', '最近同步'), render: (d: any) => dt(d.last_seen) },
             { key: 'last_seq', label: L('At version', '已同步至'), num: true }, { key: 'open_conflicts', label: L('Conflicts', '冲突'), num: true, render: (d: any) => Number(d.open_conflicts) ? <span className="down">{d.open_conflicts}</span> : '0' },
@@ -121,5 +122,5 @@ function SyncPanel() {
 }
 
 export function NetworkSyncTab() {
-  return <><HttpsPanel /><div className="mt"><SyncPanel /></div></>;
+  return <><HttpsPanel /><div className="mt"><SyncPanel /></div><div className="mt"><ReplicationSection /></div></>;
 }

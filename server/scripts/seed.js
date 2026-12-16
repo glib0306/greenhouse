@@ -26,7 +26,7 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
   // ---------- Settings ----------
   const settings = {
     'system.name': 'Greenhouse IIMS', 'system.timezone': 'Asia/Shanghai', 'system.date_format': 'YYYY-MM-DD', 'system.demo_data': 'true',
-    'backup.auto': 'true', 'backup.time': '02:00', 'retention.days': '365', 'notify.alarm': 'true', 'notify.email': 'false', 'notify.system_log': 'true',
+    'backup.auto': 'true', 'backup.time': '02:00', 'retention.days': '365', 'notify.alarm': 'true', 'notify.system_log': 'true',
     'cost.currency': 'CNY', 'cost.electricity_per_kwh': '0.65', 'cost.heating_per_kwh': '0.45', 'cost.water_per_m3': '4.2',
     'budget.water_l_per_day': '3000', 'budget.energy_kwh_per_day': '1800', 'budget.nutrient_l_per_day': '50', 'budget.quality_target': '98',
     // Emission factor is configurable; value below is a placeholder to be replaced with the officially published regional grid factor.
@@ -168,12 +168,19 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
 
   // ---------- Materials ----------
   const cat = {};
-  for (const c of [['SEEDS', 'Seeds', '种子'], ['MEDIA', 'Growing Media', '基质'], ['FERT', 'Fertilizers & Nutrients', '肥料与营养液'], ['TRAYS', 'Trays & Containers', '穴盘与容器'], ['CHEM', 'Chemicals', '化学品'], ['PARTS', 'Spare Parts', '备件'], ['PACK', 'Packaging', '包装材料'], ['OTHER', 'Others', '其他']]) cat[c[0]] = await ins('material_categories', { code: c[0], name: c[1], name_zh: c[2] });
+  for (const c of [['SEEDS', 'Seeds', '种子'], ['MEDIA', 'Growing Media', '基质'], ['FERT', 'Fertilizers & Nutrients', '肥料与营养液'], ['TRAYS', 'Trays & Containers', '穴盘与容器'], ['CHEM', 'Chemicals', '化学品'], ['PARTS', 'Spare Parts', '备件'], ['PACK', 'Packaging', '包装材料'], ['PLANT', 'Seedlings & Planting Material', '种苗与繁殖材料'], ['IRRIG', 'Irrigation Materials', '灌溉材料'], ['OTHER', 'Others', '其他']]) cat[c[0]] = await ins('material_categories', { code: c[0], name: c[1], name_zh: c[2] });
   const MAT = [['MT-0001', 'Rice Seed (Dongdao 36)', '水稻种子（东稻36）', 'SEEDS', 'kg', 1200, 500, 12, 'SUP-001', null], ['MT-0002', 'Growing Media (Peat)', '育苗基质（泥炭）', 'MEDIA', 'bag', 180, 200, 38, 'SUP-002', 12], ['MT-0003', 'Nutrient Solution A', '营养液A', 'FERT', 'L', 30, 100, 9.5, 'SUP-003', null], ['MT-0004', 'Seedling Tray (128-cell)', '育苗盘（128穴）', 'TRAYS', 'pcs', 80, 100, 3.2, 'SUP-002', 18], ['MT-0005', 'Disinfectant (Agricultural)', '农用消毒剂', 'CHEM', 'L', 5, 20, 45, 'SUP-003', null],
     ['MT-0006', 'Rice Seed (Longjing 31)', '水稻种子（龙粳31）', 'SEEDS', 'kg', 800, 300, 11.5, 'SUP-001', null], ['MT-0007', 'Tomato Seed (Cherry)', '番茄种子（樱桃）', 'SEEDS', 'g', 900, 200, 1.8, 'SUP-004', 240], ['MT-0008', 'Nutrient Solution B', '营养液B', 'FERT', 'L', 140, 100, 9.8, 'SUP-003', null], ['MT-0009', 'NPK 15-15-15', '复合肥 15-15-15', 'FERT', 'kg', 650, 200, 4.6, 'SUP-003', null], ['MT-0010', 'Rice Seedling Tray (448-hole)', '水稻秧盘（448孔）', 'TRAYS', 'pcs', 24000, 5000, 1.1, 'SUP-002', null],
     ['MT-0011', 'Nursery Soil Mix', '育秧营养土', 'MEDIA', 'bag', 900, 300, 22, 'SUP-002', null], ['MT-0012', 'Pump Seal Kit', '水泵密封件', 'PARTS', 'set', 6, 2, 180, 'SUP-005', null], ['MT-0013', 'Fan Belt', '风机皮带', 'PARTS', 'pcs', 10, 4, 65, 'SUP-005', null], ['MT-0014', 'Solenoid Valve DN25', '电磁阀 DN25', 'PARTS', 'pcs', 3, 4, 260, 'SUP-005', null], ['MT-0015', 'Seedling Shipping Box', '秧苗运输箱', 'PACK', 'pcs', 1500, 500, 2.5, 'SUP-002', null], ['MT-0016', 'Fungicide (Hymexazol)', '杀菌剂（恶霉灵）', 'CHEM', 'kg', 25, 10, 85, 'SUP-003', 200], ['MT-0017', 'Lettuce Seed (Green Crisp)', '生菜种子（绿脆）', 'SEEDS', 'g', 600, 150, 1.2, 'SUP-004', 300], ['MT-0018', 'Cucumber Seed (Jinyou)', '黄瓜种子（津优）', 'SEEDS', 'g', 450, 100, 2.2, 'SUP-001', 280]];
   const mat = {};
   for (const m of MAT) mat[m[0]] = await ins('materials', { code: m[0], name: m[1], name_zh: m[2], category_id: cat[m[3]], unit: m[4], current_stock: m[5], min_stock: m[6], unit_cost: m[7], supplier_id: sup[m[8]], expiry_date: m[9] === null ? null : dstr(m[9]), storage_location: 'WH-A' });
+  // CRM-004 planting material (variety, propagation type, germination / take rate) and irrigation materials
+  const firstVar = function (cropCode) { const k = Object.keys(v).filter(function (x) { return VAR.some(function (r) { return r[0] === x && r[1] === cropCode; }); })[0]; return k ? v[k] : null; };
+  const MAT2 = [['MT-0019', 'Grafted Tomato Seedlings', '番茄嫁接苗', 'PLANT', 'plants', 600, 200, 3.2, 'SUP-004', 'grafted', 'CR-002', 95], ['MT-0020', 'Strawberry Runner Plants', '草莓匍匐茎苗', 'PLANT', 'plants', 1500, 500, 0.9, 'SUP-004', 'runner', 'CR-006', 92],
+    ['MT-0021', 'Rose Rooted Cuttings', '玫瑰生根插条', 'PLANT', 'plants', 400, 150, 2.4, 'SUP-004', 'rooted_cutting', 'CR-008', 90], ['MT-0022', 'Drip Tape 16 mm', '滴灌带 16 mm', 'IRRIG', 'm', 2400, 1000, 0.35, 'SUP-005', null, null, null],
+    ['MT-0023', 'Pressure-compensating Emitter 2 L/h', '压力补偿滴头 2 L/h', 'IRRIG', 'pcs', 3000, 1000, 0.12, 'SUP-005', null, null, null], ['MT-0024', 'Disc Filter Element 120 mesh', '叠片过滤器滤芯 120 目', 'IRRIG', 'pcs', 6, 4, 85, 'SUP-005', null, null, null]];
+  for (const m of MAT2) mat[m[0]] = await ins('materials', { code: m[0], name: m[1], name_zh: m[2], category_id: cat[m[3]], unit: m[4], current_stock: m[5], min_stock: m[6], unit_cost: m[7], supplier_id: sup[m[8]], storage_location: 'WH-A', propagation: m[9], variety_id: m[10] ? firstVar(m[10]) : null, germination_pct: m[11] });
+  await db.query("UPDATE materials m JOIN material_categories c ON c.id=m.category_id SET m.propagation='seed', m.germination_pct=IFNULL(m.germination_pct, 90) WHERE c.code='SEEDS' AND m.propagation IS NULL");
 
   // Bill of materials per production unit (drives material requirements and purchase suggestions). Trays: 40% new
   // trays per cycle, the rest are re-used; seed rates match the issues booked below.
@@ -558,6 +565,26 @@ async function bulk(table, cols, rows) { for (let i = 0; i < rows.length; i += 5
   await require('./seed-models')();
   // ---------- Planning, fertigation, pest treatments & harvests, site map: DEMO data (see seed-modules.js) ----------
   console.log('[seed] modules (DEMO): ' + JSON.stringify(await require('./seed-modules')()));
+  // Base currency, document currencies, later system accounts (finSchema.js)
+  console.log('[seed] finance: ' + JSON.stringify(await require('../src/finSchema').ensureData(function (sql, p) { return db.query(sql, p); })));
+  { const uq = function (sql, p) { return db.query(sql, p); }; const adm = (await uq("SELECT id FROM users WHERE username='admin'"))[0]; const agr = (await uq("SELECT id FROM users WHERE username='agronomist'"))[0];
+    console.log('[seed] post-harvest: ' + JSON.stringify(await require('../src/supplySchema').seedDemo(uq, { userId: adm && adm.id, verifierId: agr && agr.id })));
+    // Stock by location and lot (stockSchema.js): the seeded stock placed in its stores, then demo lots, a transfer, a count
+    const st = require('../src/stockSchema');
+    console.log('[seed] stock: ' + JSON.stringify((await st.ensureData(uq)).concat([await st.seedDemo(uq, { userId: adm && adm.id })])));
+    // Greenhouse structure, beds, plantings, crop work and greenhouse history (cropSchema.js)
+    const cs = require('../src/cropSchema');
+    console.log('[seed] cultivation: ' + JSON.stringify((await cs.ensureData(uq)).concat([await cs.seedDemo(uq, { userId: adm && adm.id })])));
+    // Climate strategies, irrigation history, fertilizer compositions, mixes, analyses, substrate and root zone (rootSchema.js)
+    const rs = require('../src/rootSchema');
+    console.log('[seed] root zone: ' + JSON.stringify((await rs.ensureData(uq)).concat([await rs.seedDemo(uq, { userId: adm && adm.id })])));
+    // Energy by end use, solar, battery and the hourly site balance (energySchema.js)
+    const es = require('../src/energySchema');
+    console.log('[seed] energy: ' + JSON.stringify((await es.ensureData(uq)).concat([await es.seedDemo(uq)])));
+    // Custom report templates, two of them scheduled (reportSchema.js)
+    console.log('[seed] report templates: ' + JSON.stringify(await require('../src/reportSchema').seedDemo(uq)));
+    console.log('[seed] crop schedules: ' + await require('../src/lib/cropSchedule').seedDemo(uq));
+    console.log('[seed] treatment register: ' + await require('../src/lib/treatmentAdvice').seedDemo()); }
   await db.query("INSERT INTO events (category, severity, message_en, message_zh) VALUES ('system', 'success', 'System initialised with demo dataset', '系统已使用演示数据初始化')");
 
   console.log('\n[seed] done. Users (all with password "' + DEFAULT_PW + '", change on first login):');

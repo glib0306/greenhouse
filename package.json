@@ -8,6 +8,7 @@
     "dev": "node server/tools/dev.js",
     "start": "node server/tools/dev.js --prod",
     "backend": "node server/src/server.js",
+    "serve": "node server/tools/supervise.js",
     "frontend": "next dev client -p 3100",
     "build": "next build client",
     "typecheck": "tsc -p client --noEmit",
@@ -15,11 +16,14 @@
     "db:seed": "node server/scripts/seed.js",
     "db:seed-models": "node server/scripts/seed-models.js",
     "db:seed-modules": "node server/scripts/seed-modules.js",
+    "db:seed-usage": "node server/scripts/seed-usage.js",
     "db:reset": "node server/scripts/init-db.js --drop && node server/scripts/seed.js",
     "test": "node server/scripts/smoke-test.js",
+    "test:unit": "node server/tests/run-unit.js",
     "user:reset-password": "node server/scripts/reset-password.js",
     "test:adapters": "node server/scripts/adapter-test.js",
-    "build:desktop": "node server/tools/build-desktop.js",
-    "build:android": "node server/tools/build-android.js"
+    "test:restore": "node server/scripts/backup-restore-test.js",
+    "test:load": "node server/scripts/load-test.js",
+    "build:desktop": "node server/tools/build-desktop.js"
   }
 }

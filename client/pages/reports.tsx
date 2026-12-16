@@ -1,12 +1,13 @@
 import React, { useState } from 'react';
-import { FileSpreadsheet, Download, Eye, Trash2, FilePlus2, Factory, Thermometer, Cpu, BadgeCheck, Boxes, Coins, Link2 } from 'lucide-react';
+import { FileSpreadsheet, Download, Eye, Trash2, FilePlus2, Factory, Thermometer, Cpu, BadgeCheck, Boxes, Coins, Link2, Sparkles, Warehouse, Droplets, Zap, Users, Landmark, SlidersHorizontal } from 'lucide-react';
 import { useApp, LANGS } from '../lib/app';
 import { api, useApi, authUrl } from '../lib/api';
 import { dt, d, today, addDays } from '../lib/format';
 import { Panel, Async, Btn, Table, Select, SearchBox, Modal, Confirm, Tabs, Empty } from '../components/ui';
 import { ResourceForm } from '../components/ResourceForm';
+import { CustomReports } from '../components/reportBuilder';
 
-const ICONS: Record<string, any> = { production: Factory, environmental: Thermometer, equipment: Cpu, quality: BadgeCheck, inventory: Boxes, cost: Coins, traceability: Link2 };
+const ICONS: Record<string, any> = { summary: Sparkles, greenhouse: Warehouse, water: Droplets, energy: Zap, labor: Users, financial: Landmark, custom: SlidersHorizontal, production: Factory, environmental: Thermometer, equipment: Cpu, quality: BadgeCheck, inventory: Boxes, cost: Coins, traceability: Link2 };
 
 function Preview({ id, onClose }: { id: number; onClose: () => void }) {
   const { L } = useApp(); const q = useApi<any>('/reports/' + id + '/preview'); const [sheet, setSheet] = useState<string | null>(null);
@@ -22,7 +23,7 @@ function Preview({ id, onClose }: { id: number; onClose: () => void }) {
 
 export default function Reports() {
   const { L, lang, can } = useApp();
-  const [type, setType] = useState('all'); const [search, setSearch] = useState('');
+  const [type, setType] = useState('all'); const [search, setSearch] = useState(''); const [tab, setTab] = useState('generated');
   const [gen, setGen] = useState<any>(null); const [preview, setPreview] = useState<number | null>(null); const [del, setDel] = useState<any>(null);
   const q = useApi<any>('/reports?report_type=' + type + '&search=' + encodeURIComponent(search));
   const w = can('reports:write');
@@ -32,10 +33,12 @@ export default function Reports() {
       <div className="page-head"><h1 className="page-title">{L('Reports', '报表')}</h1><div className="spacer" />
         {w && <Btn kind="accent" icon={<FilePlus2 size={16} />} onClick={() => setGen({ report_type: 'production', period_start: addDays(today(), -29), period_end: today(), format: 'xlsx', language: lang })}>{L('Generate Report', '生成报表')}</Btn>}
       </div>
-      <Async q={q}>{(data) => <>
+      <Tabs value={tab} onChange={setTab} tabs={[{ key: 'generated', label: L('Generated Reports', '已生成报表') }, { key: 'custom', label: L('Custom & Scheduled', '自定义与定时报表') }]} />
+      {tab === 'custom' && <CustomReports onReport={(id) => { q.reload(); setPreview(id); }} />}
+      {tab === 'generated' && <Async q={q}>{(data) => <>
         <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', marginBottom: 14 }}>
-          {data.types.map((t: any) => { const I = ICONS[t.key] || FileSpreadsheet; const n = data.rows.filter((r: any) => r.report_type === t.key).length; return (
-            <div key={t.key} className={'tile' + (w ? ' click' : '')} onClick={w ? () => setGen({ report_type: t.key, period_start: addDays(today(), -29), period_end: today(), format: 'xlsx', language: lang }) : undefined} title={w ? L('Generate this report', '生成此报表') : undefined}>
+          {data.types.filter((t: any) => !t.custom).map((t: any) => { const I = ICONS[t.key] || FileSpreadsheet; const n = data.rows.filter((r: any) => r.report_type === t.key).length; const ok = w && t.allowed; return (
+            <div key={t.key} className={'tile' + (ok ? ' click' : '')} style={t.allowed ? undefined : { opacity: 0.55 }} onClick={ok ? () => setGen({ report_type: t.key, period_start: addDays(today(), -29), period_end: today(), format: 'xlsx', language: lang }) : undefined} title={!t.allowed ? L('Needs another permission', '需要其他权限') : w ? L('Generate this report', '生成此报表') : undefined}>
               <div className="row"><I size={20} color="var(--primary-2)" /><b>{lang === 'zh' ? t.zh : t.en}</b></div>
               <div className="dim" style={{ fontSize: 12.5, marginTop: 6 }}>{n} {L('generated', '份已生成')}</div>
             </div>); })}
@@ -55,13 +58,13 @@ export default function Reports() {
           ]} empty={L('No reports generated yet', '尚未生成报表')} />
         </Panel>
         {gen && <ResourceForm title={L('Generate Report', '生成报表')} path="/reports" method="POST" initial={gen} fields={[
-          { name: 'report_type', label: L('Report type', '报表类型'), type: 'select', required: true, options: data.types.map((t: any) => ({ value: t.key, label: lang === 'zh' ? t.zh : t.en })) },
+          { name: 'report_type', label: L('Report type', '报表类型'), type: 'select', required: true, options: data.types.filter((t: any) => t.allowed && !t.custom).map((t: any) => ({ value: t.key, label: lang === 'zh' ? t.zh : t.en })) },
           { name: 'name', label: L('Name (optional)', '名称（可选）') },
           { name: 'period_start', label: L('From', '开始日期'), type: 'date', required: true }, { name: 'period_end', label: L('To', '结束日期'), type: 'date', required: true },
-          { name: 'format', label: L('Format', '格式'), type: 'select', options: [{ value: 'xlsx', label: 'Excel (.xlsx)' }, { value: 'csv', label: L('CSV (first sheet)', 'CSV（首个工作表）') }, { value: 'pdf', label: L('PDF (print layout)', 'PDF（打印版式）') }] },
+          { name: 'format', label: L('Format', '格式'), type: 'select', options: [{ value: 'xlsx', label: 'Excel (.xlsx)' }, { value: 'csv', label: L('CSV (first sheet)', 'CSV（首个工作表）') }, { value: 'pdf', label: L('PDF (print layout)', 'PDF（打印版式）') }, { value: 'json', label: 'JSON' }, { value: 'xml', label: 'XML' }] },
           { name: 'language', label: L('Language', '语言'), type: 'select', required: true, options: LANGS }
         ]} onClose={() => setGen(null)} onSaved={(r) => { q.reload(); if (r && r.id) setPreview(r.id); }} />}
-      </>}</Async>
+      </>}</Async>}
       {preview !== null && <Preview id={preview} onClose={() => setPreview(null)} />}
       {del && <Confirm danger title={L('Delete report', '删除报表')} message={L('Delete ', '删除 ') + del.name + L(' and its file?', ' 及其文件？')} onConfirm={async () => { await api('/reports/' + del.id, { method: 'DELETE' }); q.reload(); }} onClose={() => setDel(null)} />}
     </>

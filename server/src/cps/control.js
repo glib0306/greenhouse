@@ -20,7 +20,7 @@ const REVERSE = { on: 'off', off: 'on', open: 'close', close: 'open' };
 /** Climate-target fields a rule may follow, and the metric each one belongs to. */
 const TRACKABLE = { temp_min: 'temperature', temp_max: 'temperature', hum_min: 'humidity', hum_max: 'humidity', co2_min: 'co2', co2_max: 'co2', light_max: 'light' };
 /** Metrics a rule may use (sensor metrics + derived). */
-const RULE_METRICS = ['temperature', 'humidity', 'co2', 'light', 'soil_moisture', 'dli_lag', 'par'];
+const RULE_METRICS = ['temperature', 'humidity', 'co2', 'light', 'soil_moisture', 'dli_lag', 'par', 'solar_radiation', 'outdoor_radiation', 'wind_speed', 'rain', 'leaf_wetness', 'leaf_temperature', 'air_speed', 'air_pressure', 'pressure_diff'];
 
 const DEFAULTS = { lux_to_ppfd: 0.0185, lights_start: 6, co2_min_lux: 5000, vent_inhibit: 0.25, photoperiod_h: 16 };
 
@@ -51,10 +51,12 @@ function lightPlan(t, dli, now, o) {
 function withDerived(env, t, dli, now, o) {
   o = o || DEFAULTS;
   const out = Object.assign({}, env);
-  if (env.light) out.par = { value: Math.round(env.light.value * o.lux_to_ppfd), unit: 'umol/m2/s', derived: true };
+  // a quantum (PAR) sensor wins over the lux conversion
+  const measuredPar = env.par && !env.par.derived;
+  if (!measuredPar && env.light) out.par = { value: Math.round(env.light.value * o.lux_to_ppfd), unit: 'umol/m2/s', derived: true };
   const lp = lightPlan(t, dli || 0, now, o);
   // A light sensor but no DLI target: no lighting requirement, the grow lights are released.
-  if (env.light) out.dli_lag = lp ? { value: lp.lag, unit: 'mol/m2', derived: true, plan: lp } : { value: -1, unit: 'mol/m2', derived: true, plan: null };
+  if (env.light || measuredPar) out.dli_lag = lp ? { value: lp.lag, unit: 'mol/m2', derived: true, plan: lp } : { value: -1, unit: 'mol/m2', derived: true, plan: null };
   return out;
 }
 

@@ -512,7 +512,7 @@ r.post('/studio/flows/:ghId/dry-run', requirePerm('climate:read'), async functio
   Object.keys(live).forEach(function (k) { if (!live[k].derived) base[k] = { value: live[k].value, unit: live[k].unit, source: live[k].source }; });
   Object.keys(ov).forEach(function (k) { if (k !== 'par' && k !== 'dli_lag') base[k] = { value: ov[k], unit: base[k] ? base[k].unit : null, source: 'what-if', what_if: true }; });
   const dli = engine.state.derived[ctx.ghId] ? engine.state.derived[ctx.ghId].dli || 0 : 0;
-  const env = control.withDerived(base, ctx.target, dli, new Date(), engine.state.ctl);
+  const env = control.withDerived(base, ctx.target, dli, require('../lib/siteClock').at(ctx.ghId), engine.state.ctl);
   ['par', 'dli_lag'].forEach(function (k) { if (ov[k] !== undefined) env[k] = { value: ov[k], unit: env[k] ? env[k].unit : null, source: 'what-if', what_if: true }; else if (env[k]) env[k] = { value: env[k].value, unit: env[k].unit, source: 'derived' }; });
 
   const ordered = c.rules.filter(function (x) { return x.enabled; }).sort(function (a, b) {

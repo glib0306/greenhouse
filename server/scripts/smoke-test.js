@@ -307,7 +307,12 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
   check('yield model active and predicting', yl.status === 200 && yl.body.model && yl.body.model.status === 'active' && !yl.body.model.model && yl.body.rows.length > 0 && yl.body.rows[0].kg_per_m2 > 0 && yl.body.rows[0].low <= yl.body.rows[0].kg_per_m2, yl.body.model);
   check('yield model beats crop-average baseline', yl.body.model && yl.body.model.metrics.test.mae < yl.body.model.metrics.baseline_mae, yl.body.model && yl.body.model.metrics.candidates);
   check('yield prediction explained', yl.body.rows[0] && Array.isArray(yl.body.rows[0].drivers) && yl.body.rows[0].drivers.length > 0, yl.body.rows[0]);
-  const rt = await call('POST', '/ai/yield/train', {});
+  // training runs in worker threads: the API keeps answering meanwhile (SRS 8.1)
+  const rtP = call('POST', '/ai/yield/train', {}); const hz = [];
+  for (let i = 0; i < 5; i++) { const t0 = Date.now(); await call('GET', '/health'); hz.push(Date.now() - t0); }
+  const rt = await rtP;
+  const wk = (await call('GET', '/ai/workers')).body;
+  check('model training in worker threads, API answering meanwhile', wk.threads === true && wk.jobs >= 4 && wk.failed === 0 && Math.max.apply(null, hz) < 1000, { wk: wk, health_ms: hz });
   check('manual retraining (re-study) stores a new version', rt.status < 300 && rt.body.version > yl.body.model.version && ['active', 'rejected'].indexOf(rt.body.status) >= 0 && rt.body.metrics.decision.active_version === yl.body.model.version, rt.body);
   const reg = await call('GET', '/ai/models?kind=yield');
   check('model registry keeps versions', reg.status === 200 && reg.body.rows.length >= 2 && reg.body.rows.filter(function (m) { return m.status === 'active'; }).length === 1, reg.body.rows);
@@ -420,10 +425,20 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
   await call('PUT', '/settings', { 'ai.action_risk_pct': '1' });
   const pa = await call('POST', '/ai/pest-actions', {});
   check('pest risk creates scouting tasks', pa.status === 200 && pa.body.tasks.length > 0, pa.body);
+  check('without authorization the AI only suggests humidity corrections', pa.body.auto_adjust === false && pa.body.corrections.length === 0 && pa.body.suggestions.length > 0, { auto: pa.body.auto_adjust, c: pa.body.corrections, s: pa.body.suggestions });
+  const sgs = (await call('GET', '/ai/pest-actions/suggestions')).body.suggestions || [];
+  check('suggestions listed without creating anything', sgs.length > 0 && sgs.every(function (x) { return x.delta < 0 && !x.applied_until; }), sgs[0]);
+  const apl = sgs[0] ? await call('POST', '/ai/pest-actions/apply', { greenhouse_id: sgs[0].greenhouse_id, pest: sgs[0].pest }) : { status: 0, body: {} };
+  check('a person applies one suggested correction', apl.status === 200 && apl.body.corrections.length === 1 && apl.body.corrections[0].greenhouse === sgs[0].greenhouse, apl.body);
+  check('applied correction shown as applied', ((await call('GET', '/ai/pest-actions/suggestions')).body.suggestions || []).some(function (x) { return x.greenhouse_id === sgs[0].greenhouse_id && x.pest === sgs[0].pest && x.applied_until; }));
+  check('apply needs greenhouse and pest', (await call('POST', '/ai/pest-actions/apply', {})).status === 400);
   check('no duplicate scouting tasks', (await call('POST', '/ai/pest-actions', {})).body.tasks.length === 0);
+  check('AI authorization switch validated', (await call('PUT', '/settings', { 'ai.risk_auto_adjust': 'yes' })).status === 400);
+  await call('PUT', '/settings', { 'ai.risk_auto_adjust': 'true' });
+  check('authorized: corrections applied automatically', (await call('POST', '/ai/pest-actions', {})).body.auto_adjust === true);
   const ct2 = (await call('GET', '/climate-targets?refresh=1')).body.rows.filter(function (x) { return x.corrections.length; });
   check('humidity-driven disease risk lowers the humidity target', ct2.length > 0 && ct2.every(function (x) { return x.adjustments.some(function (a) { return a.field === 'hum_max' && a.delta < 0; }); }), ct2.map(function (x) { return [x.code, x.hum_max, x.adjustments]; }));
-  await call('PUT', '/settings', { 'ai.action_risk_pct': '40' });
+  await call('PUT', '/settings', { 'ai.action_risk_pct': '40', 'ai.risk_auto_adjust': 'false' });
   const octx = await call('GET', '/sales/order-context?customer_id=' + vcust.id + '&due=2030-08-30');
   check('order form context: customer credit and crop supply', octx.status === 200 && octx.body.customer && typeof octx.body.customer.exposure === 'number' && Object.keys(octx.body.crops).length > 0 && Object.keys(octx.body.crops).every(function (k) { return typeof octx.body.crops[k].stock_kg === 'number'; }), octx.body && octx.body.customer);
   const aso = await call('POST', '/sales-orders', { customer_id: vcust.id, order_date: '2030-07-01', delivery_date: '2030-08-30', tax_rate: 9, lines: [{ crop_id: cropNew.body.id, description: 'Basil trays (auto plan)', quantity: 50, unit: 'trays', unit_price: 5 }] });
@@ -499,6 +514,8 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     for (let i = 0; i < 1024; i++) { const x = i % 32, y = Math.floor(i / 32); const spot = (x - 16) * (x - 16) + (y - 16) * (y - 16) < 30; p.data[4 * i] = spot ? 225 : 50; p.data[4 * i + 1] = spot ? 205 : 140; p.data[4 * i + 2] = spot ? 50 : 45; p.data[4 * i + 3] = 255; }
     const up = await call('POST', '/vision/images', { data: 'data:image/png;base64,' + PNG.sync.write(p).toString('base64'), greenhouse_id: 1, notes: 'smoke test' });
     check('upload and analyse a photo', up.status === 201 && up.body.analysis && up.body.analysis.canopy_pct > 50, up.body.analysis_error || (up.body.analysis && Object.assign({}, up.body.analysis, { overlay: '…' })));
+    const inf0 = up.body.id ? (await call('GET', '/vision/images/' + up.body.id + '/inferences')).body.rows || [] : [];
+    check('analysis kept in the photo result history', inf0.length === 1 && inf0[0].task === 'vision' && inf0[0].canopy_pct > 50, inf0);
     if (up.body.id) check('delete photo', (await call('DELETE', '/vision/images/' + up.body.id)).status === 200);
   } else console.log('  (no vision model yet: analysis checks skipped — Crop Vision → Generate synthetic training set, Train model)');
 
@@ -539,7 +556,30 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     const fl = (await call('GET', '/fertigation/live/' + z1.greenhouse_id)).body;
     const L = fl.loop;
     check('dosing loop runs the recipe', L && L.run_id === fr.body.id && L.recipe_id === rec.id, L);
-    check('model-predictive EC setpoint inside the recipe limits', L && L.sp_ec >= Number(rec.ec_min) - 1e-6 && L.sp_ec <= Number(rec.ec_max) + 1e-6, L && { sp_ec: L.sp_ec, ec_min: rec.ec_min, ec_max: rec.ec_max, plan: L.plan && L.plan.method });
+    check('EC setpoint inside the recipe limits', L && L.sp_ec >= Number(rec.ec_min) - 1e-6 && L.sp_ec <= Number(rec.ec_max) + 1e-6, L && { sp_ec: L.sp_ec, ec_min: rec.ec_min, ec_max: rec.ec_max, plan: L.plan && L.plan.method });
+    check('model setpoint off until authorized: loop follows the recipe target', L && L.mode === 'pi' && Number(L.sp_ec) === Number(rec.target_ec), L && { mode: L.mode, sp: L.sp_ec, why: L.plan && L.plan.why });
+    check('dosing safety limits from recipe and settings', L && L.limits && Math.abs(L.limits.ec_cutoff - (Number(rec.ec_max) + 1.5)) < 0.011 && Math.abs(L.limits.ph_low - (Number(rec.target_ph) - 1)) < 0.011 && L.limits.max_stock_l_run === 60 && L.limits.stock_l_m3 > 0, L && L.limits);
+    check('resume refused when dosing is not stopped', (await call('POST', '/fertigation/live/' + z1.greenhouse_id + '/resume', { reason: 'smoke test resume' })).status === 409);
+    check('resume needs a reason', (await call('POST', '/fertigation/live/' + z1.greenhouse_id + '/resume', { reason: 'ok' })).status === 400);
+    check('dosing limits validated', (await call('PUT', '/settings', { 'fert.ph_low_margin': '9' })).status === 400 && (await call('PUT', '/settings', { 'fert.mpc': 'maybe' })).status === 400 && (await call('PUT', '/settings', { 'fert.max_stock_l_run': '' })).status === 400);
+    const ecs = (fl.devices || []).filter(function (d) { return d.subtype === 'ec_supply' && d.protocol === 'simulated'; })[0];
+    if (ecs) {
+      await call('POST', '/simulation/devices/' + ecs.id + '/disconnect');
+      let fs1 = null; for (let i = 0; i < 15 && !(fs1 && fs1.safe_stop); i++) { await sleep(2000); fs1 = (await call('GET', '/fertigation/live/' + z1.greenhouse_id)).body.loop; }
+      check('lost supply EC sensor: safe stop, all dosing off', fs1 && fs1.safe_kind === 'sensor' && fs1.can_resume, fs1 && { s: fs1.safe_stop, k: fs1.safe_kind });
+      check('resume refused while the cause persists', (await call('POST', '/fertigation/live/' + z1.greenhouse_id + '/resume', { reason: 'smoke: too early' })).status === 409);
+      await call('POST', '/simulation/devices/' + ecs.id + '/reconnect');
+      let rs = null; for (let i = 0; i < 10; i++) { await sleep(2000); rs = await call('POST', '/fertigation/live/' + z1.greenhouse_id + '/resume', { reason: 'smoke: sensor reconnected and checked' }); if (rs.status === 200) break; }
+      check('operator resumes dosing after the cause cleared', rs && rs.status === 200 && rs.body.resumes === 1, rs && rs.body);
+      const fs2 = (await call('GET', '/fertigation/live/' + z1.greenhouse_id)).body.loop;
+      check('resume recorded with who and why', fs2 && !fs2.safe_stop && fs2.resumes.length === 1 && fs2.resumes[0].by === 'admin' && /reconnected/.test(fs2.resumes[0].reason), fs2 && fs2.resumes);
+      // IOT-010: the outage is in the stored communication history (failure rows folded per minute, then a recovery)
+      const ch = (await call('GET', '/devices/' + ecs.id + '/comm-history?days=1')).body;
+      const errs = (ch.events || []).filter(function (e) { return e.kind === 'error'; }), recs = (ch.events || []).filter(function (e) { return e.kind === 'recovered'; });
+      check('stored comm history: failure and recovery', errs.length >= 1 && recs.length >= 1 && recs[0].repeats >= errs.reduce(function (s, e) { return s + e.repeats; }, 0) - 1 && ch.totals.fail >= 1 && ch.totals.ok >= 1, ch.totals && { t: ch.totals, e: errs.length, r: recs.length });
+      const hl = (await call('GET', '/cps/comm-health?hours=1')).body;
+      check('comm health ranks the device with failures', (hl.rows || []).some(function (x) { return x.device_id === ecs.id && x.fail >= 1 && x.outages >= 1; }), (hl.rows || []).slice(0, 2));
+    }
     check('second dosed run in the same greenhouse refused', (await call('POST', '/fertigation/runs', { zone_id: z1.id, recipe_id: rec.id, duration_min: 2 })).status >= 400);
     check('stop the dosed run', (await call('POST', '/irrigation/runs/' + fr.body.id + '/stop')).status === 200);
     await sleep(1500);
@@ -719,7 +759,7 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     H.uid = 'smoke-dev-' + Date.now();
     check('pull needs X-Device-Id', (await call('GET', '/sync/pull?since=0')).status === 400);
     check('unregistered device refused', (await scall('GET', '/sync/pull?since=0')).status === 404);
-    const reg = await scall('POST', '/sync/devices', { device_uid: H.uid, name: 'Smoke tablet', platform: 'android', app_version: '0.1' });
+    const reg = await scall('POST', '/sync/devices', { device_uid: H.uid, name: 'Smoke edge PC', platform: 'edge', app_version: '0.1' });
     check('register device', ok(reg) && reg.body.protocol === 1 && reg.body.tables.indexOf('operation_tasks') >= 0, reg.body);
     const snap = await scall('GET', '/sync/snapshot?table=operation_tasks&limit=5');
     check('snapshot first page with a version', snap.status === 200 && snap.body.rows.length > 0 && snap.body.seq >= 0, snap.body && snap.body.rows && snap.body.rows.length);
@@ -830,6 +870,8 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     check('activate validated model', ok(await call('POST', '/diagnosis/models/' + mid + '/activate', {})) && (await call('GET', '/diagnosis/overview')).body.active.id === mid);
     const d1 = await call('POST', '/diagnosis/images/' + ids[0] + '/diagnose');
     check('diagnosis: green photo -> healthy, with alternatives and guidance', d1.status === 200 && d1.body.top[0].code === 'HEALTHY' && d1.body.top.length === 3 && /Do not treat/.test(d1.body.verify_en) && d1.body.test_only === true, d1.body);
+    const dh = (await call('GET', '/vision/images/' + ids[0] + '/inferences')).body.rows || [];
+    check('diagnosis kept in the photo result history', dh.some(function (x) { return x.task === 'diagnosis' && x.top_class === 'HEALTHY' && x.confidence > 0; }), dh);
     const d3 = await call('POST', '/diagnosis/images/' + ids[2] + '/diagnose');
     check('diagnosis: yellow photo -> nitrogen deficiency', d3.status === 200 && d3.body.top[0].code === 'DEF-N', d3.body && d3.body.top);
     const listed = (await call('GET', '/diagnosis/images?state=confirmed')).body.rows.filter(function (x) { return x.id === ids[0]; })[0];
@@ -841,6 +883,185 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     check('retire model', (await call('POST', '/diagnosis/models/' + mid + '/retire')).status === 200 && (await call('GET', '/diagnosis/overview')).body.active === null);
     await call('PUT', '/settings', { 'ai.diagnosis_min_validation': '30' });
     try { fs.rmdirSync(tmp, { recursive: true }); } catch (e) { /* temporary test keys and packages */ }
+  }
+
+  { // SRS v1.0 3.8: maturity, grading and counting use the same signed, site-validated image models
+    console.log('SRS 3.8: maturity and counting models');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const os = require('os'); const fs = require('fs'); const path = require('path');
+    const MP = require('../tools/model-package');
+    const PNG = require('pngjs').PNG;
+    const solid = function (rgb) { const p = new PNG({ width: 48, height: 48 }); for (let i = 0; i < 48 * 48; i++) { const n = (i * 7919) % 17 - 8; p.data[4 * i] = Math.max(0, Math.min(255, rgb[0] + n)); p.data[4 * i + 1] = Math.max(0, Math.min(255, rgb[1] + n)); p.data[4 * i + 2] = Math.max(0, Math.min(255, rgb[2] + n)); p.data[4 * i + 3] = 255; } return 'data:image/png;base64,' + PNG.sync.write(p).toString('base64'); };
+    const tl = (await call('GET', '/image-models/tasks')).body.rows;
+    check('image tasks: diagnosis, maturity, grade and three counts', ['diagnosis', 'maturity', 'grade', 'fruit_count', 'flower_count', 'plant_count'].every(function (t) { return tl.some(function (x) { return x.task === t; }); }), tl);
+    check('unknown image task refused', (await call('GET', '/image-models/nope/overview')).status === 400);
+    const fruit = [[51, 153, 51, 'UNRIPE', 4], [230, 153, 25, 'TURNING', 18], [217, 38, 25, 'RIPE', 17], [60, 160, 45, 'UNRIPE', 5], [225, 150, 30, 'TURNING', 18], [210, 45, 30, 'RIPE', 16]];
+    const ids = [];
+    for (const c of fruit) { const r = await call('POST', '/vision/images', { data: solid(c), greenhouse_id: gh[0].id, analyse: false, notes: 'task smoke ' + c[3] }); ids.push(r.body.id); }
+    check('maturity refused while no model is active', (await call('POST', '/image-models/maturity/images/' + ids[0] + '/run')).status === 409);
+    check('unknown maturity stage refused', (await call('PUT', '/image-models/maturity/images/' + ids[0] + '/confirm', { value: 'MOULDY' })).status === 400);
+    check('negative count refused', (await call('PUT', '/image-models/fruit_count/images/' + ids[0] + '/confirm', { value: -3 })).status === 400);
+    check('fractional count refused', (await call('PUT', '/image-models/fruit_count/images/' + ids[0] + '/confirm', { value: 2.5 })).status === 400);
+    for (let i = 0; i < ids.length; i++) {
+      await call('PUT', '/image-models/maturity/images/' + ids[i] + '/confirm', { value: fruit[i][3] });
+      await call('PUT', '/image-models/fruit_count/images/' + ids[i] + '/confirm', { value: fruit[i][4] });
+    }
+    const mo = (await call('GET', '/image-models/maturity/overview')).body;
+    check('maturity stages confirmed per label', mo.type === 'class' && mo.labels.some(function (l) { return l.code === 'BREAKER'; }) && mo.dataset.rows.some(function (r) { return r.code === 'RIPE' && Number(r.n) >= 2; }), mo.dataset);
+    const co = (await call('GET', '/image-models/fruit_count/overview')).body;
+    check('confirmed fruit counts summarised', co.type === 'count' && co.dataset.confirmed >= 6 && co.dataset.max >= 18, co.dataset);
+    check('confirmed counts do not touch the diagnosis label', (await call('GET', '/image-models/diagnosis/images?state=to_confirm')).body.rows.some(function (x) { return x.id === ids[0]; }));
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ghn-tk-'));
+    const keys = MP.keygen('smoke-tasks', tmp);
+    check('publisher key trusted', ok(await call('POST', '/diagnosis/publishers', { name: 'Smoke task publisher', public_key_pem: keys.public_pem })));
+    const pk = function (task) { const t = MP.testTaskModel(task); const f = path.join(tmp, task + '.ghnmodel'); fs.writeFileSync(f, JSON.stringify(MP.pack(t.onnx, t.card, fs.readFileSync(keys.private, 'utf8')))); return f; };
+    const im1 = await call('POST', '/diagnosis/models/import', { path: pk('maturity') });
+    const im2 = await call('POST', '/diagnosis/models/import', { path: pk('fruit_count') });
+    check('signed maturity and counting packages imported', ok(im1) && ok(im2) && im1.body.signature === 'verified' && im2.body.signature === 'verified', [im1.body, im2.body]);
+    check('counting model listed under its own task', (await call('GET', '/image-models/fruit_count/overview')).body.models.some(function (m) { return m.id === im2.body.id; }) && !(await call('GET', '/image-models/maturity/overview')).body.models.some(function (m) { return m.id === im2.body.id; }));
+    check('counting model refused activation without validation', (await call('POST', '/diagnosis/models/' + im2.body.id + '/activate', {})).status === 409);
+    await call('PUT', '/settings', { 'ai.diagnosis_min_validation': '6' });
+    const v1 = (await call('POST', '/diagnosis/models/' + im1.body.id + '/validate')).body;
+    check('maturity validated on confirmed photos', v1.n >= 6 && v1.accuracy === 1 && v1.passed === true, v1);
+    const v2 = (await call('POST', '/diagnosis/models/' + im2.body.id + '/validate')).body;
+    check('count validated: mean error, percentage error and bias', v2.n >= 6 && v2.mae < 1.5 && v2.mape <= 0.2 && typeof v2.bias === 'number' && v2.passed === true, v2);
+    await call('PUT', '/settings', { 'ai.count_max_mape': '0.01' });
+    const v3 = (await call('POST', '/diagnosis/models/' + im2.body.id + '/validate')).body;
+    check('count fails validation when the error limit is stricter', v3.passed === false, v3);
+    await call('PUT', '/settings', { 'ai.count_max_mape': '0.2' });
+    await call('POST', '/diagnosis/models/' + im2.body.id + '/validate');
+    check('activate both models', ok(await call('POST', '/diagnosis/models/' + im1.body.id + '/activate', {})) && ok(await call('POST', '/diagnosis/models/' + im2.body.id + '/activate', {})));
+    const r1 = (await call('POST', '/image-models/maturity/images/' + ids[2] + '/run')).body;
+    check('red fruit -> ripe, ready to harvest', r1.top && r1.top[0].code === 'RIPE' && r1.harvest_ready === true && r1.test_only === true, r1);
+    const r2 = (await call('POST', '/image-models/maturity/images/' + ids[0] + '/run')).body;
+    check('green fruit -> unripe, not ready', r2.top && r2.top[0].code === 'UNRIPE' && r2.harvest_ready === false, r2 && r2.top);
+    const r3 = (await call('POST', '/image-models/fruit_count/images/' + ids[1] + '/run')).body;
+    check('fruit count with its validated error', typeof r3.count === 'number' && Math.abs(r3.count - 18) < 1.5 && r3.mae === v2.mae, r3);
+    const row = (await call('GET', '/image-models/fruit_count/images?state=confirmed')).body.rows.filter(function (x) { return x.id === ids[1]; })[0];
+    check('count stored on the photo next to the confirmed count', row && row.truth === 18 && row.result && row.result.count === r3.count, row);
+    const ex = await call('POST', '/image-models/fruit_count/export');
+    check('counting training set exported (counts.csv)', ok(ex) && ex.body.images >= 6 && fs.readdirSync(ex.body.dir).some(function (f) { return /\.csv$/.test(f); }), ex.body);
+    check('viewer cannot confirm counts', (await call('PUT', '/image-models/fruit_count/images/' + ids[0] + '/confirm', { value: 3 }, (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token)).status === 403);
+    await call('POST', '/diagnosis/models/' + im1.body.id + '/retire'); await call('POST', '/diagnosis/models/' + im2.body.id + '/retire');
+    await call('PUT', '/settings', { 'ai.diagnosis_min_validation': '30' });
+    try { fs.rmdirSync(tmp, { recursive: true }); } catch (e) { /* temporary test keys and packages */ }
+  }
+
+  { // SRS 3.20 / 8.4: server-to-server replication (this server is both site and head office, over its own HTTPS port)
+    console.log('Replication between servers');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const ti = (await call('GET', '/tls/info')).body;
+    const raw = function (p, body, headers) {
+      return new Promise(function (resolve) {
+        const d = Buffer.from(JSON.stringify(body || {}));
+        const rq = http.request(Object.assign({}, BASE, { method: 'POST', path: '/api' + p, headers: Object.assign({ 'Content-Type': 'application/json', 'Content-Length': d.length }, headers || {}) }), function (res) { let s = ''; res.on('data', function (c) { s += c; }); res.on('end', function () { let j = null; try { j = JSON.parse(s); } catch (e) { j = s; } resolve({ status: res.statusCode, body: j }); }); });
+        rq.on('error', function (e) { resolve({ status: 0, body: e.message }); }); rq.write(d); rq.end();
+      });
+    };
+    await call('DELETE', '/replication/upstream');
+    for (const l of (await call('GET', '/replication/links')).body.rows) if (/^SMOKE-/.test(l.site_code)) await call('DELETE', '/replication/links/' + l.id);
+    const l0 = (await call('GET', '/replication/links')).body;
+    check('head office shows its CA fingerprint and the replicated tables', /^([0-9A-F]{2}:){31}[0-9A-F]{2}$/.test(l0.ca_fingerprint || '') && l0.tables.indexOf('sales_orders') >= 0 && l0.tables.indexOf('users') < 0 && l0.tables.indexOf('sensor_readings') < 0, l0.ca_fingerprint);
+    const vt = (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token;
+    check('viewer cannot add a site', (await call('POST', '/replication/links', { site_code: 'SMOKE-X', name: 'x' }, vt)).status === 403);
+    const lk = await call('POST', '/replication/links', { site_code: 'SMOKE-1', name: 'Smoke site' });
+    check('site added, token shown once', ok(lk) && typeof lk.body.token === 'string' && lk.body.token.length >= 30, lk.body);
+    check('duplicate site code refused', (await call('POST', '/replication/links', { site_code: 'SMOKE-1', name: 'again' })).status === 400);
+    check('site endpoints refuse a missing token', (await raw('/replication/hello', { protocol: 1 })).status === 401);
+    check('site endpoints refuse a wrong token', (await raw('/replication/hello', { protocol: 1 }, { 'X-Site-Code': 'SMOKE-1', Authorization: 'Replica wrong-token-wrong-token-wrong' })).status === 401);
+    const auth = { 'X-Site-Code': 'SMOKE-1', Authorization: 'Replica ' + lk.body.token };
+    check('site hello with its token', (await raw('/replication/hello', { protocol: 1 }, auth)).body.site_code === 'SMOKE-1');
+    check('table outside the list refused', (await raw('/replication/ingest', { protocol: 1, mode: 'full', start: true, generation: 1, table: 'users', rows: [{ id: 1 }], upto: 1 }, auth)).status === 400);
+    const url = 'https://127.0.0.1:' + ti.https_port;
+    check('plain http:// head office refused', (await call('PUT', '/replication/upstream', { url: 'http://127.0.0.1:' + ti.http_port, fingerprint: l0.ca_fingerprint, site_code: 'SMOKE-1', token: lk.body.token })).status === 400);
+    const wf = await call('PUT', '/replication/upstream', { url: url, fingerprint: 'AB'.repeat(32), site_code: 'SMOKE-1', token: lk.body.token });
+    check('wrong CA fingerprint refused before anything is sent', wf.status === 400 && wf.body.error === 'fingerprint_mismatch', wf.body);
+    check('wrong token refused when connecting', (await call('PUT', '/replication/upstream', { url: url, fingerprint: l0.ca_fingerprint, site_code: 'SMOKE-1', token: 'x'.repeat(32) })).status === 400);
+    const cn = await call('PUT', '/replication/upstream', { url: url, fingerprint: l0.ca_fingerprint, site_code: 'SMOKE-1', token: lk.body.token, interval_min: 60 });
+    check('site connected (CA pinned, token checked)', ok(cn) && cn.body.configured && cn.body.link_name === 'Smoke site' && cn.body.cursor === null, cn.body);
+    check('token never shown again by the site', JSON.stringify((await call('GET', '/replication/upstream')).body).indexOf(lk.body.token) < 0);
+    const r1 = await call('POST', '/replication/upstream/run', {});
+    const step = function (r, m) { return ((r.body && r.body.steps) || []).filter(function (x) { return x.mode === m; })[0] || {}; };
+    check('first run sends a full copy', ok(r1) && step(r1, 'full').reason === 'first copy' && r1.body.rows > 100, r1.body);
+    const sm = (await call('GET', '/replication/summary')).body;
+    const mine = sm.rows.filter(function (r) { return r.local; })[0].figures, theirs = sm.rows.filter(function (r) { return r.site_code === 'SMOKE-1'; })[0].figures;
+    check('head-office figures from the copy equal the site\'s own', ['greenhouses', 'harvest_kg_30d', 'sales_30d', 'receivables', 'open_ncrs'].every(function (k) { return mine[k] === theirs[k]; }), { mine: mine, theirs: theirs });
+    const c = await call('POST', '/customers', { code: 'CUS-R' + Date.now() % 100000, name: 'Replication Customer', customer_type: 'wholesale', credit_limit: 0, payment_terms_days: 14 });
+    const r2 = await call('POST', '/replication/upstream/run', {});
+    const seen = async function () { const x = (await call('GET', '/replication/links/' + lk.body.id + '/rows?table=customers&after_id=' + (c.body.id - 1) + '&limit=1')).body.rows[0]; return x && x.id === c.body.id ? x : null; };
+    check('new record sent as a change', ok(r2) && !step(r2, 'full').mode && step(r2, 'changes').rows >= 1 && (await seen()) && (await seen()).name === 'Replication Customer', r2.body.steps);
+    await call('PUT', '/customers/' + c.body.id, { name: 'Replication Customer (renamed)' });
+    await call('POST', '/replication/upstream/run', {});
+    check('changed record updated at the head office', ((await seen()) || {}).name === 'Replication Customer (renamed)');
+    const del = await call('DELETE', '/customers/' + c.body.id);
+    await call('POST', '/replication/upstream/run', {});
+    check('deleted record removed from the copy', ok(del) && !(await seen()));
+    // two way: the head office changes the site's master records; the site applies field by field and wins a conflict
+    const lid = lk.body.id;
+    const c2 = (await call('POST', '/customers', { code: 'CUS-D' + Date.now() % 100000, name: 'Downstream Customer', customer_type: 'wholesale', credit_limit: 0, payment_terms_days: 14 })).body;
+    await call('POST', '/replication/upstream/run', {});
+    const site = async function () { return (await call('GET', '/customers/' + c2.id)).body; };
+    const edit = function (body, tok) { return call('POST', '/replication/links/' + lid + '/edits', body, tok); };
+    const edits = async function () { return (await call('GET', '/replication/edits?link_id=' + lid)).body.rows; };
+    const e1 = await edit({ table: 'customers', op: 'update', row_id: c2.id, set: { name: 'Renamed at head office', payment_terms_days: 30 } });
+    check('head office queues a change to a site record (only changed fields, with the values it saw)', ok(e1) && e1.body.status === 'pending' && e1.body.base.name === 'Downstream Customer' && Object.keys(e1.body.set).length === 2, e1.body);
+    check('second change to the same record refused while the first waits', (await edit({ table: 'customers', op: 'update', row_id: c2.id, set: { name: 'x' } })).status === 409);
+    check('site-owned tables cannot be changed from the head office', (await edit({ table: 'invoices', op: 'update', row_id: 1, set: { total: 1 } })).status === 400);
+    check('keys, stock and hidden columns cannot be changed', (await edit({ table: 'customers', op: 'update', row_id: c2.id, set: { id: 5 } })).status === 400 && (await edit({ table: 'materials', op: 'update', row_id: 1, set: { current_stock: 1 } })).status === 400 && (await edit({ table: 'employees', op: 'update', row_id: 1, set: { phone: '1' } })).status === 400);
+    check('viewer cannot queue changes', (await edit({ table: 'customers', op: 'update', row_id: c2.id, set: { name: 'v' } }, vt)).status === 403);
+    const d1 = await call('POST', '/replication/upstream/run', {});
+    const rcv = d1.body.steps && d1.body.steps.filter(function (x) { return x.mode === 'received'; })[0];
+    const s1 = await site();
+    check('site applies the change on its next run', ok(d1) && rcv && rcv.applied === 1 && s1.name === 'Renamed at head office' && Number(s1.payment_terms_days) === 30, { steps: d1.body.steps, s1: s1 });
+    check('head office sees "applied" and its copy already holds the result', (await edits())[0].status === 'applied' && (await call('GET', '/replication/links/' + lid + '/rows?table=customers&after_id=' + (c2.id - 1) + '&limit=1')).body.rows[0].name === 'Renamed at head office');
+    await edit({ table: 'customers', op: 'update', row_id: c2.id, set: { name: 'Head office again' } });
+    await call('PUT', '/customers/' + c2.id, { name: 'Changed at the site' });
+    await call('POST', '/replication/upstream/run', {});
+    const x2 = (await edits())[0];
+    check('conflict: the site keeps its own value and reports both', x2.status === 'conflict' && x2.result.conflicts[0].field === 'name' && x2.result.conflicts[0].site === 'Changed at the site' && (await site()).name === 'Changed at the site', x2);
+    await edit({ table: 'customers', op: 'update', row_id: c2.id, set: { payment_terms_days: 45 } });
+    await call('PUT', '/customers/' + c2.id, { name: 'Changed at the site again' });
+    await call('POST', '/replication/upstream/run', {});
+    const s3 = await site();
+    check('different fields merge: site name and head-office terms both kept', (await edits())[0].status === 'applied' && s3.name === 'Changed at the site again' && Number(s3.payment_terms_days) === 45, s3);
+    const ins = await edit({ table: 'customers', op: 'insert', set: { code: 'CUS-H' + Date.now() % 100000, name: 'Created at head office', customer_type: 'retail' } });
+    await call('POST', '/replication/upstream/run', {});
+    const x4 = (await edits())[0];
+    check('head office creates a record at the site; the site gives it its own id', ok(ins) && x4.status === 'applied' && x4.result_row_id > 0 && (await call('GET', '/customers/' + x4.result_row_id)).body.name === 'Created at head office', x4);
+    await edit({ table: 'customers', op: 'delete', row_id: x4.result_row_id });
+    await call('POST', '/replication/upstream/run', {});
+    check('head office deletes a record it may change', (await edits())[0].status === 'applied' && (await call('GET', '/customers/' + x4.result_row_id)).status === 404);
+    const e5 = await edit({ table: 'customers', op: 'update', row_id: c2.id, set: { contact: 'Delivered twice' } });
+    const p5 = await raw('/replication/pull', { protocol: 1 }, auth);
+    check('site fetches queued changes with its token only', p5.status === 200 && p5.body.ops.length === 1 && p5.body.ops[0].uid === e5.body.uid && (await raw('/replication/pull', { protocol: 1 })).status === 401);
+    await call('POST', '/replication/upstream/run', {});
+    const again = await raw('/replication/ack', { protocol: 1, results: [{ uid: e5.body.uid, status: 'error', message: 'late' }] }, auth);
+    check('a change fetched but not answered is delivered again and applied once; a late answer does not overwrite', (await edits())[0].status === 'applied' && (await site()).contact === 'Delivered twice' && again.body.recorded === 0);
+    await call('POST', '/replication/upstream/accept', { accept: false });
+    await edit({ table: 'customers', op: 'update', row_id: c2.id, set: { contact: 'Not wanted' } });
+    await call('POST', '/replication/upstream/run', {});
+    check('a site that does not accept changes refuses them', (await edits())[0].status === 'refused' && (await site()).contact === 'Delivered twice' && (await call('GET', '/replication/upstream')).body.accept_down === false);
+    await call('POST', '/replication/upstream/accept', { accept: true });
+    const e7 = await edit({ table: 'customers', op: 'update', row_id: c2.id, set: { contact: 'Cancelled' } });
+    check('pending change can be cancelled and is never applied', ok(await call('POST', '/replication/edits/' + e7.body.id + '/cancel')) && (await call('POST', '/replication/upstream/run', {})).status === 200 && (await site()).contact === 'Delivered twice');
+    const rl = (await call('GET', '/replication/upstream/received')).body.rows;
+    check('site lists the changes it received and their outcome', rl.length >= 7 && ['applied', 'conflict', 'refused'].every(function (st) { return rl.some(function (x) { return x.status === st; }); }), rl.map(function (x) { return x.status; }));
+    await call('DELETE', '/customers/' + c2.id);
+    const stale = await raw('/replication/ingest', { protocol: 1, mode: 'changes', generation: 999, since: 0, upto: 1, changes: [] }, auth);
+    check('head office asks for a full copy when the site\'s copy does not match', stale.status === 409 && stale.body.error === 'resync', stale.body);
+    check('revoke site', ok(await call('POST', '/replication/links/' + lk.body.id + '/status', { status: 'revoked' })));
+    const rv = await call('POST', '/replication/upstream/run', {});
+    check('revoked site can no longer send; error shown on the site', rv.status === 502 && /revoked/.test(rv.body.message) && /revoked/.test((await call('GET', '/replication/upstream')).body.last_error), rv.body);
+    await call('POST', '/replication/links/' + lk.body.id + '/status', { status: 'active' });
+    const rf = await call('POST', '/replication/upstream/run', { full: true });
+    check('full copy on request after re-activation', ok(rf) && step(rf, 'full').reason === 'requested', rf.body);
+    const nt = await call('POST', '/replication/links/' + lk.body.id + '/token');
+    check('new token replaces the old one', ok(nt) && (await raw('/replication/hello', { protocol: 1 }, auth)).status === 401 && (await raw('/replication/hello', { protocol: 1 }, { 'X-Site-Code': 'SMOKE-1', Authorization: 'Replica ' + nt.body.token })).status === 200);
+    check('viewer cannot run replication', (await call('POST', '/replication/upstream/run', {}, vt)).status === 403);
+    check('disconnect site', ok(await call('DELETE', '/replication/upstream')) && (await call('GET', '/replication/upstream')).body.configured === false);
+    const rm = await call('DELETE', '/replication/links/' + lk.body.id);
+    check('remove site and its copy', ok(rm) && rm.body.rows_removed > 100, rm.body);
   }
 
   { // SRS v1.0 step 5: signed offline software updates
@@ -889,6 +1110,1064 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     try { fs.rmdirSync(tmp, { recursive: true }); } catch (e) { /* temporary keys and files */ }
   }
 
+  // ---- multiple currencies (SRS 8.4)
+  const fxCurs = (await call('GET', '/finance/currencies')).body;
+  check('currencies: list with base currency', fxCurs && /^[A-Z]{3}$/.test(fxCurs.base) && fxCurs.currencies.some(function (c) { return c.is_base && c.is_active; }), fxCurs && fxCurs.base);
+  const BASEC = fxCurs.base;
+  const fxCur = BASEC === 'USD' ? 'EUR' : 'USD';
+  check('me: base currency', (await call('GET', '/auth/me')).body.base_currency === BASEC);
+  check('base currency rate refused', (await call('POST', '/finance/rates', { currency: BASEC, rate_date: '2026-01-01', rate: 2 })).status === 400);
+  await call('PUT', '/finance/currencies/' + fxCur, { is_active: false }); // a rerun starts from an inactive currency
+  const fxCust = await call('POST', '/customers', { code: 'CUS-FX' + Date.now() % 100000, name: 'FX Test Customer', customer_type: 'export', credit_limit: 100000, payment_terms_days: 30, currency: fxCur });
+  check('customer with inactive currency refused', fxCust.status === 400, fxCust.body);
+  check('activate currency', (await call('PUT', '/finance/currencies/' + fxCur, { is_active: true })).body.is_active === true);
+  const fxCust2 = await call('POST', '/customers', { code: 'CUS-FX' + (Date.now() + 7) % 100000, name: 'FX Test Customer', customer_type: 'export', credit_limit: 100000, payment_terms_days: 30, currency: fxCur });
+  check('customer with default currency', fxCust2.status === 201, fxCust2.body);
+  const fxToday = (await call('GET', '/health')).body.time.slice(0, 10);
+  const fxDay = function (n) { const d = new Date(fxToday + 'T00:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); };
+  const soNoRate = await call('POST', '/sales-orders', { customer_id: fxCust2.body.id, order_date: fxDay(-20), tax_rate: 0, lines: [{ description: 'Export seedlings', quantity: 100, unit: 'pcs', unit_price: 10 }] });
+  check('foreign order without a rate refused (409 no_rate)', soNoRate.status === 409 && soNoRate.body.error === 'no_rate', soNoRate.body);
+  check('enter rate', (await call('POST', '/finance/rates', { currency: fxCur, rate_date: fxDay(-30), rate: 7, source: 'smoke' })).status === 201);
+  const fxRr = await call('POST', '/finance/rates', { currency: fxCur, rate_date: fxDay(-30), rate: 7.0 });
+  check('same-day rate replaces', fxRr.body.replaced === true, fxRr.body);
+  check('second rate', (await call('POST', '/finance/rates', { currency: fxCur, rate_date: fxDay(-5), rate: 7.2 })).status === 201);
+  check('rate lookup picks latest on or before date', Number((await call('GET', '/finance/rate?currency=' + fxCur + '&date=' + fxDay(-10))).body.rate) === 7, null);
+  check('base currency locked once rates exist', (await call('GET', '/finance/base-currency')).body.can_change === false);
+  const fxSo = await call('POST', '/sales-orders', { customer_id: fxCust2.body.id, order_date: fxDay(-20), tax_rate: 0, lines: [{ description: 'Export seedlings', quantity: 100, unit: 'pcs', unit_price: 10 }] });
+  check('foreign order takes customer currency and rate', fxSo.status === 201, fxSo.body);
+  const fxSoRow = (await call('GET', '/sales-orders/' + fxSo.body.id)).body;
+  check('order stores currency + rate of order date', fxSoRow.currency === fxCur && Number(fxSoRow.fx_rate) === 7, { c: fxSoRow.currency, r: fxSoRow.fx_rate });
+  check('confirm foreign order (credit checked in base)', (await call('POST', '/sales-orders/' + fxSo.body.id + '/confirm', {})).body.status === 'confirmed');
+  check('deliver foreign order', (await call('POST', '/sales-orders/' + fxSo.body.id + '/deliver')).body.status === 'delivered');
+  const fxInv = await call('POST', '/sales-orders/' + fxSo.body.id + '/invoice');
+  check('invoice foreign order', fxInv.status === 201, fxInv.body);
+  const fxPay = await call('POST', '/invoices/' + fxInv.body.id + '/payments', { amount: 1000, pay_date: fxToday, fx_rate: 7.1, method: 'bank' });
+  check('payment at bank rate: exchange difference', fxPay.status === 201 && fxPay.body.currency === fxCur && fxPay.body.base_amount === 7100 && fxPay.body.fx_difference === -100, fxPay.body);
+  await call('POST', '/gl/post-operations', {});
+  const fxPj = (await call('GET', '/gl/journals?source_type=payment&from=' + fxDay(-40) + '&to=' + fxDay(1) + '&search=' + fxPay.body.pay_no)).body.rows;
+  const fxPjd = fxPj.length ? (await call('GET', '/gl/journals/' + fxPj[0].id)).body : { lines: [] };
+  const fxLine = function (code) { return fxPjd.lines.filter(function (l) { return l.code === code; })[0] || {}; };
+  const fxDr = fxPjd.lines.reduce(function (s, l) { return s + Number(l.debit); }, 0), fxCr = fxPjd.lines.reduce(function (s, l) { return s + Number(l.credit); }, 0);
+  check('payment journal: bank 7100, receivable 7200, loss 100 to 4950, balanced',
+    Number(fxLine('1000').debit) === 7100 && Number(fxLine('1100').credit) === 7200 && Number(fxLine('4950').debit) === 100 && Math.abs(fxDr - fxCr) < 0.005, fxPjd.lines);
+  const fxIj = (await call('GET', '/gl/journals?source_type=invoice&from=' + fxDay(-40) + '&to=' + fxDay(1) + '&search=' + fxInv.body.inv_no)).body.rows;
+  const fxIjd = fxIj.length ? (await call('GET', '/gl/journals/' + fxIj[0].id)).body : { lines: [] };
+  check('invoice journal at invoice-date rate (1000 x 7.2)', fxIjd.lines.some(function (l) { return l.code === '1100' && Number(l.debit) === 7200; }), fxIjd.lines);
+  const fxSum = (await call('GET', '/finance/summary?from=' + fxDay(-40) + '&to=' + fxToday)).body;
+  check('P&L has exchange difference line (-100)', fxSum.pl && fxSum.pl.fx_difference <= -100, fxSum.pl && fxSum.pl.fx_difference);
+  // purchase in foreign currency: stock valued in base
+  const fxSup = await call('POST', '/suppliers', { code: 'SUP-FX' + Date.now() % 100000, name: 'FX Supplier', supplier_type: 'materials', currency: fxCur });
+  check('supplier with default currency', fxSup.status === 201, fxSup.body);
+  const fxPo = await call('POST', '/purchase-orders', { supplier_id: fxSup.body.id, order_date: fxDay(-3), tax_rate: 0, lines: [{ material_id: 1, quantity: 10, unit_price: 2 }] });
+  check('foreign purchase order', fxPo.status === 201, fxPo.body);
+  await call('POST', '/purchase-orders/' + fxPo.body.id + '/send');
+  const fxPl = (await call('GET', '/purchase-orders/' + fxPo.body.id + '/lines')).body.rows;
+  const fxM0 = (await call('GET', '/materials/1')).body; const fxS0 = Number(fxM0.current_stock), fxC0 = Number(fxM0.unit_cost);
+  await call('POST', '/purchase-orders/' + fxPo.body.id + '/receive', { lines: [{ line_id: fxPl[0].id, quantity: 10 }] });
+  const fxAvg = fxS0 > 0 ? Math.round((fxS0 * fxC0 + 10 * 14.4) / (fxS0 + 10) * 10000) / 10000 : 14.4;
+  check('goods receipt values stock in base (2 x 7.2) at the moving weighted average', Math.abs(Number((await call('GET', '/materials/1')).body.unit_cost) - fxAvg) < 0.0002, [(await call('GET', '/materials/1')).body.unit_cost, fxAvg, fxS0, fxC0]);
+  const fxGr = ((await call('GET', '/goods-receipts?purchase_order_id=' + fxPo.body.id)).body.rows || []);
+  check('goods receipt keeps the receipt price in base', fxGr.length === 0 || Math.abs(Number(fxGr[0].unit_cost) - 14.4) < 0.0001, fxGr[0]);
+  const fxExp = await call('POST', '/expenses', { exp_date: fxDay(-1), category: 'transport', description: 'FX freight', amount: 50, currency: fxCur });
+  check('foreign expense takes rate of its date', fxExp.status === 201, fxExp.body);
+  check('base currency change refused now', (await call('PUT', '/finance/base-currency', { code: fxCur })).status === 409);
+
+  // ---- budgets, cash flow, greenhouse profitability, purchase requisitions (SRS 3.15, 3.16)
+  {
+    const yr = Number(fxToday.slice(0, 4));
+    const gla = (await call('GET', '/gl-accounts?pageSize=200')).body.rows;
+    const acc = function (code) { return gla.filter(function (a) { return a.code === code; })[0]; };
+    const twelve = function (v) { return [v, v, v, v, v, v, v, v, v, v, v, v]; };
+    const bud = await call('POST', '/finance/budgets', { code: 'BUD-T' + Date.now() % 100000, name: 'Smoke budget', fiscal_year: yr });
+    check('create budget', bud.status === 201 && bud.body.id, bud.body);
+    check('budget refuses balance-sheet accounts', (await call('PUT', '/finance/budgets/' + bud.body.id + '/lines', { lines: [{ account_id: acc('1000').id, months: twelve(1) }] })).status === 400);
+    const ghs0 = (await call('GET', '/greenhouses?pageSize=100')).body.rows;
+    check('budget refuses farm and greenhouse lines for one account', (await call('PUT', '/finance/budgets/' + bud.body.id + '/lines', { lines: [{ account_id: acc('4000').id, months: twelve(1) }, { account_id: acc('4000').id, greenhouse_id: ghs0[0].id, months: twelve(1) }] })).status === 400);
+    const expAcct = gla.filter(function (a) { return a.acct_type === 'expense' && a.code !== '6000'; })[0];
+    const bl = await call('PUT', '/finance/budgets/' + bud.body.id + '/lines', { lines: [{ account_id: acc('4000').id, months: twelve(10000) }, { account_id: acc('6000').id, months: twelve(3000) }, { account_id: expAcct.id, greenhouse_id: ghs0[0].id, months: twelve(1) }] });
+    check('budget grid saved (3 lines x 12 months)', bl.status === 200 && bl.body.lines === 3, bl.body);
+    const bget = (await call('GET', '/finance/budgets/' + bud.body.id)).body;
+    check('budget lines read back with yearly totals', bget.lines.length === 3 && bget.lines.filter(function (l) { return l.code === '4000'; })[0].total === 120000, bget.lines);
+    check('approve budget', (await call('POST', '/finance/budgets/' + bud.body.id + '/approve')).body.status === 'approved');
+    check('approved budget is locked', (await call('PUT', '/finance/budgets/' + bud.body.id + '/lines', { lines: [] })).status === 409);
+    const cmp = (await call('GET', '/finance/budgets/' + bud.body.id + '/compare?through=12')).body;
+    const rv = cmp.rows.filter(function (x) { return x.code === '4000'; })[0];
+    check('budget vs ledger: revenue actuals from posted journals', rv && rv.budget_ytd === 120000 && rv.actual_ytd > 0 && rv.variance === Math.round((rv.actual_ytd - 120000) * 100) / 100, rv);
+    check('budget vs ledger: totals and net', cmp.totals.revenue.budget === 120000 && cmp.net.budget === Math.round((120000 - cmp.totals.expense.budget) * 100) / 100 && cmp.monthly.length === 12, { t: cmp.totals, n: cmp.net });
+    check('budget vs ledger: unbudgeted accounts listed', cmp.rows.some(function (x) { return x.not_budgeted; }), null);
+    const bud2 = await call('POST', '/finance/budgets', { code: 'BUD-F' + Date.now() % 100000, name: 'From actuals', fiscal_year: yr + 1 });
+    const fill = await call('POST', '/finance/budgets/' + bud2.body.id + '/fill', { year: yr, uplift_pct: 5 });
+    check('draft budget filled from last year +5%', fill.status === 200 && fill.body.cells > 0, fill.body);
+    check('delete draft budget', (await call('DELETE', '/finance/budgets/' + bud2.body.id)).status === 200);
+    check('approved budget cannot be deleted', (await call('DELETE', '/finance/budgets/' + bud.body.id)).status === 409);
+
+    const cf = (await call('GET', '/finance/cash-flow?from=' + yr + '-01-01&to=' + fxToday)).body;
+    check('cash flow: receipts, payments, expenses, wages by month', cf.totals && cf.totals.receipts > 0 && cf.monthly.length === Number(fxToday.slice(5, 7)) && Math.abs(cf.totals.net - (cf.totals.receipts - cf.totals.suppliers - cf.totals.expenses - cf.totals.wages)) < 0.02, cf.totals);
+    check('cash flow: cumulative ends at net', Math.abs(cf.monthly[cf.monthly.length - 1].cumulative - cf.totals.net) < 0.02 && typeof cf.ledger_bank.closing === 'number', cf.ledger_bank);
+    check('cash flow: bad period refused', (await call('GET', '/finance/cash-flow?from=2026-05-01&to=2026-01-01')).status === 400);
+
+    const gp = (await call('GET', '/finance/greenhouse-profit?from=' + yr + '-01-01&to=' + fxToday)).body;
+    check('greenhouse profitability: one row per greenhouse', gp.rows && gp.rows.length === ghs0.length, gp.rows && gp.rows.length);
+    const gsum = gp.rows.reduce(function (s, g) { return s + g.profit; }, 0);
+    check('greenhouse profitability: profit = revenue - direct - overhead share', gp.rows.every(function (g) { return Math.abs(g.profit - (g.revenue - g.direct - g.overhead)) < 0.02; }) && Math.abs(gsum - gp.total.profit) < 0.1, gp.total);
+    check('greenhouse profitability: overhead fully shared', Math.abs(gp.total.overhead - gp.unallocated.overhead) < 0.1 || gp.unallocated.area_m2 === 0, gp.unallocated);
+
+    const opTok = (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token;
+    check('viewer cannot raise requisitions', (await call('POST', '/purchase-requisitions', { lines: [{ material_id: 1, quantity: 1 }] }, opTok)).status === 403);
+    check('requisition needs lines', (await call('POST', '/purchase-requisitions', { reason: 'x', lines: [] })).status === 400);
+    const pr = await call('POST', '/purchase-requisitions', { department: 'Growing', greenhouse_id: ghs0[0].id, need_date: fxDay(10), reason: 'Smoke: substrate for next cycle', lines: [{ material_id: 1, quantity: 25, notes: 'urgent' }, { material_id: 2, quantity: 10, est_unit_price: 3.5 }] });
+    check('raise requisition (PR-…)', pr.status === 201 && /^PR-/.test(pr.body.req_no) && pr.body.status === 'draft', pr.body);
+    check('draft requisition cannot be approved', (await call('POST', '/purchase-requisitions/' + pr.body.id + '/approve')).status === 409);
+    check('submit requisition', (await call('POST', '/purchase-requisitions/' + pr.body.id + '/submit')).body.status === 'submitted');
+    check('reject needs a reason', (await call('POST', '/purchase-requisitions/' + pr.body.id + '/reject', {})).status === 400);
+    check('approve requisition', (await call('POST', '/purchase-requisitions/' + pr.body.id + '/approve', { note: 'ok' })).body.status === 'approved');
+    const prd = (await call('GET', '/purchase-requisitions/' + pr.body.id)).body;
+    check('requisition detail with lines and estimate', prd.lines.length === 2 && prd.est_total > 0 && prd.decided_by_name, prd);
+    const ord = await call('POST', '/purchase-requisitions/' + pr.body.id + '/order');
+    check('approved requisition -> draft purchase orders per supplier', ord.status === 200 && ord.body.orders.length >= 1 && ord.body.status === 'ordered', ord.body);
+    const po1 = ord.body.orders ? (await call('GET', '/purchase-orders/' + ord.body.orders[0].id)).body : {};
+    check('purchase order linked to requisition', po1.status === 'draft' && po1.requisition_id === pr.body.id, { s: po1.status, r: po1.requisition_id });
+    check('requisition lines linked to orders', (await call('GET', '/purchase-requisitions/' + pr.body.id)).body.lines.every(function (l) { return l.po_no; }));
+    check('ordered requisition cannot be ordered again', (await call('POST', '/purchase-requisitions/' + pr.body.id + '/order')).status === 409);
+    const pr2 = await call('POST', '/purchase-requisitions', { reason: 'Smoke: second', submit: true, lines: [{ material_id: 1, quantity: 2 }] });
+    check('raise and submit in one step', pr2.body.status === 'submitted');
+    check('reject with reason', (await call('POST', '/purchase-requisitions/' + pr2.body.id + '/reject', { note: 'Use stock on hand' })).body.status === 'rejected');
+    check('rejected requisition can be edited and resubmitted', (await call('PUT', '/purchase-requisitions/' + pr2.body.id, { reason: 'Smoke: second (less)', lines: [{ material_id: 1, quantity: 1 }] })).body.status === 'draft' && (await call('POST', '/purchase-requisitions/' + pr2.body.id + '/submit')).body.status === 'submitted');
+    check('requisition list (open)', (await call('GET', '/purchase-requisitions?status=open')).body.rows.some(function (x) { return x.id === pr2.body.id; }));
+  }
+  // ---- packing, cold storage, shipments, food safety (SRS 3.16, 3.17)
+  {
+    const ov = (await call('GET', '/logistics/overview')).body;
+    check('logistics overview', ov && ov.stock && Array.isArray(ov.rooms) && ov.shipments, ov);
+    const room = await call('POST', '/cold-rooms', { code: 'CR-T' + Date.now() % 100000, name: 'Smoke cold room', temp_min: 2, temp_max: 6, capacity_kg: 100 });
+    check('create cold room', room.status === 201, room.body);
+    check('cold room limits checked', (await call('POST', '/cold-rooms', { code: 'CR-X' + Date.now() % 100000, name: 'x', temp_min: 8, temp_max: 2 })).status === 400);
+    const pkt = await call('POST', '/packaging-types', { code: 'PK-T' + Date.now() % 100000, name: 'Smoke carton 5 kg', net_kg: 5, shelf_life_days: 10, material_id: 4 });
+    check('create pack format', pkt.status === 201, pkt.body);
+    const ok1 = await call('POST', '/cold-rooms/' + room.body.id + '/logs', { temperature: 4.2, humidity: 90 });
+    check('cold room reading in range', ok1.status === 201 && ok1.body.out_of_range === false, ok1.body);
+    check('out-of-range reading needs a note', (await call('POST', '/cold-rooms/' + room.body.id + '/logs', { temperature: 9 })).status === 400);
+    const bad1 = await call('POST', '/cold-rooms/' + room.body.id + '/logs', { temperature: 9, note: 'Door open, closed and re-checked' });
+    check('out-of-range reading raises an alarm', bad1.body.out_of_range === true && (await call('GET', '/alarms?pageSize=50')).body.rows.some(function (a) { return a.alarm_key === 'cold_room:' + room.body.id && a.status === 'active'; }), bad1.body);
+    await call('POST', '/cold-rooms/' + room.body.id + '/logs', { temperature: 5 });
+    check('reading back in range clears the alarm', !(await call('GET', '/alarms?pageSize=50')).body.rows.some(function (a) { return a.alarm_key === 'cold_room:' + room.body.id && a.status === 'active'; }));
+    const logs = (await call('GET', '/cold-rooms/' + room.body.id + '/logs?days=2')).body;
+    check('cold room log with compliance', logs.readings === 3 && logs.out_of_range === 1 && logs.compliance_pct === 66.7, logs);
+    const packable = (await call('GET', '/pack-lots/packable')).body;
+    check('batches with harvest left to pack', Array.isArray(packable) && packable.length > 0, packable);
+    const pb = packable.slice().sort(function (a, b) { return b.packable_kg - a.packable_kg; })[0];
+    check('packing beyond the harvest refused', (await call('POST', '/pack-lots', { batch_id: pb.id, packaging_type_id: pkt.body.id, packs: Math.ceil(pb.packable_kg / 5) + 10 })).status === 409);
+    const mat4 = (await call('GET', '/materials/4')).body;
+    const lot = await call('POST', '/pack-lots', { batch_id: pb.id, packaging_type_id: pkt.body.id, packs: 4, grade: 'A', cold_room_id: room.body.id, packed_on: fxToday });
+    check('pack a lot (LOT-…) into a cold room', lot.status === 201 && /^LOT-\d{6}-\d{3}$/.test(lot.body.lot_no) && lot.body.best_before === fxDay(10), lot.body);
+    check('packing consumes packaging material', Math.abs(Number((await call('GET', '/materials/4')).body.current_stock) - (Number(mat4.current_stock) - 4)) < 0.001);
+    const lotRow = (await call('GET', '/pack-lots/' + lot.body.id)).body;
+    check('lot in stock: 4 packs, 20 kg, stored', lotRow.packs_left === 4 && Number(lotRow.kg_left) === 20 && lotRow.status === 'stored' && lotRow.room_code, lotRow);
+    const veh = await call('POST', '/vehicles', { code: 'VH-T' + Date.now() % 100000, plate: 'TEST-123', vehicle_type: 'van', refrigerated: false, capacity_kg: 800 });
+    check('create vehicle', veh.status === 201, veh.body);
+    check('shipment needs lots', (await call('POST', '/shipments', { destination: 'X', lines: [] })).status === 400);
+    check('shipment cannot take more packs than the lot has', (await call('POST', '/shipments', { destination: 'Market', lines: [{ lot_id: lot.body.id, packs: 5 }] })).status === 409);
+    const cust0 = (await call('GET', '/customers?pageSize=5&status=active')).body.rows[0];
+    const sh = await call('POST', '/shipments', { customer_id: cust0.id, vehicle_id: veh.body.id, driver: 'Smoke Driver', ship_date: fxToday, distance_km: 30, lines: [{ lot_id: lot.body.id, packs: 3 }] });
+    check('plan shipment (SHP-…), destination from customer', sh.status === 201 && /^SHP-/.test(sh.body.ship_no), sh.body);
+    check('packs on a planned shipment are promised', (await call('POST', '/shipments', { destination: 'Market', lines: [{ lot_id: lot.body.id, packs: 2 }] })).status === 409);
+    check('cannot deliver before loading', (await call('POST', '/shipments/' + sh.body.id + '/deliver', { received_by: 'X' })).status === 409);
+    const ld = await call('POST', '/shipments/' + sh.body.id + '/load', { load_temp: 4 });
+    check('load: packs leave the lot, unrefrigerated vehicle reported', ld.body.status === 'loaded' && ld.body.warnings.length >= 1 && (await call('GET', '/pack-lots/' + lot.body.id)).body.packs_left === 1, ld.body);
+    check('depart', (await call('POST', '/shipments/' + sh.body.id + '/depart', {})).body.status === 'in_transit');
+    check('tracking event on the road', (await call('POST', '/shipments/' + sh.body.id + '/events', { location: 'Ring road', temperature: 5.5 })).status === 201);
+    check('delivery needs the receiver', (await call('POST', '/shipments/' + sh.body.id + '/deliver', {})).status === 400);
+    const dl = await call('POST', '/shipments/' + sh.body.id + '/deliver', { received_by: 'Goods-in clerk', arrival_temp: 6 });
+    check('deliver shipment', dl.body.status === 'delivered', dl.body);
+    const shd = (await call('GET', '/shipments/' + sh.body.id)).body;
+    check('shipment detail: lines and tracking (planned, loaded, departed, on road, delivered)', shd.lines.length === 1 && shd.events.length === 5 && Number(shd.kg) === 15, { e: shd.events && shd.events.length, kg: shd.kg });
+    const sh2 = await call('POST', '/shipments', { destination: 'Farm shop', lines: [{ lot_id: lot.body.id, packs: 1 }] });
+    await call('POST', '/shipments/' + sh2.body.id + '/load', {});
+    check('cancel loaded shipment returns packs', (await call('POST', '/shipments/' + sh2.body.id + '/cancel', { reason: 'Customer closed' })).body.status === 'cancelled' && (await call('GET', '/pack-lots/' + lot.body.id)).body.packs_left === 1);
+    const dc = await call('POST', '/pack-lots/' + lot.body.id + '/discard', { reason: 'Bruised in handling' });
+    check('discard the rest of a lot', dc.body.status === 'discarded' && dc.body.packs_left === 0, dc.body);
+    // shipment of a confirmed sales order delivers the order
+    const soS = await call('POST', '/sales-orders', { customer_id: cust0.id, order_date: fxToday, tax_rate: 0, lines: [{ batch_id: pb.id, description: 'Packed produce', quantity: 5, unit: 'kg', unit_price: 8 }] });
+    await call('POST', '/sales-orders/' + soS.body.id + '/confirm', { override_credit: true });
+    const lot2 = await call('POST', '/pack-lots', { batch_id: pb.id, packaging_type_id: pkt.body.id, packs: 1, cold_room_id: room.body.id });
+    const sh3 = await call('POST', '/shipments', { sales_order_id: soS.body.id, lines: [{ lot_id: lot2.body.id, packs: 1 }] });
+    check('shipment for a sales order', sh3.status === 201, sh3.body);
+    await call('POST', '/shipments/' + sh3.body.id + '/load', {});
+    const dl3 = await call('POST', '/shipments/' + sh3.body.id + '/deliver', { received_by: 'Buyer' });
+    check('delivering the shipment delivers the order', dl3.body.sales_order && dl3.body.sales_order.status === 'delivered' && (await call('GET', '/sales-orders/' + soS.body.id)).body.status === 'delivered', dl3.body);
+    const lotOld = await call('POST', '/pack-lots', { batch_id: pb.id, packaging_type_id: pkt.body.id, packs: 1, best_before: fxDay(-1) });
+    const sh4 = await call('POST', '/shipments', { destination: 'Farm shop', lines: [{ lot_id: lotOld.body.id, packs: 1 }] });
+    const ld4 = await call('POST', '/shipments/' + sh4.body.id + '/load', {});
+    check('loading a lot past its best-before date is reported', ld4.body.warnings && ld4.body.warnings.some(function (w) { return /best-before/.test(w); }), ld4.body);
+    check('vehicles filter by status', (await call('GET', '/vehicles?status=inactive')).body.rows.every(function (v) { return v.status === 'inactive'; }));
+    // ---- stock by location and lot (SRS 3.16)
+    const sfx = String(Date.now() % 100000);
+    const locA = await call('POST', '/stock-locations', { code: 'SA-' + sfx, name: 'Smoke store A', location_type: 'store' });
+    const locB = await call('POST', '/stock-locations', { code: 'SB-' + sfx, name: 'Smoke store B', location_type: 'greenhouse' });
+    check('create stock locations', locA.status === 201 && locB.status === 201, [locA.body, locB.body]);
+    const smat = await call('POST', '/materials', { code: 'SM-' + sfx, name: 'Smoke fungicide', category_id: 1, unit: 'L', unit_cost: 50, location_id: locA.body.id });
+    const rcv = function (lot, exp, qty, loc) { return call('POST', '/inventory/transactions', { txn_type: 'receipt', material_id: smat.body.id, quantity: qty, lot_no: lot, expiry_date: exp, location_id: loc }); };
+    const r1 = await rcv('LATE', fxDay(200), 10); const r2 = await rcv('EARLY', fxDay(20), 6);
+    check('receipts go to the home location as lots with expiry', r1.status === 201 && r2.status === 201 && r1.body.parts[0].location_id === locA.body.id, r1.body);
+    const smRow = (await call('GET', '/materials/' + smat.body.id)).body;
+    check('material: stock 16, expiry = earliest lot', Number(smRow.current_stock) === 16 && String(smRow.expiry_date).slice(0, 10) === fxDay(20) && smRow.location_code === 'SA-' + sfx, smRow);
+    const smBatch = (await call('GET', '/batches?pageSize=1&status=in_progress')).body.rows[0];
+    const is1 = await call('POST', '/inventory/transactions', { txn_type: 'consumption', material_id: smat.body.id, quantity: 8, batch_id: smBatch.id });
+    check('issue takes the lot that expires first (FEFO), then the next', is1.status === 201 && is1.body.parts.length === 2 && is1.body.parts[0].lot_no === 'EARLY' && is1.body.parts[0].qty === -6 && is1.body.parts[1].qty === -2, is1.body);
+    check('issue from a named lot that is empty refused', (await call('POST', '/inventory/transactions', { txn_type: 'consumption', material_id: smat.body.id, quantity: 1, batch_id: smBatch.id, lot_no: 'EARLY', from_lot: true })).status === 409);
+    check('issue from a location without the material refused', (await call('POST', '/inventory/transactions', { txn_type: 'consumption', material_id: smat.body.id, quantity: 1, batch_id: smBatch.id, location_id: locB.body.id })).status === 409);
+    await rcv('OLD', fxDay(-3), 2, locA.body.id);
+    check('transfer to the same location refused', (await call('POST', '/stock/transfers', { from_location_id: locA.body.id, to_location_id: locA.body.id, lines: [{ material_id: smat.body.id, quantity: 1 }] })).status === 400);
+    check('transfer more than the location holds refused', (await call('POST', '/stock/transfers', { from_location_id: locA.body.id, to_location_id: locB.body.id, lines: [{ material_id: smat.body.id, quantity: 50 }] })).status === 409);
+    const tr = await call('POST', '/stock/transfers', { from_location_id: locA.body.id, to_location_id: locB.body.id, lines: [{ material_id: smat.body.id, quantity: 3, lot_no: 'LATE' }], notes: 'To greenhouse' });
+    check('transfer (TRF-…) keeps lot and expiry', tr.status === 201 && /^TRF-/.test(tr.body.transfer_no), tr.body);
+    const trd = (await call('GET', '/stock/transfers/' + tr.body.id)).body;
+    check('transfer detail lines', trd.lines.length === 1 && trd.lines[0].lot_no === 'LATE' && trd.lines[0].expiry_date === fxDay(200) && trd.from_code === 'SA-' + sfx, trd);
+    const sbal = (await call('GET', '/stock/balances?material_id=' + smat.body.id)).body.rows;
+    const at = function (loc, lot) { const x = sbal.filter(function (b) { return b.location_id === loc && b.lot_no === lot; })[0]; return x ? x.qty : 0; };
+    check('balances per location and lot add up to the stock', at(locA.body.id, 'LATE') === 5 && at(locB.body.id, 'LATE') === 3 && at(locA.body.id, 'OLD') === 2 && sbal.reduce(function (s, b) { return s + b.qty; }, 0) === Number((await call('GET', '/materials/' + smat.body.id)).body.current_stock), sbal);
+    check('expired lots listed', (await call('GET', '/stock/balances?expiry=expired')).body.rows.some(function (b) { return b.material_id === smat.body.id && b.lot_no === 'OLD' && b.days_left === -3; }));
+    check('write-off needs a reason', (await call('POST', '/stock/write-off', { material_id: smat.body.id, location_id: locA.body.id, lot_no: 'OLD' })).status === 400);
+    const wo = await call('POST', '/stock/write-off', { material_id: smat.body.id, location_id: locA.body.id, lot_no: 'OLD', reason: 'Past expiry date' });
+    check('write off an expired lot', wo.status === 201 && wo.body.quantity === 2 && Number((await call('GET', '/materials/' + smat.body.id)).body.current_stock) === 8, wo.body);
+    const smd = (await call('GET', '/stock/materials/' + smat.body.id)).body;
+    check('material stock card: lots and lot movements', smd.lots.length === 2 && smd.moves.some(function (m) { return m.txn_type === 'transfer'; }) && smd.moves.some(function (m) { return m.lot_no === 'EARLY' && m.qty === -6; }), smd.lots);
+    const sc = await call('POST', '/stock/counts', { location_id: locA.body.id, notes: 'Smoke count' });
+    check('start a stock count (SC-…) with the lots at the location', sc.status === 201 && /^SC-/.test(sc.body.count_no) && sc.body.lines >= 1, sc.body);
+    check('only one open count per location', (await call('POST', '/stock/counts', { location_id: locA.body.id })).status === 409);
+    check('post refused while lines are not counted', (await call('POST', '/stock/counts/' + sc.body.id + '/post')).status === 409);
+    const scd = (await call('GET', '/stock/counts/' + sc.body.id)).body;
+    const lateLine = scd.lines.filter(function (x) { return x.material_id === smat.body.id && x.lot_no === 'LATE'; })[0];
+    await call('PUT', '/stock/counts/' + sc.body.id + '/lines', { lines: scd.lines.map(function (x) { return { id: x.id, counted_qty: x === lateLine ? 4 : x.system_qty, note: x === lateLine ? 'One bottle leaking, disposed' : null }; }), add: [{ material_id: smat.body.id, lot_no: 'FOUND', expiry_date: fxDay(90), counted_qty: 1 }] });
+    const scp = await call('POST', '/stock/counts/' + sc.body.id + '/post');
+    check('post the count: differences booked as adjustments', scp.status === 200 && scp.body.adjustments === 2 && scp.body.diff_value === 0, scp.body);
+    const sbal2 = (await call('GET', '/stock/balances?material_id=' + smat.body.id + '&location_id=' + locA.body.id)).body.rows;
+    check('stock after the count: LATE 4, FOUND 1', sbal2.some(function (b) { return b.lot_no === 'LATE' && b.qty === 4; }) && sbal2.some(function (b) { return b.lot_no === 'FOUND' && b.qty === 1; }), sbal2);
+    check('a posted count is locked', (await call('PUT', '/stock/counts/' + sc.body.id + '/lines', { lines: [] })).status === 409);
+    const sov = (await call('GET', '/stock/overview')).body;
+    check('stock overview by location', sov.locations.some(function (l) { return l.id === locA.body.id && l.materials === 1; }) && typeof sov.expired_lots === 'number', sov.locations.length);
+    check('location with stock cannot be deleted', (await call('DELETE', '/stock-locations/' + locB.body.id)).status === 409);
+    // food safety
+    check('failed check needs a corrective action', (await call('POST', '/food-safety', { record_type: 'hygiene', parameter: 'ATP swab', value: 300, unit: 'RLU', limit_text: '< 150', result: 'fail' })).status === 400);
+    const fsr = await call('POST', '/food-safety', { record_type: 'hygiene', parameter: 'ATP swab', value: 300, unit: 'RLU', limit_text: '< 150', result: 'fail', corrective_action: 'Re-cleaned, re-swabbed 40 RLU', batch_id: pb.id });
+    check('record food safety check (FS-…)', fsr.status === 201 && /^FS-/.test(fsr.body.rec_no), fsr.body);
+    check('cannot verify your own record', (await call('POST', '/food-safety/' + fsr.body.id + '/verify')).status === 409);
+    const agrTok = (await call('POST', '/auth/login', { username: 'agronomist', password: PW })).body.token;
+    check('second person verifies', (await call('POST', '/food-safety/' + fsr.body.id + '/verify', {}, agrTok)).status === 200);
+    check('verified record is locked', (await call('PUT', '/food-safety/' + fsr.body.id, { notes: 'x' })).status === 409);
+    const fss = (await call('GET', '/food-safety/summary?days=30')).body;
+    check('food safety summary with cold-chain compliance', fss.total > 0 && fss.fails >= 1 && fss.by_type.length > 0 && fss.cold_chain.readings > 0, fss);
+    check('viewer cannot record food safety', (await call('POST', '/food-safety', { record_type: 'hygiene' }, viewer.body.token)).status === 403);
+    // ---- greenhouse layout, plantings, crop work, history, rotation (SRS 3.1, 3.2)
+    const gx = String(Date.now() % 100000);
+    check('zone that runs past the greenhouse end refused', (await call('POST', '/zones', { greenhouse_id: 1, code: 'ZX-' + gx, name: 'Too long', zone_type: 'production', area_m2: 200, x_m: 79, y_m: 0, length_m: 5, width_m: 40 })).status === 400);
+    const sz = await call('POST', '/zones', { greenhouse_id: 1, code: 'ZS-' + gx, name: 'Smoke soil zone', zone_type: 'production', area_m2: 200, x_m: 75, y_m: 0, length_m: 5, width_m: 40 });
+    check('zone placed on the floor plan', sz.status === 201, sz.body);
+    const gen = await call('POST', '/zones/' + sz.body.id + '/beds/generate', { pitch_m: 2, bed_width_m: 1, margin_m: 1, bed_type: 'bed', substrate: 'Soil', plants_per_m: 4, prefix: 'S' + gx + '-' });
+    check('generate beds across the zone', gen.status === 200 && gen.body.created === 2, gen.body);
+    check('generating again is refused', (await call('POST', '/zones/' + sz.body.id + '/beds/generate', {})).status === 409);
+    const [bed1, bed2] = gen.body.ids;
+    const tom = (await call('GET', '/crops?search=Tomato&pageSize=5')).body.rows.filter(function (c) { return c.name_en === 'Tomato'; })[0];
+    const pep = (await call('GET', '/crops?search=Pepper&pageSize=5')).body.rows.filter(function (c) { return c.name_en === 'Pepper'; })[0];
+    check('crop families and rotation gaps set', tom && tom.family === 'Solanaceae' && Number(tom.rotation_gap_days) === 365 && pep && pep.family === 'Solanaceae', [tom, pep]);
+    const cb1 = await call('POST', '/batches', { crop_id: tom.id, greenhouse_id: 1, zone_id: sz.body.id, start_date: fxDay(-60), quantity: 300, unit: 'plants', area_m2: 80 });
+    const cb2 = await call('POST', '/batches', { crop_id: pep.id, greenhouse_id: 1, zone_id: sz.body.id, start_date: fxDay(-5), quantity: 150, unit: 'plants', area_m2: 40 });
+    check('planting before the batch start refused', (await call('POST', '/batches/' + cb1.body.id + '/plant', { bed_ids: [bed1, bed2], planted_on: fxDay(-70) })).status === 400);
+    const pl1 = await call('POST', '/batches/' + cb1.body.id + '/plant', { bed_ids: [bed1, bed2], planted_on: fxDay(-55), plants: 300 });
+    check('plant a batch in two beds', pl1.status === 200 && pl1.body.ids.length === 2 && pl1.body.warnings.length === 0, pl1.body);
+    check('an occupied bed cannot take another batch', (await call('POST', '/batches/' + cb2.body.id + '/plant', { bed_ids: [bed1] })).status === 409);
+    check('viewer cannot plant', (await call('POST', '/batches/' + cb2.body.id + '/plant', { bed_ids: [bed1] }, viewer.body.token)).status === 403);
+    const lay = (await call('GET', '/greenhouses/1/layout')).body;
+    const lb1 = lay.beds.filter(function (b) { return b.id === bed1; })[0];
+    check('layout shows the bed occupied by the batch', lb1 && lb1.plantings.length === 1 && lb1.plantings[0].batch_id === cb1.body.id && lb1.plantings[0].plants === 150 && lay.summary.occupied >= 2, lb1);
+    check('bed with a crop cannot go out of service', (await call('PUT', '/growing-beds/' + bed2, { status: 'out_of_service' })).status === 400);
+    check('bed with plantings cannot be deleted', (await call('DELETE', '/growing-beds/' + bed1)).status === 409);
+    const pls = (await call('GET', '/plantings?batch_id=' + cb1.body.id)).body.rows;
+    check('end planting before it started refused', (await call('POST', '/plantings/' + pls[0].id + '/remove', { removed_on: fxDay(-60), reason: 'harvested' })).status === 400);
+    for (const p of pls) await call('POST', '/plantings/' + p.id + '/remove', { removed_on: fxDay(-10), reason: 'harvested' });
+    check('plantings ended', (await call('GET', '/plantings?batch_id=' + cb1.body.id + '&active=1')).body.rows.length === 0);
+    const pl2 = await call('POST', '/batches/' + cb2.body.id + '/plant', { bed_ids: [bed1], planted_on: fxDay(-4) });
+    check('same family in the same soil bed within the gap: rotation warning', pl2.status === 200 && pl2.body.warnings.length === 1 && pl2.body.warnings[0].family === 'Solanaceae' && pl2.body.warnings[0].allowed_from === fxDay(355), pl2.body.warnings);
+    const lettuce = (await call('GET', '/crops?search=Lettuce&pageSize=5')).body.rows[0];
+    check('another family: no rotation warning', (await call('GET', '/rotation/check?crop_id=' + lettuce.id + '&bed_ids=' + bed1)).body.warnings.length === 0);
+    await call('PUT', '/growing-beds/' + bed2, { substrate: 'Rockwool slabs' });
+    check('beds in substrate are not checked for rotation', (await call('GET', '/rotation/check?crop_id=' + pep.id + '&bed_ids=' + bed2)).body.warnings.length === 0);
+    check('transplant before the current planting refused', (await call('POST', '/batches/' + cb2.body.id + '/plant', { method: 'transplanting', bed_ids: [bed2], planted_on: fxDay(-5) })).status === 400);
+    const tp = await call('POST', '/batches/' + cb2.body.id + '/plant', { method: 'transplanting', bed_ids: [bed2], planted_on: fxDay(-1), plants: 140 });
+    const tpr = (await call('GET', '/plantings?batch_id=' + cb2.body.id)).body.rows;
+    check('transplant closes the old bed and opens the new one', tp.status === 200 && tpr.length === 2 && tpr.some(function (p) { return p.bed_id === bed1 && p.removal_reason === 'transplanted'; }) && tpr.some(function (p) { return p.bed_id === bed2 && !p.removed_on && p.from_bed_id === bed1 && p.method === 'transplanting'; }), tpr);
+    check('crop work before the batch start refused', (await call('POST', '/crop-activities', { batch_id: cb2.body.id, activity_type: 'pruning', performed_on: fxDay(-30) })).status === 400);
+    check('crop work in a bed the batch never used refused', (await call('POST', '/crop-activities', { batch_id: cb2.body.id, activity_type: 'pruning', performed_on: fxDay(0), bed_id: lay.beds.filter(function (b) { return b.id !== bed1 && b.id !== bed2; })[0].id })).status === 400);
+    const ca = await call('POST', '/crop-activities', { batch_id: cb2.body.id, activity_type: 'pruning', performed_on: fxDay(0), bed_id: bed2, plants_count: 140, labour_hours: 1.5, notes: 'Side shoots removed' });
+    check('record crop work', ca.status === 201, ca.body);
+    check('edit crop work', (await call('PUT', '/crop-activities/' + ca.body.id, { labour_hours: 2 })).status === 200);
+    const ctr = (await call('GET', '/batches/' + cb2.body.id + '/trace')).body;
+    check('batch trace: beds, crop work and their events', ctr.plantings.length === 2 && ctr.activities.length === 1 && Number(ctr.activities[0].labour_hours) === 2 && ctr.events.some(function (e) { return e.stage === 'transplanting'; }) && ctr.events.some(function (e) { return /Crop work: pruning/.test(e.description); }) && ctr.batch.zone_id === sz.body.id, ctr.plantings);
+    check('logbook entry in the future refused', (await call('POST', '/greenhouse-log', { greenhouse_id: 1, entry_date: fxDay(3), entry_type: 'repair', title: 'x' })).status === 400);
+    const gl = await call('POST', '/greenhouse-log', { greenhouse_id: 1, entry_date: fxDay(0), entry_type: 'repair', title: 'Smoke: vent rack repaired', cost: 350 });
+    check('logbook entry', gl.status === 201, gl.body);
+    const tl = (await call('GET', '/greenhouses/1/timeline?from=' + fxDay(-90))).body;
+    check('greenhouse history merges logbook, plantings and crop work', tl.rows.some(function (x) { return x.type === 'log' && x.title === 'Smoke: vent rack repaired'; }) && tl.rows.some(function (x) { return x.type === 'planting' && x.kind === 'transplanting'; }) && tl.rows.some(function (x) { return x.type === 'activity'; }) && tl.counts.log >= 1, tl.counts);
+    const sq = (await call('GET', '/cultivation/succession?greenhouse_id=1')).body;
+    check('succession by bed shows the rotation conflict', sq.by === 'bed' && sq.conflicts.some(function (c) { return c.ref === cb2.body.batch_no && c.previous_ref === cb1.body.batch_no; }), sq.conflicts.length);
+    const perf = (await call('GET', '/crops/performance')).body;
+    check('crop performance by crop and variety', perf.rows.length > 0 && perf.rows.every(function (r) { return typeof r.batches === 'number'; }), perf.rows[0]);
+    const lib = (await call('GET', '/crops/library')).body.rows;
+    check('crop library covers vegetables, fruits, herbs, flowers, ornamentals and specialty crops', ['vegetables', 'fruits', 'herbs', 'flowers', 'ornamentals', 'specialty'].every(function (c) { return lib.some(function (x) { return x.category === c; }); }) && lib.some(function (x) { return x.name_en === 'Tomato' && x.in_use; }));
+    const imp = await call('POST', '/crops/library/import', { keys: ['okra', 'tomato'] });
+    check('import from the library (existing names skipped)', imp.status === 200 && imp.body.created === 1 && imp.body.skipped.indexOf('Tomato') >= 0, imp.body);
+    const okra = (await call('GET', '/crops?search=Okra')).body.rows[0];
+    check('imported crop carries family, ranges and a review note', okra && okra.family === 'Malvaceae' && Number(okra.temp_min) === 22 && /agronomist/.test(okra.notes), okra);
+    check('viewer cannot import crops', (await call('POST', '/crops/library/import', { keys: ['basil'] }, viewer.body.token)).status === 403);
+  }
+  {
+    // Package E: climate strategy, irrigation performance, fertilizer composition, solution prep, analyses, efficiency, substrate and root zone
+    const nw = require('../src/cps/targets').nightWeight; const st = { day_start_h: 6, night_start_h: 19, ramp_min: 60 };
+    check('day/night strategy ramps between periods', nw(5, st) === 1 && nw(6.5, st) === 0.5 && nw(12, st) === 0 && nw(19.5, st) === 0.5 && nw(23, st) === 1 && nw(2, { day_start_h: 20, night_start_h: 8, ramp_min: 0 }) === 0);
+    const tg = (await call('GET', '/climate-targets')).body.rows;
+    check('active targets carry the day/night period', tg.length > 0 && tg.every(function (t) { return ['day', 'night', 'transition'].indexOf(t.period) >= 0 && t.strategy; }), tg[0] && tg[0].strategy);
+    const cs = (await call('GET', '/climate-strategies')).body.rows[0];
+    check('strategy rejects day and night starting together', (await call('PUT', '/climate-strategies/' + cs.id, { day_start_h: 7, night_start_h: 7 })).status === 400);
+    check('strategy saved', (await call('PUT', '/climate-strategies/' + cs.id, { night_temp_offset: -4 })).status === 200);
+    check('viewer cannot change the climate strategy', (await call('PUT', '/climate-strategies/' + cs.id, { night_temp_offset: -2 }, viewer.body.token)).status === 403);
+    const zn = (await call('GET', '/zones?greenhouse_id=1')).body.rows.filter(function (z) { return z.zone_type === 'production'; })[0];
+    check('zone irrigation method must be from the list', (await call('PUT', '/zones/' + zn.id, { irrigation_method: 'flood' })).status === 400 && (await call('PUT', '/zones/' + zn.id, { irrigation_method: 'drip' })).status === 200);
+    const ip = (await call('GET', '/irrigation-performance')).body;
+    check('irrigation performance per zone with abnormal runs flagged', ip.rows.length > 0 && ip.rows.every(function (r) { return r.runs >= r.completed + r.aborted + r.skipped; }) && ip.abnormal.some(function (a) { return a.deviation_pct > ip.tolerance_pct; }), ip.abnormal.slice(0, 2));
+    check('irrigation performance rejects from after to', (await call('GET', '/irrigation-performance?from=2026-05-01&to=2026-04-01')).status === 400);
+    const fz = (await call('GET', '/fertigation/fertilizers')).body.rows;
+    const mgs = fz.filter(function (f) { return f.code === 'FERT-MGS'; })[0]; const cn = fz.filter(function (f) { return f.code === 'FERT-CN'; })[0];
+    check('fertilizer compositions seeded for known products', mgs && mgs.mg === 9.9 && mgs.s === 13 && cn && cn.ca === 19, mgs);
+    check('composition above 100 % rejected', (await call('PUT', '/fertigation/fertilizers/' + mgs.id + '/composition', { n_no3: 60, k: 50 })).status === 400);
+    const hno3 = fz.filter(function (f) { return f.unit === 'L'; })[0];
+    check('liquid fertilizer needs a density', !hno3 || (await call('PUT', '/fertigation/fertilizers/' + hno3.id + '/composition', { n_no3: 8.4 })).status === 400);
+    const recs = (await call('GET', '/fertigation/recipes')).body; const rec = (recs.rows || recs).filter(function (x) { return x.code === 'DEMO-TOM-FRUIT'; })[0];
+    const ra = (await call('GET', '/fertigation/recipe-analysis/' + rec.id)).body;
+    check('recipe nutrient content in mg/L of supply', ra.n_total > 150 && ra.n_total < 300 && ra.ppm.k > 200 && ra.ppm.ca > 120 && ra.ppm.mg > 30 && ra.warnings.length === 0, { n: ra.n_total, ppm: ra.ppm, w: ra.warnings });
+    const bad1 = await call('POST', '/fertigation/recipes', { code: 'SMK-BADMIX', name: 'Smoke incompatible', target_ec: 2, target_ph: 5.8, items: [{ tank: 'A', material_id: cn.id, amount_per_l: 50 }, { tank: 'A', material_id: mgs.id, amount_per_l: 30 }] });
+    const ba = (await call('GET', '/fertigation/recipe-analysis/' + bad1.body.id)).body;
+    check('calcium with sulfate in one tank warned', bad1.status === 201 && ba.warnings.some(function (w) { return w.tank === 'A' && /FERT-CN/.test(w.message) && /FERT-MGS/.test(w.message); }), ba.warnings);
+    await call('DELETE', '/fertigation/recipes/' + bad1.body.id);
+    const plan = (await call('GET', '/fertigation/mix-plan?recipe_id=' + rec.id + '&tank=A&volume_l=500')).body.rows;
+    const pcn = plan.filter(function (x) { return x.code === 'FERT-CN'; })[0];
+    check('mix plan scales the recipe to the tank volume', pcn && pcn.quantity === 45 && pcn.lots.length > 0, pcn);
+    const before = Number((await call('GET', '/materials/' + cn.id)).body.current_stock);
+    const mx = await call('POST', '/fertigation/mixes', { recipe_id: rec.id, tank: 'A', volume_l: 500, stock_ec: 95, lines: [{ material_id: cn.id, lot_no: pcn.lots[0].lot_no }] });
+    const mxd = (await call('GET', '/fertigation/mixes/' + mx.body.id)).body;
+    check('stock solution preparation recorded with lots', mx.status === 201 && /^FM-\d{4}-\d{4}$/.test(mx.body.mix_no) && mxd.lines.length === plan.length && mxd.lines.some(function (l) { return l.material_id === cn.id && l.lot_no === pcn.lots[0].lot_no && Number(l.quantity) === 45; }), mxd);
+    check('preparing stock does not book stock twice', Number((await call('GET', '/materials/' + cn.id)).body.current_stock) === before);
+    check('mixing a tank the recipe does not use rejected', (await call('POST', '/fertigation/mixes', { recipe_id: rec.id, tank: 'acid', volume_l: 10, mixed_at: '2099-01-01 08:00' })).status === 400);
+    check('viewer cannot record a mix', (await call('POST', '/fertigation/mixes', { recipe_id: rec.id, tank: 'A', volume_l: 100 }, viewer.body.token)).status === 403);
+    const ev0 = (await call('GET', '/events?category=fertigation&limit=1')).body; const lastEv = (ev0.rows || ev0)[0];
+    const na = await call('POST', '/nutrient-analyses', { sampled_on: today, sample_type: 'supply', greenhouse_id: 2, recipe_id: rec.id, ec: 2.9, ph: 5.9, n_no3: 200, k: 150, ca: 170, mg: 50, p: 45 });
+    check('nutrient analysis flags a deficiency against the recipe', na.status === 201 && /^NA-/.test(na.body.analysis_no) && na.body.flags.some(function (f) { return f.el === 'k' && f.level === 'low'; }) && !na.body.flags.some(function (f) { return f.el === 'ca'; }), na.body);
+    const ev1 = (await call('GET', '/events?category=fertigation&limit=20')).body;
+    check('deficiency raises an alert', (ev1.rows || ev1).some(function (e) { return (!lastEv || e.id > lastEv.id) && /deficiency/i.test(e.message_en) && e.message_en.indexOf(na.body.analysis_no) >= 0; }));
+    const nw2 = await call('POST', '/nutrient-analyses', { sampled_on: today, sample_type: 'water', na: 80, cl: 40, ec: 0.6 });
+    check('source water sodium flagged', nw2.status === 201 && nw2.body.flags.some(function (f) { return f.el === 'na'; }) && !nw2.body.flags.some(function (f) { return f.el === 'cl'; }), nw2.body);
+    check('analysis in the future rejected', (await call('POST', '/nutrient-analyses', { sampled_on: '2099-01-01', sample_type: 'water' })).status === 400);
+    check('drain sample needs its greenhouse', (await call('POST', '/nutrient-analyses', { sampled_on: today, sample_type: 'drain' })).status === 400);
+    check('analysis corrected and re-evaluated', (await call('PUT', '/nutrient-analyses/' + na.body.id, { k: 280 })).body.flags.length === 0);
+    const eff = (await call('GET', '/fertigation/efficiency')).body;
+    check('nutrient- and water-use efficiency per greenhouse', eff.rows.length >= 4 && eff.rows.some(function (r) { return r.n_kg > 0 && r.yield_per_kg_n > 0 && r.water_l_per_kg > 0; }), eff.rows[1]);
+    const rz1 = await call('POST', '/root-zone-checks', { greenhouse_id: 1, zone_id: zn.id, supply_ml: 200, drain_ml: 20, supply_ec: 2.5, drain_ec: 4.4, supply_ph: 5.8, drain_ph: 6.0 });
+    check('drain check computes drain % and flags salinity', rz1.status === 201 && rz1.body.drain_pct === 10 && rz1.body.ec_rise === 1.9 && ['drain_low', 'salinity'].every(function (k) { return rz1.body.flags.some(function (f) { return f.key === k; }); }), rz1.body);
+    check('drain cannot exceed supply', (await call('POST', '/root-zone-checks', { greenhouse_id: 1, supply_ml: 100, drain_ml: 150 })).status === 400);
+    check('zone must be in the greenhouse', (await call('POST', '/root-zone-checks', { greenhouse_id: 2, zone_id: zn.id, supply_ml: 100, drain_ml: 30 })).status === 400);
+    const ov = (await call('GET', '/substrate/overview?greenhouse_id=1')).body;
+    const oz = ov.zones.filter(function (z) { return z.zone_id === zn.id; })[0];
+    check('root zone overview per zone with latest check and media', oz && oz.last_check && oz.last_check.id === rz1.body.id && oz.media.length > 0 && oz.beds > 0, oz && { media: oz.media, last: oz.last_check && oz.last_check.id });
+    check('overdue substrate listed for replacement', ov.due.some(function (b) { return b.overdue && b.age_days >= b.lifespan_days; }), ov.due.slice(0, 2));
+    const stt = await call('POST', '/soil-tests', { sampled_on: today, greenhouse_id: 1, ph: 8.1, ec_e: 4.2, om_pct: 1.5, p_mg_kg: 10, k_mg_kg: 150 });
+    check('soil test flags alkalinity, salinity, low OM and P', stt.status === 201 && /^ST-/.test(stt.body.test_no) && ['alkaline', 'saline', 'low_om', 'low_p'].every(function (k) { return stt.body.flags.some(function (f) { return f.key === k; }); }) && !stt.body.flags.some(function (f) { return f.key === 'low_k'; }), stt.body);
+    check('soil pH above 14 rejected', (await call('POST', '/soil-tests', { sampled_on: today, greenhouse_id: 1, ph: 15 })).status === 400);
+    check('viewer cannot record a soil test', (await call('POST', '/soil-tests', { sampled_on: today, greenhouse_id: 1 }, viewer.body.token)).status === 403);
+    const types = (await call('GET', '/substrate-types')).body.rows; const rw = types.filter(function (t) { return t.code === 'ROCKWOOL'; })[0];
+    check('substrate porosities cannot exceed 100 %', (await call('POST', '/substrate-types', { code: 'SMK-X', name: 'x', kind: 'other', whc_pct: 70, afp_pct: 40 })).status === 400);
+    const busyBed = ov.beds.filter(function (b) { return b.status === 'active'; })[0];
+    const allBeds = (await call('GET', '/growing-beds?greenhouse_id=1&limit=200')).body.rows;
+    const freeBed = allBeds.filter(function (b) { return !b.current_batch_no && b.status === 'active'; })[0]; const heldBed = allBeds.filter(function (b) { return b.current_batch_no; })[0];
+    check('substrate of a planted bed cannot be replaced', !heldBed || (await call('POST', '/substrate/changes', { bed_ids: [heldBed.id], new_type_id: rw.id })).status === 409);
+    const chg = freeBed ? await call('POST', '/substrate/changes', { bed_ids: [freeBed.id], new_type_id: rw.id, reason: 'end_of_life', cost: 120 }) : { status: 0 };
+    const fb = freeBed ? (await call('GET', '/growing-beds/' + freeBed.id)).body : null;
+    check('substrate replacement updates the bed and its history', chg.status === 200 && fb.substrate_type_id === rw.id && String(fb.substrate_installed_on).slice(0, 10) === today && (await call('GET', '/substrate/changes?bed_id=' + freeBed.id)).body.rows[0].new_type_id === rw.id, { chg: chg.body, busy: busyBed && busyBed.code });
+    check('viewer cannot replace substrate', (await call('POST', '/substrate/changes', { bed_ids: [1], new_type_id: rw.id }, viewer.body.token)).status === 403);
+  }
+  {
+    // Package F: energy by end use, solar and battery, peak demand, cost allocation, efficiency and forecast
+    const con = (await call('GET', '/energy/consumption')).body;
+    const sumUse = con.by_use.reduce(function (s, u) { return s + u.kwh; }, 0);
+    check('energy consumption by end use adds up', con.total_kwh > 0 && Math.abs(sumUse - con.total_kwh) < 1 && con.by_use.some(function (u) { return u.end_use === 'heating' && u.kwh > 0; }) && con.daily.length > 0 && con.profile.length === 24, con.by_use);
+    check('consumption per greenhouse with kWh/m²', con.by_greenhouse.length >= 4 && con.by_greenhouse.every(function (g) { return g.kwh > 0 && g.kwh_m2 > 0; }), con.by_greenhouse[0]);
+    check('energy period validated', (await call('GET', '/energy/consumption?from=2026-05-02&to=2026-05-01')).status === 400);
+    const site = (await call('GET', '/energy/site')).body; const t = site.totals;
+    check('solar generation and battery on the site', site.solar.length >= 1 && site.batteries.length >= 1 && t.pv_kwh > 0 && t.discharge_kwh > 0 && t.self_sufficiency_pct > 0 && t.self_sufficiency_pct < 100, t);
+    const bad = site.hourly.filter(function (h) { return Math.abs(h.pv_kwh + h.import_kwh + h.discharge_kwh - h.charge_kwh - h.export_kwh - h.load_kwh) > 0.05; });
+    check('hourly balance: load = solar + import + discharge - charge - export', site.hourly.length > 24 && !bad.length, bad[0]);
+    const bat = site.batteries[0];
+    check('battery stays between its minimum and 95 %', site.hourly.every(function (h) { return h.soc_pct === null || (h.soc_pct >= Number(bat.min_soc_pct) - 0.2 && h.soc_pct <= 95.2); }));
+    check('no solar at night', site.hourly.filter(function (h) { const hr = Number(h.hour.slice(11, 13)); return hr < 5 || hr >= 19; }).every(function (h) { return h.pv_kwh === 0; }));
+    const pk = (await call('GET', '/energy/peaks')).body;
+    check('peak demand per month with demand charge', pk.months.length > 0 && pk.months.every(function (m) { return m.peak_import_kw > 0 && m.demand_charge > 0; }) && pk.top.length > 0 && pk.top[0].peak_import_kw >= pk.top[pk.top.length - 1].peak_import_kw && pk.top[0].greenhouses.length > 0, pk.months);
+    const al = (await call('GET', '/energy/allocation')).body;
+    const siteCost = site.daily.slice(-30).reduce(function (s, d) { return s + d.cost; }, 0);
+    const ghEnergy = al.rows.reduce(function (s, g) { return s + g.energy_cost; }, 0);
+    check('energy cost allocated to greenhouses matches the site cost', al.rows.length >= 4 && Math.abs(ghEnergy - siteCost) / siteCost < 0.02 && al.rows.every(function (g) { return g.demand_cost >= 0; }), { gh: ghEnergy, site: siteCost });
+    check('batches carry greenhouse energy cost by bed area and days', al.batches.length > 0 && Math.abs(al.batch_cost + al.unallocated_cost - al.total_cost) < 0.05 && al.batch_cost > 0 && al.batch_cost <= al.total_cost + 0.01, { b: al.batch_cost, u: al.unallocated_cost, t: al.total_cost });
+    const ef = (await call('GET', '/energy/efficiency')).body;
+    check('energy efficiency per greenhouse (kWh/m², kWh/kg, heating per degree-day)', ef.rows.length >= 4 && ef.rows.every(function (r) { return r.kwh_m2 > 0 && r.hdd > 0 && r.heat_kwh_per_hdd > 0; }) && ef.best.kwh_per_kg, ef.rows[0]);
+    const fc = (await call('GET', '/energy/forecast?days=7')).body;
+    check('consumption forecast with a backtest', fc.enough && fc.forecast.length === 7 && fc.forecast.every(function (d) { return d.kwh > 0 && d.low < d.kwh && d.high > d.kwh; }) && fc.model.mape_14d_pct !== null && fc.model.kwh_per_hdd > 0, fc.model);
+    check('forecast horizon limited', (await call('GET', '/energy/forecast?days=40')).status === 400);
+    check('solar array tilt validated', (await call('POST', '/solar-systems', { code: 'SMK-PV', name: 'x', site_id: site.site.id, capacity_kwp: 10, tilt_deg: 120 })).status === 400);
+    const pv2 = await call('POST', '/solar-systems', { code: 'SMK-PV', name: 'Smoke array', site_id: site.site.id, capacity_kwp: 10, tilt_deg: 25 });
+    check('solar array added', pv2.status === 201);
+    await call('DELETE', '/solar-systems/' + pv2.body.id);
+    check('battery minimum state of charge validated', (await call('POST', '/battery-systems', { code: 'SMK-B', name: 'x', site_id: site.site.id, capacity_kwh: 10, max_power_kw: 5, min_soc_pct: 95 })).status === 400);
+    check('viewer cannot add a battery', (await call('POST', '/battery-systems', { code: 'SMK-B', name: 'x', site_id: site.site.id, capacity_kwh: 10, max_power_kw: 5 }, viewer.body.token)).status === 403);
+    check('energy settings validated', (await call('PUT', '/settings', { 'energy.peak_limit_kw': '-5' })).status === 400 && (await call('PUT', '/settings', { 'energy.battery_grid_charge': 'maybe' })).status === 400 && (await call('PUT', '/settings', { 'energy.demand_charge_per_kw': '30' })).status === 200 && (await call('PUT', '/settings', { 'energy.demand_charge_per_kw': '32' })).status === 200);
+    check('root-zone limits settable', (await call('PUT', '/settings', { 'substrate.drain_min_pct': '25' })).status === 200 && (await call('GET', '/root-zone-checks')).body.limits.drain_min === 25 && (await call('PUT', '/settings', { 'substrate.drain_min_pct': '20' })).status === 200);
+  }
+  // ---------------- Package G: executive dashboard, greenhouse performance, labour productivity, reports (SRS 3.19, 9.1, 10.2) ----------------
+  {
+    const ex = (await call('GET', '/dashboard/executive')).body;
+    check('executive dashboard totals', ex.totals && ex.totals.greenhouses >= 1 && ex.totals.farms >= 1 && typeof ex.totals.active_cycles === 'number', ex.totals);
+    check('executive dashboard parts', Array.isArray(ex.climate) && ex.water.days.length === 14 && ex.water.water_m3.length === 14 && ex.equipment.devices.length > 0 && ex.production.orders.length > 0, Object.keys(ex || {}));
+    check('executive harvest forecast covers 6 weeks', ex.forecast && ex.forecast.weeks.length === 6, ex.forecast);
+    check('executive dashboard shows finance and energy to admin', ex.finance && typeof ex.finance.revenue === 'number' && ex.energy && typeof ex.energy.month_kwh === 'number');
+    const vtG = (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token;
+    const agG = (await call('POST', '/auth/login', { username: 'agronomist', password: PW })).body.token;
+    const exv = (await call('GET', '/dashboard/executive', null, vtG)).body;
+    check('executive dashboard leaves finance out without finance permission', exv.totals && exv.finance === null && exv.health !== undefined, exv.finance);
+
+    const from = new Date(Date.now() - 29 * 864e5).toISOString().slice(0, 10), to = new Date().toISOString().slice(0, 10);
+    const gp = (await call('GET', '/analytics/greenhouses?days=30')).body;
+    check('greenhouse performance rows with a 0-100 score', gp.rows && gp.rows.length >= 1 && gp.rows.every(function (r) { return r.score === null || (r.score >= 0 && r.score <= 100); }), gp.rows && gp.rows[0]);
+    const prv = (await call('POST', '/report-templates/preview', { definition: { dataset: 'harvests', measures: [{ col: 'quantity_kg', agg: 'sum' }] }, period_start: gp.period.from, period_end: gp.period.to })).body;
+    const hvKg = prv.rows && prv.rows[0] ? Number(prv.rows[0]['Total Quantity (kg)'] || 0) : -1;
+    const gpKg = gp.rows.reduce(function (s, r) { return s + r.harvest_kg; }, 0);
+    check('greenhouse performance harvest equals the custom report total', Math.abs(gpKg - hvKg) < 1, { gp: gpKg, custom: hvKg });
+    const lb = (await call('GET', '/analytics/labor?days=30')).body;
+    check('labour productivity totals add up', lb.kpis && Math.abs(lb.rows.reduce(function (s, r) { return s + r.attendance_h; }, 0) - lb.kpis.attendance_h) < 1 && lb.rows.every(function (r) { return r.utilisation_pct === null || r.utilisation_pct <= 100; }), lb.kpis);
+
+    // standard reports, including the new types, in every format
+    const types = (await call('GET', '/reports')).body.types;
+    check('report types include summary, greenhouse, water, energy, labour, financial', ['summary', 'greenhouse', 'water', 'energy', 'labor', 'financial'].every(function (k) { return types.some(function (t) { return t.key === k && t.allowed; }); }), types.map(function (t) { return t.key; }));
+    let allOk = true; const bad = [];
+    for (const t of ['summary', 'production', 'greenhouse', 'environmental', 'water', 'energy', 'equipment', 'quality', 'inventory', 'labor', 'cost', 'financial', 'traceability']) {
+      const g = await call('POST', '/reports', { report_type: t, period_start: from, period_end: to, format: 'xlsx', language: 'en' });
+      if (g.status !== 201) { allOk = false; bad.push(t + ':' + g.status + ':' + JSON.stringify(g.body).slice(0, 120)); }
+    }
+    check('every report type generates', allOk, bad);
+    const sj = await call('POST', '/reports', { report_type: 'summary', period_start: from, period_end: to, format: 'json', language: 'en' });
+    const sp = sj.status === 201 ? (await call('GET', '/reports/' + sj.body.id + '/preview')).body : {};
+    check('period summary is written with findings', sp.sheets && sp.sheets.Findings && sp.sheets.Findings.length >= 4 && sp.sheets.Method, sp.sheets && Object.keys(sp.sheets));
+    const sz = await call('POST', '/reports', { report_type: 'summary', period_start: from, period_end: to, format: 'json', language: 'zh' });
+    const szp = sz.status === 201 ? (await call('GET', '/reports/' + sz.body.id + '/preview')).body : {};
+    check('period summary in Chinese', szp.sheets && szp.sheets['发现'] && szp.sheets['发现'].length >= 4, szp.sheets && Object.keys(szp.sheets));
+    const xr = await call('POST', '/reports', { report_type: 'energy', period_start: from, period_end: to, format: 'xml' });
+    const xd = xr.status === 201 ? await call('GET', '/reports/' + xr.body.id + '/download') : { body: '' };
+    check('XML export', xr.status === 201 && String(xd.body).indexOf('<?xml') === 0 && String(xd.body).indexOf('<sheet name="EndUse">') > 0, String(xd.body).slice(0, 80));
+    const jd = await call('GET', '/reports/' + sj.body.id + '/download');
+    check('JSON export', jd.body && jd.body.sheets && Array.isArray(jd.body.sheets.Findings), typeof jd.body);
+    check('unknown export format rejected', (await call('POST', '/reports', { report_type: 'production', period_start: from, period_end: to, format: 'docx' })).status === 400);
+    check('financial report needs finance permission', (await call('POST', '/reports', { report_type: 'financial', period_start: from, period_end: to }, agG)).status === 403);
+
+    // custom report templates
+    const dsA = (await call('GET', '/reports/datasets')).body.datasets.map(function (d) { return d.key; });
+    const dsV = (await call('GET', '/reports/datasets', null, vtG)).body.datasets.map(function (d) { return d.key; });
+    check('datasets follow permissions', dsA.indexOf('invoices') >= 0 && dsV.indexOf('invoices') < 0 && dsV.indexOf('harvests') >= 0, { admin: dsA, viewer: dsV });
+    check('template with an unknown column rejected', (await call('POST', '/report-templates', { name: 'Bad', definition: { dataset: 'harvests', columns: ['quantity_kg', 'h.quantity_kg; DROP TABLE users'] } })).status === 400);
+    check('sum of a text column rejected', (await call('POST', '/report-templates', { name: 'Bad', definition: { dataset: 'harvests', measures: [{ col: 'crop', agg: 'sum' }] } })).status === 400);
+    check('unknown filter operator rejected', (await call('POST', '/report-templates', { name: 'Bad', definition: { dataset: 'harvests', columns: ['crop'], filters: { conditions: [{ col: 'crop', op: 'or 1=1', value: 'x' }] } } })).status === 400);
+    check('filter value is a bound parameter', (await call('POST', '/report-templates/preview', { definition: { dataset: 'harvests', columns: ['crop'], filters: { conditions: [{ col: 'crop', op: 'eq', value: "x' OR '1'='1" }] } }, period_start: from, period_end: to })).body.rows.length === 0);
+    check('dataset needs its permission', (await call('POST', '/report-templates', { name: 'Inv', definition: { dataset: 'invoices', columns: ['inv_no'] } }, agG)).status === 403);
+    const tpl = await call('POST', '/report-templates', { name: 'Smoke energy by end use', definition: { dataset: 'energy', group_by: [{ col: 'end_use' }], measures: [{ col: 'kwh', agg: 'sum' }], sort: { col: 'sum_kwh', dir: 'desc' } }, format: 'csv', schedule: 'none' });
+    check('create custom report template', tpl.status === 201, tpl.body);
+    const tp = (await call('POST', '/report-templates/preview', { definition: { dataset: 'energy', group_by: [{ col: 'end_use' }], measures: [{ col: 'kwh', agg: 'sum' }], sort: { col: 'sum_kwh', dir: 'desc' } }, period_start: from, period_end: to })).body;
+    const vals = (tp.rows || []).map(function (r) { return r['Total kWh']; });
+    check('grouped preview sorted by total', vals.length >= 3 && vals.every(function (v, i) { return i === 0 || vals[i - 1] >= v; }), tp.rows);
+    const run = await call('POST', '/report-templates/' + tpl.body.id + '/run', { period_start: from, period_end: to });
+    check('run a template writes a report', run.status === 201 && (await call('GET', '/reports?template_id=' + tpl.body.id)).body.rows.length === 1, run.body);
+    const wk = await call('PUT', '/report-templates/' + tpl.body.id, { name: 'Smoke energy by end use', definition: { dataset: 'energy', group_by: [{ col: 'day', grain: 'week' }], measures: [{ col: 'kwh', agg: 'sum' }] }, format: 'xlsx', schedule: 'weekly' });
+    const tl = (await call('GET', '/report-templates')).body.rows.filter(function (t) { return t.id === tpl.body.id; })[0];
+    const np = tl && tl.next_period;
+    check('weekly schedule covers the last Monday-Sunday', wk.status === 200 && np && new Date(np.from + 'T12:00:00').getDay() === 1 && new Date(np.to + 'T12:00:00').getDay() === 0 && Math.round((new Date(np.to) - new Date(np.from)) / 864e5) === 6, np);
+    check('group by week only on dates', (await call('PUT', '/report-templates/' + tpl.body.id, { name: 'x', definition: { dataset: 'energy', group_by: [{ col: 'end_use', grain: 'week' }], measures: [{ col: 'kwh', agg: 'sum' }] } })).status === 400);
+    check('delete template keeps its reports', (await call('DELETE', '/report-templates/' + tpl.body.id)).status === 200 && (await call('GET', '/reports/' + run.body.id + '/preview')).status === 200);
+    check('viewer cannot create templates', (await call('POST', '/report-templates', { name: 'V', definition: { dataset: 'harvests', columns: ['crop'] } }, vtG)).status === 403);
+  }
+  // ---------------- Package H: platform: API reference, metrics, WebSocket, settings history, sensor health (SRS 8.1, 8.5, 10.1, IOT-011) ----------------
+  {
+    const vtH = (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token;
+    const mgH = (await call('POST', '/auth/login', { username: 'manager', password: PW })).body.token;
+    const oa = (await call('GET', '/openapi.json')).body;
+    const opCount = oa && oa.paths ? Object.keys(oa.paths).reduce(function (s, p) { return s + Object.keys(oa.paths[p]).length; }, 0) : 0;
+    check('API reference: OpenAPI 3 with every route', oa.openapi === '3.0.3' && opCount === oa['x-operations'] && opCount > 600 && Object.keys(oa.paths).every(function (p) { return p.indexOf('/api/') === 0; }), { ops: opCount });
+    const ch = oa.paths['/api/settings/changes/{id}/rollback'] || {};
+    check('API reference: path parameters, permission and summary', ch.post && ch.post['x-permission'] === 'settings:write' && ch.post.parameters[0].name === 'id' && ch.get['x-permission'] === 'settings:read' && ch.post.security.length === 1, ch);
+    check('API reference: public routes have no security', oa.paths['/api/auth/login'].post.security.length === 0 && oa.paths['/api/health'].get.security.length === 0);
+    check('API reference: routes grouped into modules', oa.tags.length >= 10 && oa.tags.length <= 16 && oa.tags.every(function (t) { return t.name !== 'Other'; }), oa.tags.map(function (t) { return t.name; }));
+    check('API reference: any signed-in user, not anonymous', (await call('GET', '/openapi.json', null, vtH)).status === 200 && (await call('GET', '/openapi.json', null, 'x.y.z')).status === 401);
+
+    await call('GET', '/greenhouses/1'); await call('GET', '/greenhouses/2');
+    const mt = (await call('GET', '/system/metrics?sort=count&limit=500')).body;
+    const ghRoute = mt.routes && mt.routes.find(function (r) { return r.method === 'GET' && r.path === '/api/greenhouses/:id'; });
+    check('metrics: timing per route pattern with percentiles', ghRoute && ghRoute.count >= 2 && ghRoute.p50_ms >= 0 && ghRoute.p95_ms >= ghRoute.p50_ms && ghRoute.max_ms >= ghRoute.p95_ms, ghRoute);
+    check('metrics: totals, per-minute series, event loop, memory, database, CPS', mt.totals.requests > 0 && mt.per_minute.length === 60 && mt.event_loop.p95_ms !== undefined && mt.memory_mb.rss > 0 && mt.database.ping_ms >= 0 && mt.cps.devices > 0, mt.totals);
+    check('metrics need settings:read', (await call('GET', '/system/metrics', null, vtH)).status === 403 && (await call('GET', '/system/metrics', null, mgH)).status === 200);
+    check('metrics reset needs settings:write', (await call('POST', '/system/metrics/reset', null, mgH)).status === 403);
+
+    // WebSocket live channel
+    const WebSocket = require('ws');
+    const wsBase = 'ws://' + BASE.host + ':' + BASE.port + '/api/ws';
+    const refused = await new Promise(function (res) { const w = new WebSocket(wsBase + '?token=bad'); w.on('unexpected-response', function (q, r) { res(r.statusCode); }); w.on('error', function () { res('error'); }); w.on('open', function () { w.close(); res('open'); }); });
+    check('WebSocket refuses a bad token', refused === 401, refused);
+    const wsRes = await new Promise(function (res) {
+      const got = { types: {}, protocol: null }; const w = new WebSocket(wsBase, ['ghn.v1', 'bearer.' + token]);
+      const done = function () { try { w.close(); } catch (e) { /* closed */ } res(got); };
+      const timer = setTimeout(done, 12000);
+      w.on('open', function () { got.protocol = w.protocol; w.send(JSON.stringify({ op: 'subscribe', topics: ['tick'] })); w.send(JSON.stringify({ op: 'ping', id: 42 })); w.send(JSON.stringify({ op: 'snapshot' })); w.send('not json'); });
+      w.on('message', function (m) { const x = JSON.parse(m); got.types[x.type] = (got.types[x.type] || 0) + 1; if (x.type === 'pong') got.pong = x.data.id; if (x.type === 'snapshot') got.snapDevices = x.data.devices.length; if (x.type === 'subscribed') got.topics = x.data.topics; if (x.type === 'tick' && got.pong) { clearTimeout(timer); done(); } });
+      w.on('error', function (e) { got.error = e.message; clearTimeout(timer); done(); });
+    });
+    check('WebSocket: subprotocol ghn.v1, hello, pong, snapshot, subscribe and a live tick', wsRes.protocol === 'ghn.v1' && wsRes.types.hello === 1 && wsRes.pong === 42 && wsRes.snapDevices > 0 && wsRes.topics.join() === 'tick' && wsRes.types.tick >= 1 && wsRes.types.error === 1, wsRes);
+    const live = (await call('GET', '/system/live')).body;
+    check('live channel status counts WebSocket sessions', live.ws && live.ws.opened >= 1 && live.ws.refused >= 1 && live.ws.topics.length === 5, live.ws);
+
+    // settings history and rollback
+    const keep = (await call('GET', '/settings')).body;
+    const s1 = (await call('PUT', '/settings', { 'retention.days': '200', 'vision.alert_pct': '33', _note: 'smoke H' })).body;
+    check('settings save records a numbered change', s1.change_id > 0 && s1.changed.length === 2, s1);
+    const same = (await call('PUT', '/settings', { 'retention.days': '200' })).body;
+    check('saving unchanged values records no change', same.change_id === null && same.changed.length === 0, same);
+    const s2 = (await call('PUT', '/settings', { 'retention.days': '210' })).body;
+    const hist = (await call('GET', '/settings/changes?key=retention')).body;
+    const c1 = hist.rows.find(function (r) { return r.id === s1.change_id; });
+    check('settings history lists old and new values', c1 && c1.note === 'smoke H' && c1.items.some(function (i) { return i.key === 'retention.days' && i.old_value === keep['retention.days'] && i.new_value === '200' && i.current === '210' && !i.is_current; }), c1);
+    const pv = (await call('GET', '/settings/changes/' + s1.change_id + '/rollback?mode=before')).body;
+    check('rollback preview: both keys back to the values before', pv.set.length === 2 && pv.set.some(function (x) { return x.key === 'retention.days' && x.from === '210' && x.to === keep['retention.days']; }), pv);
+    check('rollback needs settings:write', (await call('POST', '/settings/changes/' + s1.change_id + '/rollback', { mode: 'before' }, mgH)).status === 403);
+    const un = (await call('POST', '/settings/changes/' + s2.change_id + '/rollback', {})).body;
+    check('undo one change', un.change_id > s2.change_id && (await call('GET', '/settings')).body['retention.days'] === '200', un);
+    const rb = (await call('POST', '/settings/changes/' + s1.change_id + '/rollback', { mode: 'before' })).body;
+    const after = (await call('GET', '/settings')).body;
+    check('restore to before a change', rb.change_id > 0 && after['retention.days'] === keep['retention.days'] && after['vision.alert_pct'] === keep['vision.alert_pct'], { rb: rb, after: [after['retention.days'], after['vision.alert_pct']] });
+    const rbRow = (await call('GET', '/settings/changes?pageSize=1')).body.rows[0];
+    check('a rollback is itself a change that names what it reverts', rbRow.id === rb.change_id && rbRow.action === 'rollback' && rbRow.reverts_id === s1.change_id, rbRow);
+    check('rollback again changes nothing', (await call('POST', '/settings/changes/' + s1.change_id + '/rollback', { mode: 'before' })).body.change_id === null);
+    check('rollback of an unknown change is 404', (await call('POST', '/settings/changes/999999/rollback', {})).status === 404);
+
+    // sensor fault detection
+    const sh = (await call('GET', '/sensors/health?refresh=1')).body;
+    check('sensor health: series, rules and summary', Array.isArray(sh.series) && sh.series.length > 0 && sh.rules.temperature.stuck === true && sh.window_min === 15 && typeof sh.summary.ok === 'number', sh.summary);
+    check('sensor health readable with devices:read', (await call('GET', '/sensors/health', null, vtH)).status === 200);
+    const simSensor = (await call('GET', '/devices?device_type=sensor&pageSize=5')).body.rows.find(function (d) { return d.protocol === 'simulated'; });
+    check('test fault: only simulated sensors, known types', (await call('POST', '/simulation/devices/' + simSensor.id + '/fault', { fault: 'melted' })).status === 400 && (await call('POST', '/simulation/devices/' + simSensor.id + '/fault', { fault: 'stuck' }, vtH)).status === 403);
+    const tf = (await call('POST', '/simulation/devices/' + simSensor.id + '/fault', { fault: 'stuck' })).body;
+    const tfList = (await call('GET', '/sensors/health')).body.test_faults;
+    check('test fault set and listed', tf.ok && tfList.some(function (t) { return t.device_id === simSensor.id && t.fault === 'stuck'; }), tfList);
+    await call('POST', '/simulation/devices/' + simSensor.id + '/fault', { fault: 'none' });
+    check('test fault removed', !(await call('GET', '/sensors/health')).body.test_faults.some(function (t) { return t.device_id === simSensor.id; }));
+  }
+  // ---------------- Package H: local file import (SRS 10.1) ----------------
+  {
+    const vtI = (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token;
+    const b64 = function (s) { return Buffer.from(s, 'utf8').toString('base64'); };
+    const tg = (await call('GET', '/import/targets')).body;
+    const mt = tg.targets && tg.targets.find(function (t) { return t.key === 'materials'; });
+    check('import targets: master data and sensor history, with columns and lookups', tg.targets.length === 14 && mt && mt.allowed && mt.fields.some(function (f) { return f.name === 'category_id' && f.lookup === 'category_code' && f.required; }) && tg.targets.some(function (t) { return t.key === 'sensor_readings'; }), tg.targets && tg.targets.map(function (t) { return t.key; }));
+    const cat = (await call('GET', '/material-categories?pageSize=1')).body.rows[0];
+    const old = (await call('GET', '/materials?pageSize=1')).body.rows[0];
+    const stamp = String(Date.now()).slice(-6);
+    const csv = '﻿Code,Name,Category Code,Unit,Min Stock,Colour\n' +
+      'IMP-' + stamp + '-1,Coco slab 100 cm,' + cat.code + ',pcs,20,brown\n' +
+      'IMP-' + stamp + '-2,"Clips, tomato",' + cat.code + ',box,abc,\n' +
+      'IMP-' + stamp + '-3,Twine,NO-SUCH-CAT,roll,,\n' +
+      old.code + ',' + old.name + ' (renamed),' + cat.code + ',' + old.unit + ',,\n' +
+      'IMP-' + stamp + '-4,Trays 128,' + cat.code + ',pcs,0,\n';
+    const pv = (await call('POST', '/import/preview', { target: 'materials', file: b64(csv), filename: 'materials.csv' })).body;
+    check('import preview: columns mapped, unknown column ignored, lookups by code', pv.columns && pv.columns.some(function (c) { return c.column === 'Category Code' && c.field === 'category_id' && c.via === 'code'; }) && pv.ignored.join() === 'Colour' && pv.missing.length === 0, pv);
+    check('import preview: new, existing and invalid rows told apart', pv.counts.create === 2 && pv.counts.skip === 1 && pv.counts.error === 2 && pv.rows[1].errors[0].indexOf('min_stock must be a number') === 0 && /NO-SUCH-CAT/.test(pv.rows[2].errors[0]), pv.counts);
+    const before = (await call('GET', '/materials?pageSize=1&search=IMP-' + stamp)).body.total;
+    check('import preview writes nothing', before === 0, before);
+    const run = (await call('POST', '/import/run', { target: 'materials', file: b64(csv), filename: 'materials.csv' })).body;
+    check('import run: valid rows saved, invalid rows reported with their row number', run.counts && run.counts.created === 2 && run.counts.skipped === 1 && run.counts.failed === 2 && run.failures.map(function (f) { return f.row; }).join() === '3,4', run);
+    const made = (await call('GET', '/materials?pageSize=10&search=IMP-' + stamp)).body.rows;
+    check('imported records are normal records with the looked-up category', made.length === 2 && made.every(function (m) { return m.category_id === cat.id; }) && made.some(function (m) { return m.name === 'Coco slab 100 cm' && Number(m.min_stock) === 20; }), made);
+    const up = (await call('POST', '/import/run', { target: 'materials', mode: 'upsert', file: b64(csv), filename: 'materials.csv' })).body;
+    const renamed = (await call('GET', '/materials/' + old.id)).body;
+    check('import upsert updates existing codes', up.counts.updated === 3 && up.counts.created === 0 && renamed.name === old.name + ' (renamed)', up.counts);
+    await call('PUT', '/materials/' + old.id, { name: old.name });
+    check('import needs the write permission of the target', (await call('POST', '/import/run', { target: 'materials', file: b64(csv), filename: 'm.csv' }, vtI)).status === 403 && (await call('POST', '/import/preview', { target: 'users', file: b64(csv), filename: 'm.csv' })).status === 400);
+    const xl = require('xlsx'); const wb = xl.utils.book_new();
+    xl.utils.book_append_sheet(wb, xl.utils.aoa_to_sheet([['code', 'name', 'supplier_type', 'country'], ['IMPS-' + stamp, 'Seed House ' + stamp, 'seeds', 'NL'], ['IMPS2-' + stamp, 'Bad Type', 'magic', 'NL']]), 'Suppliers');
+    const sup = (await call('POST', '/import/run', { target: 'suppliers', file: xl.write(wb, { type: 'buffer', bookType: 'xlsx' }).toString('base64'), filename: 'suppliers.xlsx' })).body;
+    check('import from XLSX with enum check', sup.counts && sup.counts.created === 1 && sup.counts.failed === 1 && /supplier_type must be one of/.test(sup.failures[0].message), sup);
+    const snow = (await call('GET', '/devices?search=SNOW&pageSize=1')).body.rows[0];
+    const t1 = new Date(Date.now() - 3 * 3600e3 - new Date().getTimezoneOffset() * 60e3).toISOString().slice(0, 16).replace('T', ' ');
+    const sr = (await call('POST', '/import/run', { target: 'sensor_readings', file: b64('device_code,metric,value,unit,recorded_at\n' + snow.code + ',snow_load,12.5,kg/m2,' + t1 + '\n' + snow.code + ',snow_load,13,kg/m2,' + t1.slice(0, 10) + ' 99:00\nNO-DEV,snow_load,1,kg/m2,' + t1 + '\n'), filename: 'history.csv' })).body;
+    const rd = (await call('GET', '/devices/' + snow.id + '/readings?hours=24')).body.rows.filter(function (x) { return x.source === 'imported'; });
+    check('sensor history import: stored as source imported, bad rows refused', sr.counts && sr.counts.created === 1 && sr.counts.failed === 2 && rd.length === 1 && Number(rd[0].value) === 12.5, { sr: sr, rd: rd });
+  }
+  // ---------------- Package H: site time zones (control.clock) ----------------
+  {
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    check('site with an unknown time zone refused', (await call('POST', '/sites', { farm_id: 1, code: 'TZ-X', name: 'tz', country: 'CN', timezone: 'UTC+8', currency: 'CNY' })).status === 400);
+    check('control.clock accepts only server or site', (await call('PUT', '/settings', { 'control.clock': 'moon' })).status === 400 && (await call('PUT', '/settings', { 'system.timezone': 'GMT+8x' })).status === 400);
+    const c0 = (await call('GET', '/cps/clock')).body;
+    check('clock overview: server zone, each greenhouse with its site zone and time', c0.mode === 'server' && typeof c0.server_tz === 'string' && c0.greenhouses.length >= 1 && c0.greenhouses.every(function (g) { return g.control_clock === 'server' && /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/.test(g.site_time); }), c0);
+    // a schedule due now on the site clock: starts only when control follows the site clock (unless both clocks agree)
+    const g0 = c0.greenhouses.filter(function (g) { return g.timezone; })[0];
+    const zs = (await call('GET', '/zones?greenhouse_id=' + g0.id + '&pageSize=50')).body.rows;
+    const zz = zs[zs.length - 1];
+    const toS = function (hms) { const p = hms.split(':').map(Number); return p[0] * 3600 + p[1] * 60 + p[2]; };
+    const fromS = function (s) { s = ((s % 86400) + 86400) % 86400; const p = function (n) { return String(n).padStart(2, '0'); }; return p(Math.floor(s / 3600)) + ':' + p(Math.floor(s / 60) % 60) + ':' + p(s % 60); };
+    const siteNow = toS(g0.site_time.slice(11)); const serverNow = toS(c0.server_time.slice(11));
+    const apart = Math.abs(((siteNow - serverNow) % 86400 + 86400) % 86400) > 600 && siteNow > 120 && siteNow < 86000;
+    const pl = await call('POST', '/irrigation-plans', { greenhouse_id: g0.id, zone_id: zz.id, crop_label: 'site clock test', start_time: fromS(siteNow - 60), duration_min: 3, enabled: true });
+    check('test plan at the site time created', ok(pl), pl.body);
+    const runOf = async function () { const ir = (await call('GET', '/irrigation/' + g0.id)).body; return (ir.plans || []).filter(function (p) { return p.id === pl.body.id && p.run_id; })[0]; };
+    if (apart) { await sleep(7000); check('server clock: a plan due on the site clock does not start', !(await runOf())); }
+    const sv = await call('PUT', '/settings', { 'control.clock': 'site' });
+    const c1 = (await call('GET', '/cps/clock')).body;
+    check('control follows the site clock after the switch', ok(sv) && c1.mode === 'site' && c1.greenhouses.filter(function (g) { return g.id === g0.id; })[0].control_clock === 'site', c1);
+    let run = null; for (let i = 0; i < 12 && !run; i++) { await sleep(1000); run = await runOf(); }
+    check('site clock: the plan starts (or is skipped with a reason) and is filed on the site\'s date', !!run && ['running', 'completed', 'skipped', 'aborted'].indexOf(run.run_status) >= 0, run);
+    if (run && run.run_status === 'running') await call('POST', '/irrigation/runs/' + run.run_id + '/stop');
+    await call('DELETE', '/irrigation-plans/' + pl.body.id);
+    check('back to the server clock', ok(await call('PUT', '/settings', { 'control.clock': 'server' })) && (await call('GET', '/cps/clock')).body.mode === 'server');
+  }
+  // ---------------- Package H: device communication log and IP camera capture (SRS 10.1) ----------------
+  {
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const devsC = (await call('GET', '/greenhouses/' + gh[0].id + '/devices')).body.rows;
+    const sen = devsC.filter(function (d) { return d.device_type === 'sensor' && d.protocol === 'simulated'; })[0];
+    const pad = devsC.filter(function (d) { return d.subtype === 'cooling_pad'; })[0];
+    const cl = (await call('GET', '/devices/' + sen.id + '/comm-log')).body;
+    check('communication log: reads of a sensor with data and timing', cl.entries.length >= 3 && cl.entries[0].dir === 'read' && cl.entries[0].ok && /=/.test(cl.entries[0].detail) && typeof cl.entries[0].ms === 'number' && cl.stats.ok >= 3, cl.stats);
+    const pl = (await call('GET', '/devices/' + pad.id + '/comm-log?dir=write')).body;
+    check('communication log: commands written to an actuator', pl.entries.length >= 1 && pl.entries.every(function (e) { return e.dir === 'write'; }) && /^on|^off/.test(pl.entries[pl.entries.length - 1].detail), pl.entries.slice(0, 3));
+    check('communication log: unknown direction refused, viewer can read', (await call('GET', '/devices/' + sen.id + '/comm-log?dir=x')).status === 400 && (await call('GET', '/devices/' + sen.id + '/comm-log', null, (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token)).status === 200);
+    // a stand-in IP camera on this machine: serves one PNG still image
+    const { PNG } = require('pngjs'); const im = new PNG({ width: 96, height: 64 });
+    for (let i = 0; i < 96 * 64; i++) { const leaf = (i % 96) > 20 && (i % 96) < 76; im.data[i * 4] = leaf ? 50 : 120; im.data[i * 4 + 1] = leaf ? 150 : 100; im.data[i * 4 + 2] = leaf ? 40 : 80; im.data[i * 4 + 3] = 255; }
+    const still = PNG.sync.write(im); let hits = 0;
+    const camSrv = require('http').createServer(function (req, res) { hits++; if (req.url === '/snap.png') { res.writeHead(200, { 'Content-Type': 'image/png' }); res.end(still); } else { res.writeHead(404); res.end(); } });
+    await new Promise(function (r) { camSrv.listen(0, '127.0.0.1', r); });
+    const camUrl = 'http://127.0.0.1:' + camSrv.address().port;
+    try {
+      const base = { code: 'CAM-' + String(Date.now()).slice(-6), name: 'Smoke camera', device_type: 'camera', subtype: 'camera', greenhouse_id: gh[0].id, protocol: 'camera' };
+      check('camera: RTSP stream URL refused', (await call('POST', '/devices', Object.assign({}, base, { address: 'rtsp://127.0.0.1/stream' }))).status === 400);
+      check('camera: password in the URL refused', (await call('POST', '/devices', Object.assign({}, base, { address: 'http://admin:pw@127.0.0.1/snap.png' }))).status === 400);
+      check('camera: capture interval under 5 min refused', (await call('POST', '/devices', Object.assign({}, base, { address: camUrl + '/snap.png', register_map: '{"interval_min":1}' }))).status === 400);
+      const cd = await call('POST', '/devices', Object.assign({}, base, { address: camUrl + '/snap.png', register_map: '{"interval_min":0,"analyse":true}' }));
+      check('camera registered', ok(cd), cd.body);
+      const tc = (await call('POST', '/devices/' + cd.body.id + '/test')).body;
+      check('camera: test connection returns the still image without storing it', tc.ok && /^data:image\/png;base64,/.test(tc.image) && /96×64/.test(tc.note) && (await call('GET', '/vision/images?device_id=' + cd.body.id)).body.rows.length === 0, tc.note || tc.error);
+      const cp = await call('POST', '/devices/' + cd.body.id + '/capture');
+      check('camera: capture now stores a Crop Vision photo with size and analysis', ok(cp) && cp.body.width === 96 && cp.body.height === 64 && (cp.body.analysis ? typeof cp.body.analysis.canopy_pct === 'number' : !!cp.body.analysis_error), cp.body);
+      const vi = (await call('GET', '/vision/images?device_id=' + cd.body.id)).body.rows;
+      check('camera: photo listed under the camera, source camera, in its greenhouse', vi.length === 1 && vi[0].id === cp.body.id && vi[0].source === 'camera' && vi[0].greenhouse_id === gh[0].id && vi[0].device_id === cd.body.id, vi[0]);
+      const ccl = (await call('GET', '/devices/' + cd.body.id + '/comm-log')).body;
+      check('camera: capture in the communication log', ccl.entries[0].ok && /PNG 96×64/.test(ccl.entries[0].detail) && /photo #/.test(ccl.entries[0].detail), ccl.entries[0]);
+      check('camera: viewer cannot capture', (await call('POST', '/devices/' + cd.body.id + '/capture', null, (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token)).status === 403);
+      check('camera: capture refused for a non-camera device', (await call('POST', '/devices/' + sen.id + '/capture')).status === 400);
+      await call('PUT', '/devices/' + cd.body.id, { address: camUrl + '/gone.png' });
+      const bad1 = await call('POST', '/devices/' + cd.body.id + '/capture');
+      check('camera: a failing snapshot URL is reported (502) and logged as an error', bad1.status === 502 && /HTTP 404/.test(bad1.body.message) && (await call('GET', '/devices/' + cd.body.id + '/comm-log?errors=1')).body.entries.length === 1, bad1.body);
+      check('camera: the stand-in was asked each time', hits === 3, hits);
+      await call('DELETE', '/vision/images/' + cp.body.id);
+      await call('DELETE', '/devices/' + cd.body.id);
+    } finally { camSrv.close(); }
+  }
+  // ---------------- Package I: weed, plant identification, fruit size and plant height models (SRS 3.8) ----------------
+  {
+    console.log('Package I: weed, plant id, fruit size, plant height');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const os = require('os'); const fs = require('fs'); const path = require('path');
+    const MP = require('../tools/model-package'); const PNG = require('pngjs').PNG;
+    const solid = function (rgb) { const p = new PNG({ width: 48, height: 48 }); for (let i = 0; i < 48 * 48; i++) { const n = (i * 7919) % 17 - 8; for (let c = 0; c < 3; c++) p.data[4 * i + c] = Math.max(0, Math.min(255, rgb[c] + n)); p.data[4 * i + 3] = 255; } return 'data:image/png;base64,' + PNG.sync.write(p).toString('base64'); };
+    const tl = (await call('GET', '/image-models/tasks')).body.rows;
+    const tk = function (t) { return tl.filter(function (x) { return x.task === t; })[0] || {}; };
+    check('new image tasks: weed and plant id (classes), fruit size in mm and plant height in cm (measurements)', tk('weed').type === 'class' && tk('plant_id').type === 'class' && tk('fruit_size').type === 'measure' && tk('fruit_size').unit === 'mm' && tk('plant_height').unit === 'cm' && tl.length === 10, tl);
+    const pid = (await call('GET', '/image-models/plant_id/overview')).body;
+    check('plant id labels: the crop catalogue plus weed and not identified', pid.labels.some(function (l) { return l.code === 'CR-002' && l.type === 'crop'; }) && pid.labels.some(function (l) { return l.code === 'WEED'; }) && pid.labels.some(function (l) { return l.code === 'UNKNOWN'; }), pid.labels.length);
+    const wo = (await call('GET', '/image-models/weed/overview')).body;
+    check('weed labels: none, low, medium, high', ['NONE', 'LOW', 'MEDIUM', 'HIGH'].every(function (c) { return wo.labels.some(function (l) { return l.code === c; }); }), wo.labels);
+    const fo = (await call('GET', '/image-models/fruit_size/overview')).body;
+    check('measurement task overview: unit, plausible range and error limit', fo.type === 'measure' && fo.unit === 'mm' && fo.range[0] === 1 && fo.range[1] === 500 && fo.max_error === 0.1, fo);
+    const tomato = (await call('GET', '/batches?pageSize=200')).body.rows.filter(function (b) { return b.crop_name === 'Tomato'; })[0];
+    // [rgb, weed, plant, size mm, height cm]; truth sizes and heights are the test models' output +/- 2 %
+    const set = [[40, 170, 40, 'HIGH', 'CR-004'], [225, 200, 30, 'LOW', 'CR-005'], [200, 40, 30, 'NONE', 'CR-002'], [50, 160, 50, 'HIGH', 'CR-004'], [220, 190, 40, 'LOW', 'CR-005'], [210, 50, 40, 'NONE', 'CR-002']];
+    const ids = [];
+    for (let i = 0; i < set.length; i++) {
+      const s = set[i];
+      const r = await call('POST', '/vision/images', { data: solid(s), greenhouse_id: gh[0].id, batch_id: i === 0 && tomato ? tomato.id : null, analyse: false, notes: 'package I smoke' });
+      ids.push(r.body.id);
+      const size = Math.round((10 + 60 * s[0] / 255) * (i % 2 ? 1.02 : 0.98) * 10) / 10, height = Math.round((5 + 100 * s[1] / 255) * (i % 2 ? 0.98 : 1.02) * 10) / 10;
+      await call('PUT', '/image-models/weed/images/' + r.body.id + '/confirm', { value: s[3] });
+      await call('PUT', '/image-models/plant_id/images/' + r.body.id + '/confirm', { value: s[4] });
+      await call('PUT', '/image-models/fruit_size/images/' + r.body.id + '/confirm', { value: size });
+      await call('PUT', '/image-models/plant_height/images/' + r.body.id + '/confirm', { value: height });
+    }
+    check('fruit size outside 1-500 mm refused; plant height must be a number', (await call('PUT', '/image-models/fruit_size/images/' + ids[0] + '/confirm', { value: 0 })).status === 400 && (await call('PUT', '/image-models/fruit_size/images/' + ids[0] + '/confirm', { value: 900 })).status === 400 && (await call('PUT', '/image-models/plant_height/images/' + ids[0] + '/confirm', { value: 'tall' })).status === 400);
+    check('unknown weed level and unknown crop refused', (await call('PUT', '/image-models/weed/images/' + ids[0] + '/confirm', { value: 'LOTS' })).status === 400 && (await call('PUT', '/image-models/plant_id/images/' + ids[0] + '/confirm', { value: 'CR-NOPE' })).status === 400);
+    const ph = (await call('GET', '/image-models/plant_height/overview')).body.dataset;
+    check('measured heights summarised with their unit, one decimal kept', ph.confirmed >= 6 && ph.unit === 'cm' && ph.max > 60 && ph.min > 15, ph);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ghn-ti-'));
+    const keys = MP.keygen('smoke-pkg-i', tmp);
+    check('publisher key trusted', ok(await call('POST', '/diagnosis/publishers', { name: 'Smoke package I publisher', public_key_pem: keys.public_pem })));
+    const pk = function (task, change) { const t = MP.testTaskModel(task); if (change) change(t.card); const f = path.join(tmp, task + (change ? '-bad' : '') + '.ghnmodel'); fs.writeFileSync(f, JSON.stringify(MP.pack(t.onnx, t.card, fs.readFileSync(keys.private, 'utf8')))); return f; };
+    const badUnit = await call('POST', '/diagnosis/models/import', { path: pk('fruit_size', function (c) { c.unit = 'cm'; }) });
+    check('measurement package with the wrong unit refused', badUnit.status === 400 && /unit/.test(badUnit.body.message), badUnit.body);
+    const m = {};
+    for (const t of ['weed', 'plant_id', 'fruit_size', 'plant_height']) m[t] = (await call('POST', '/diagnosis/models/import', { path: pk(t) })).body;
+    check('signed weed, plant id, size and height packages imported', ['weed', 'plant_id', 'fruit_size', 'plant_height'].every(function (t) { return m[t].id && m[t].signature === 'verified' && m[t].kind === t; }), m);
+    await call('PUT', '/settings', { 'ai.diagnosis_min_validation': '6' });
+    const v = {};
+    for (const t of Object.keys(m)) v[t] = (await call('POST', '/diagnosis/models/' + m[t].id + '/validate')).body;
+    check('weed and plant id validated on confirmed photos', v.weed.passed && v.weed.accuracy === 1 && v.plant_id.passed && v.plant_id.accuracy === 1, [v.weed.accuracy, v.plant_id.accuracy]);
+    check('size and height validated: error in mm / cm and percent', v.fruit_size.passed && v.fruit_size.unit === 'mm' && v.fruit_size.mape > 0 && v.fruit_size.mape <= 0.1 && v.plant_height.passed && v.plant_height.unit === 'cm', [v.fruit_size, v.plant_height].map(function (x) { return { n: x.n, mae: x.mae, mape: x.mape, passed: x.passed }; }));
+    await call('PUT', '/settings', { 'ai.measure_max_mape': '0.005' });
+    const vs = (await call('POST', '/diagnosis/models/' + m.fruit_size.id + '/validate')).body;
+    check('size fails validation under a stricter error limit (ai.measure_max_mape)', vs.passed === false, vs.mape);
+    await call('PUT', '/settings', { 'ai.measure_max_mape': '0.1' });
+    await call('POST', '/diagnosis/models/' + m.fruit_size.id + '/validate');
+    check('activate the four models', (await Promise.all(Object.keys(m).map(function (t) { return call('POST', '/diagnosis/models/' + m[t].id + '/activate', {}); }))).every(ok));
+    const rw = (await call('POST', '/image-models/weed/images/' + ids[0] + '/run')).body;
+    check('green ground -> high weed cover, with what to check', rw.top && rw.top[0].code === 'HIGH' && rw.test_only === true && /scouting/.test(rw.verify_en), rw.top);
+    const rp = (await call('POST', '/image-models/plant_id/images/' + ids[0] + '/run')).body;
+    check('plant id: lettuce seen on a tomato batch is flagged as a mix-up', !tomato || (rp.top[0].code === 'CR-004' && rp.batch_mismatch === true && /batch is CR-002/.test(rp.verify_en)), rp);
+    const rp2 = (await call('POST', '/image-models/plant_id/images/' + ids[2] + '/run')).body;
+    check('plant id without a batch: no mix-up flag', rp2.top[0].code === 'CR-002' && rp2.batch_mismatch === undefined, rp2.top);
+    const rf = (await call('POST', '/image-models/fruit_size/images/' + ids[2] + '/run')).body;
+    check('fruit size in mm with validated error and how photos must be taken', rf.unit === 'mm' && Math.abs(rf.value - (10 + 60 * 200 / 255)) < 3 && rf.mae === v.fruit_size.mae && rf.out_of_range === false && /30 cm away/.test(rf.verify_en), rf);
+    const rh = (await call('POST', '/image-models/plant_height/images/' + ids[0] + '/run')).body;
+    check('plant height in cm', rh.unit === 'cm' && Math.abs(rh.value - (5 + 100 * 170 / 255)) < 4, rh);
+    const hrow = (await call('GET', '/image-models/plant_height/images?state=confirmed')).body.rows.filter(function (x) { return x.id === ids[0]; })[0];
+    check('height stored on the photo next to the measured height', hrow && Number(hrow.truth) > 0 && hrow.result && hrow.result.value === rh.value, hrow);
+    const ex = await call('POST', '/image-models/fruit_size/export');
+    check('size training set exported with value_mm column', ok(ex) && ex.body.images >= 6 && /^image_id,file,value_mm,/.test(fs.readFileSync(path.join(ex.body.dir, 'labels.csv'), 'utf8')), ex.body);
+    for (const t of Object.keys(m)) await call('POST', '/diagnosis/models/' + m[t].id + '/retire');
+    await call('PUT', '/settings', { 'ai.diagnosis_min_validation': '30' });
+    try { fs.rmdirSync(tmp, { recursive: true }); } catch (e) { /* temporary keys */ }
+  }
+  // ---------------- SRS 3.7 AIH-007: disease progression ----------------
+  {
+    console.log('AIH-007: disease progression');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const code = 'PRG' + String(Date.now()).slice(-5);
+    const np = await call('POST', '/pests', { code: code, name_en: 'Progression test mildew', name_zh: '进程测试霉病', kind: 'disease', hosts: 'vegetables', rule: { _: -3 }, is_active: true });
+    check('test disease added to the catalogue', ok(np), np.body);
+    const ymd = function (back) { return new Date(Date.now() - back * 86400000 - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10); };
+    const zs = (await call('GET', '/zones?greenhouse_id=' + gh[1].id + '&pageSize=50')).body.rows;
+    const pts = [[20, 0, 0, 0], [14, 1, 5, 0], [10, 1, 8, 1], [7, 2, 14, 0], [7, 1, 6, 1], [3, 3, 25, 0], [3, 2, 15, 1], [0, 3, 32, 0], [0, 2, 20, 1]];
+    for (const q of pts) await call('POST', '/scouting-records', { greenhouse_id: gh[1].id, zone_id: zs[q[3]].id, observed_on: ymd(q[0]), pest_code: code, severity: q[1], incidence_pct: q[2] });
+    const tr = await call('POST', '/pest-treatments', { greenhouse_id: gh[1].id, pest_code: code, method: 'biological', product_name: 'Smoke progression test', applied_at: ymd(8) + ' 09:00:00', notes: 'smoke test' });
+    check('treatment recorded for the test disease', ok(tr), tr.body);
+    const dpr = (await call('GET', '/disease-progression?days=30&pest_code=' + code)).body;
+    const o = dpr.outbreaks && dpr.outbreaks[0];
+    check('one outbreak for the greenhouse and pest, found 14 days ago (one episode after a clean check)', dpr.outbreaks.length === 1 && o.greenhouse_id === gh[1].id && o.episodes === 1 && o.first_seen === ymd(14) && o.last_checked === ymd(0), o && { first: o.first_seen, last: o.last_checked });
+    check('series: one point per scouting day with highest severity, mean incidence and zones', o.series.length === 6 && o.series[0].severity === 0 && o.series[3].severity === 2 && o.series[3].incidence === 10 && o.series[3].zones === 2 && o.series[5].incidence === 26, o.series);
+    check('rising, with incidence rate per week, spread from 1 to 2 zones', o.trend === 'rising' && o.incidence_per_week > 5 && o.zones_first === 1 && o.zones_latest === 2 && o.latest.severity === 3, { trend: o.trend, rate: o.incidence_per_week, zones: [o.zones_first, o.zones_latest] });
+    check('AUDPC (incidence and severity) and relative AUDPC between 0 and 1', o.audpc_incidence > 100 && o.audpc_severity > 10 && o.relative_audpc > 0 && o.relative_audpc < 1, [o.audpc_incidence, o.audpc_severity, o.relative_audpc]);
+    check('treatment on the curve with incidence before and after', o.treatments.length === 1 && o.treatments[0].before && o.treatments[0].before.incidence === 8 && o.treatments[0].after && o.treatments[0].after.date === ymd(3) && o.treatments[0].change_pp === 12, o.treatments);
+    check('summary counts rising outbreaks; rules reported', dpr.summary.rising === 1 && dpr.rules.unchecked_days === 14, dpr.summary);
+    await call('POST', '/scouting-records', { greenhouse_id: gh[1].id, zone_id: zs[0].id, observed_on: ymd(0), pest_code: code, severity: 0, incidence_pct: 0 });
+    await call('POST', '/scouting-records', { greenhouse_id: gh[1].id, zone_id: zs[1].id, observed_on: ymd(0), pest_code: code, severity: 0, incidence_pct: 0 });
+    const d2 = (await call('GET', '/disease-progression?days=30&pest_code=' + code)).body;
+    check('still rising while today\'s highest severity stays above 0', d2.outbreaks[0].trend === 'rising');
+    const all = (await call('GET', '/scouting-records?pest_code=' + code + '&pageSize=50')).body.rows.filter(function (x) { return x.observed_on === ymd(0) || String(x.observed_on).slice(0, 10) === ymd(0); });
+    for (const x of all) if (x.severity > 0) await call('DELETE', '/scouting-records/' + x.id);
+    const d3 = (await call('GET', '/disease-progression?days=30&pest_code=' + code)).body;
+    check('nothing found on the last check: resolved, hidden with include_resolved=0', d3.outbreaks[0].trend === 'resolved' && (await call('GET', '/disease-progression?days=30&include_resolved=0&pest_code=' + code)).body.outbreaks.length === 0, d3.outbreaks[0] && d3.outbreaks[0].trend);
+    check('viewer can read progression; days limited to 14-365', (await call('GET', '/disease-progression?days=5', null, (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token)).body.days === 14 && (await call('GET', '/disease-progression?days=9999')).body.days === 365);
+  }
+  // ---------------- SRS 6.5 / 11.2-6: server heartbeat to field controllers ----------------
+  {
+    console.log('Server heartbeat (watchdog)');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    check('heartbeat period validated', (await call('PUT', '/settings', { 'control.heartbeat_s': '900' })).status === 400);
+    await call('PUT', '/settings', { 'control.heartbeat_s': '1' });
+    const gh0 = (await call('GET', '/greenhouses')).body.rows[0];
+    const wd = await call('POST', '/devices', { code: 'WDG-SMK-' + String(Date.now()).slice(-5), name: 'Smoke heartbeat output', device_type: 'controller', subtype: 'watchdog', greenhouse_id: gh0.id, protocol: 'simulated' });
+    check('watchdog device registered', ok(wd), wd.body);
+    let hb = null; for (let i = 0; i < 6; i++) { await sleep(3000); hb = (await call('GET', '/cps/heartbeat')).body; const e = (hb.devices || []).filter(function (x) { return x.device_id === wd.body.id; })[0]; if (e && e.last_ok_at) break; }
+    const e1 = hb && (hb.devices || []).filter(function (x) { return x.device_id === wd.body.id; })[0];
+    check('heartbeat counter written to the watchdog device', hb && hb.enabled && hb.period_s === 1 && hb.recommended_timeout_s === 3 && e1 && e1.last_ok_at && e1.last_seq > 0 && e1.fails === 0, hb);
+    await sleep(6000);
+    const e2 = ((await call('GET', '/cps/heartbeat')).body.devices || []).filter(function (x) { return x.device_id === wd.body.id; })[0];
+    check('heartbeat counter keeps changing', e2 && e1 && e2.last_seq !== e1.last_seq, [e1 && e1.last_seq, e2 && e2.last_seq]);
+    const cl = (await call('GET', '/devices/' + wd.body.id + '/comm-log')).body;
+    check('heartbeat writes in the communication log', (cl.rows || cl.entries || []).some(function (x) { return x.dir === 'write' && /heartbeat/.test(x.detail || ''); }), cl.rows ? cl.rows.slice(0, 2) : cl);
+    await call('POST', '/simulation/devices/' + wd.body.id + '/disconnect');
+    let al = false; for (let i = 0; i < 10 && !al; i++) { await sleep(3000); al = ((await call('GET', '/alarms?status=open')).body.rows || []).some(function (a) { return a.alarm_key === 'watchdog:' + wd.body.id; }); }
+    check('heartbeat not delivered: major alarm after 3 failures', al);
+    await call('POST', '/simulation/devices/' + wd.body.id + '/reconnect');
+    let cleared = false; for (let i = 0; i < 8 && !cleared; i++) { await sleep(3000); cleared = !((await call('GET', '/alarms?status=open')).body.rows || []).some(function (a) { return a.alarm_key === 'watchdog:' + wd.body.id; }); }
+    check('alarm cleared when the heartbeat is delivered again', cleared);
+    await call('PUT', '/settings', { 'control.heartbeat_s': '10' });
+    await call('DELETE', '/devices/' + wd.body.id);
+  }
+  // ---------------- SRS 7: data scope by site / farm ----------------
+  {
+    console.log('Data scope by site and farm');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const tag = String(Date.now()).slice(-5);
+    const site1 = (await call('GET', '/sites/1')).body;
+    const s2 = await call('POST', '/sites', Object.assign({}, site1, { id: undefined, code: 'SCP-' + tag, name: 'Scope test site' }));
+    const g2 = ok(s2) ? await call('POST', '/greenhouses', { site_id: s2.body.id, code: 'GH-SCP-' + tag, name: 'Scope test greenhouse', length_m: 10, width_m: 10, height_m: 4, area_m2: 100 }) : { status: 0, body: {} };
+    const z2 = ok(g2) ? await call('POST', '/zones', { greenhouse_id: g2.body.id, code: 'ZS' + tag, name: 'Scope zone', zone_type: 'production', area_m2: 50 }) : { status: 0, body: {} };
+    check('second site with a greenhouse and zone', ok(s2) && ok(g2) && ok(z2), [s2.body, g2.body, z2.body]);
+    const role = ((await call('GET', '/roles')).body.rows || (await call('GET', '/roles')).body).filter(function (r) { return r.code === 'greenhouse_manager'; })[0];
+    const un = 'scope_' + tag;
+    const cu = await call('POST', '/users', { username: un, password: 'Scope12345x', display_name: 'Scope test', role_id: role.id, site_id: 1 });
+    check('user created with default scope "site"', ok(cu));
+    const sl = await call('POST', '/auth/login', { username: un, password: 'Scope12345x' });
+    const st = sl.body.token;
+    const ghl = (await call('GET', '/greenhouses?pageSize=100', null, st)).body.rows || [];
+    check('site user lists only the greenhouses of their site', ghl.length > 0 && ghl.every(function (g) { return g.site_id === 1; }) && !ghl.some(function (g) { return g.id === g2.body.id; }), ghl.map(function (g) { return g.code; }));
+    check('another site\'s greenhouse is refused', (await call('GET', '/greenhouses/' + g2.body.id, null, st)).status === 403 && (await call('GET', '/climate/' + g2.body.id, null, st)).status === 403);
+    check('filter naming another site\'s greenhouse is refused', (await call('GET', '/zones?greenhouse_id=' + g2.body.id, null, st)).status === 403);
+    const zl = (await call('GET', '/zones?pageSize=500', null, st)).body.rows || [];
+    check('zone list without the other site', zl.length > 0 && !zl.some(function (z) { return z.id === z2.body.id; }));
+    check('another site\'s zone cannot be read, changed or deleted', (await call('GET', '/zones/' + z2.body.id, null, st)).status === 403 && (await call('PUT', '/zones/' + z2.body.id, { name: 'hijack' }, st)).status === 403 && (await call('DELETE', '/zones/' + z2.body.id, null, st)).status === 403);
+    check('creating a record in another site\'s greenhouse is refused', (await call('POST', '/zones', { greenhouse_id: g2.body.id, code: 'ZX' + tag, name: 'x', zone_type: 'production' }, st)).status === 403);
+    check('own site still works', ok(await call('GET', '/climate/' + ghl[0].id, null, st)));
+    check('access scope validated', (await call('PUT', '/users/' + cu.body.id, { access_scope: 'planet' })).status === 400);
+    if (site1.farm_id) {
+      await call('PUT', '/users/' + cu.body.id, { access_scope: 'farm' });
+      const ghf = (await call('GET', '/greenhouses?pageSize=100', null, st)).body.rows || [];
+      check('farm scope sees every site of the farm', ghf.some(function (g) { return g.id === g2.body.id; }));
+    }
+    check('administrator sees every site', ((await call('GET', '/greenhouses?pageSize=100')).body.rows || []).some(function (g) { return g.id === g2.body.id; }));
+    await call('PUT', '/users/' + cu.body.id, { is_active: false });
+    if (z2.body.id) await call('DELETE', '/zones/' + z2.body.id);
+    if (g2.body.id) await call('DELETE', '/greenhouses/' + g2.body.id);
+    if (s2.body.id) await call('DELETE', '/sites/' + s2.body.id);
+  }
+  // ---------------- CRM-007 schedules, new sensor metrics, misting, drain meter, stock valuation ----------------
+  {
+    console.log('Cultivation schedules, sensor metrics, misting, drain meter, costing');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const cs0 = (await call('GET', '/crop-schedules')).body;
+    check('demo cultivation schedules listed', cs0.rows && cs0.rows.length > 0 && cs0.activity_types.indexOf('pruning') >= 0, cs0.rows && cs0.rows.length);
+    const bt = ((await call('GET', '/batches?status=in_progress&pageSize=200')).body.rows || []).filter(function (b) { return new Date(String(b.start_date).slice(0, 10) + 'T00:00:00').getTime() <= Date.now() - 864e5; })[0];
+    check('a growing batch exists', !!bt);
+    if (bt) {
+      check('schedule ending before it starts refused', (await call('POST', '/crop-schedules', { crop_id: bt.crop_id, activity_type: 'pruning', title: 'x', first_day: 10, last_day: 5 })).status === 400);
+      const age = Math.round((Date.now() - new Date(String(bt.start_date).slice(0, 10) + 'T00:00:00').getTime()) / 864e5);
+      const sc = await call('POST', '/crop-schedules', { crop_id: bt.crop_id, activity_type: 'thinning', title: 'Smoke thinning', first_day: Math.max(0, age), every_days: 2, last_day: age + 6, labour_hours: 1.5 });
+      check('schedule created', ok(sc), sc.body);
+      const g1 = await call('POST', '/crop-schedules/generate', { batch_id: bt.id, horizon_days: 7 });
+      const mine = (g1.body.created || []).length;
+      check('tasks created from the schedule for the next days', ok(g1) && mine >= 3, g1.body);
+      const g2 = await call('POST', '/crop-schedules/generate', { batch_id: bt.id, horizon_days: 7 });
+      check('generating again creates no duplicates', ok(g2) && g2.body.created.length === 0, g2.body);
+      const tk = ((await call('GET', '/operation-tasks?task_type=crop_work&pageSize=200')).body.rows || []).filter(function (t) { return t.batch_id === bt.id && /Smoke thinning/.test(t.title); });
+      check('crop-work tasks on the batch with greenhouse and plan', tk.length === mine && tk.every(function (t) { return t.greenhouse_id === bt.greenhouse_id && t.status === 'pending'; }), tk.slice(0, 2));
+      check('schedule shows its task count', ((await call('GET', '/crop-schedules?crop_id=' + bt.crop_id)).body.rows || []).some(function (r) { return r.id === sc.body.id && Number(r.tasks) === mine; }));
+      for (const t of tk) await call('DELETE', '/operation-tasks/' + t.id);
+      check('delete schedule', ok(await call('DELETE', '/crop-schedules/' + sc.body.id)));
+    }
+    const gh0 = (await call('GET', '/greenhouses')).body.rows[0];
+    const rw = await call('POST', '/automation-rules', { greenhouse_id: gh0.id, name: 'Close vents in strong wind', metric: 'wind_speed', operator: '>', threshold: 12, target_subtype: 'roof_vent', command: 'close', enabled: false });
+    const rm = await call('POST', '/automation-rules', { greenhouse_id: gh0.id, name: 'Mist when dry', metric: 'humidity', operator: '<', threshold: 55, target_subtype: 'mist_system', command: 'on', enabled: false });
+    check('rules on wind speed and for misting / fogging accepted', ok(rw) && ok(rm), [rw.body, rm.body]);
+    if (rw.body.id) await call('DELETE', '/automation-rules/' + rw.body.id);
+    if (rm.body.id) await call('DELETE', '/automation-rules/' + rm.body.id);
+    const vr = (await call('GET', '/settings')).body['cps.valid_ranges'];
+    check('valid ranges for radiation, pressure, wind, rain and leaf sensors', /solar_radiation/.test(vr) && /leaf_wetness/.test(vr) && /wind_speed/.test(vr), vr && vr.slice(0, 80));
+    const so = (await call('GET', '/substrate/overview?greenhouse_id=' + gh0.id)).body;
+    check('root-zone overview has the drain-meter series', Array.isArray(so.drain_meter), Object.keys(so));
+    check('stock valuation setting validated', (await call('PUT', '/settings', { 'inventory.costing': 'fifo-ish' })).status === 400 && ok(await call('PUT', '/settings', { 'inventory.costing': 'average' })));
+  }
+  // ---------------- SRS 3.18 maintenance: spare parts, service history, lifecycle; 8.3 security events ----------------
+  {
+    console.log('Maintenance parts, service history, lifecycle, security events');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const dev = ((await call('GET', '/devices?pageSize=50')).body.rows || []).filter(function (x) { return x.device_type !== 'sensor'; })[0];
+    const mat = ((await call('GET', '/materials?pageSize=200')).body.rows || []).filter(function (x) { return Number(x.current_stock) >= 5; })[0];
+    const wo = await call('POST', '/maintenance-orders', { device_id: dev.id, issue: 'Smoke: replace belt', mtype: 'CM', priority: 'medium', status: 'open' });
+    check('work order for parts', ok(wo), wo.body);
+    const s0 = Number(mat.current_stock); const c0 = Number((await call('GET', '/maintenance-orders/' + wo.body.id)).body.cost);
+    check('issuing more than the stock is refused', (await call('POST', '/maintenance-orders/' + wo.body.id + '/parts', { material_id: mat.id, quantity: s0 + 1000 })).status === 400);
+    const ip = await call('POST', '/maintenance-orders/' + wo.body.id + '/parts', { material_id: mat.id, quantity: 2 });
+    check('part issued from stock to the work order', ok(ip) && ip.body.material_txn_id > 0, ip.body);
+    const s1 = Number((await call('GET', '/materials/' + mat.id)).body.current_stock);
+    const pl = (await call('GET', '/maintenance-orders/' + wo.body.id + '/parts')).body;
+    check('stock down, part listed, cost added to the order', Math.abs(s0 - 2 - s1) < 0.001 && pl.rows.length === 1 && Math.abs(Number(pl.order.cost) - c0 - Math.round(2 * Number(mat.unit_cost) * 100) / 100) < 0.011, [s0, s1, pl.order.cost, c0, mat.unit_cost]);
+    check('part returned to stock', ok(await call('DELETE', '/maintenance-orders/' + wo.body.id + '/parts/' + pl.rows[0].id)) && Math.abs(Number((await call('GET', '/materials/' + mat.id)).body.current_stock) - s0) < 0.001);
+    await call('POST', '/maintenance-orders/' + wo.body.id + '/parts', { material_id: mat.id, quantity: 1 });
+    await call('PUT', '/maintenance-orders/' + wo.body.id, { status: 'completed', downtime_hours: 1.5 });
+    check('no parts on a completed work order', (await call('POST', '/maintenance-orders/' + wo.body.id + '/parts', { material_id: mat.id, quantity: 1 })).status === 409);
+    const sh = (await call('GET', '/devices/' + dev.id + '/service-history')).body;
+    check('device service history with the order, parts and totals', sh.orders && sh.orders.some(function (o) { return o.id === wo.body.id && Number(o.parts) === 1; }) && sh.totals.orders >= 1 && sh.totals.downtime_hours >= 1.5, sh.totals);
+    const old = { install_date: dev.install_date ? String(dev.install_date).slice(0, 10) : null, expected_life_years: dev.expected_life_years || null, replacement_cost: dev.replacement_cost || null };
+    check('device lifecycle fields saved', ok(await call('PUT', '/devices/' + dev.id, { install_date: '2010-03-01', expected_life_years: 8, replacement_cost: 1200 })));
+    const lc = (await call('GET', '/equipment/lifecycle')).body;
+    const lr = lc.rows.filter(function (x) { return x.id === dev.id; })[0];
+    check('lifecycle: past its expected life -> replace, in the replacement budget', lr && lr.life_status === 'replace' && lr.remaining_years < 0 && lc.summary.replace >= 1 && lc.summary.replacement_budget >= 1200, lr);
+    await call('PUT', '/devices/' + dev.id, old);
+    const se = (await call('GET', '/security-events?event_type=login_failed&pageSize=10')).body;
+    check('security events listed and filtered', se.rows && se.rows.length > 0 && se.rows.every(function (x) { return x.event_type === 'login_failed'; }), se.rows && se.rows[0]);
+    const vt = (await call('POST', '/auth/login', { username: 'viewer', password: PW })).body.token;
+    check('viewer cannot read security events', (await call('GET', '/security-events', null, vt)).status === 403);
+  }
+  // ---------------- SRS 3.10 reorder alarm: stock below the minimum raises stock:<material>, restocking clears it ----------------
+  {
+    console.log('Reorder (low-stock) alarm');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const mat = ((await call('GET', '/materials?pageSize=200')).body.rows || []).filter(function (x) { return x.status === 'active' && Number(x.current_stock) > 0 && Number(x.current_stock) >= Number(x.min_stock); })[0];
+    const min0 = Number(mat.min_stock);
+    check('minimum raised above the stock', ok(await call('PUT', '/materials/' + mat.id, { min_stock: Number(mat.current_stock) + 100 })));
+    const c1 = await call('POST', '/purchasing/stock-alerts/check', {});
+    const open1 = ((await call('GET', '/alarms?status=open')).body.rows || []).filter(function (a) { return a.alarm_key === 'stock:' + mat.id; });
+    check('low-stock alarm raised', ok(c1) && c1.body.raised >= 1 && open1.length === 1 && open1[0].level === 'minor', [c1.body, open1.length]);
+    check('second check does not duplicate it', (await call('POST', '/purchasing/stock-alerts/check', {})).body.raised === 0);
+    await call('PUT', '/materials/' + mat.id, { min_stock: min0 });
+    const c2 = await call('POST', '/purchasing/stock-alerts/check', {});
+    const open2 = ((await call('GET', '/alarms?status=open')).body.rows || []).filter(function (a) { return a.alarm_key === 'stock:' + mat.id; });
+    check('alarm cleared once the stock is at the minimum', c2.body.cleared >= 1 && open2.length === 0, c2.body);
+    check('the check needs a signed-in user', [401, 403].indexOf((await call('POST', '/purchasing/stock-alerts/check', {}, 'bad-token')).status) >= 0);
+  }
+  // ---------------- PRM-008 rejected products: reason codes, disposition, rejection rate ----------------
+  {
+    console.log('Rejected products');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const s0 = (await call('GET', '/harvest/rejections/summary')).body;
+    check('rejection summary with demo data', s0.count > 0 && s0.by_reason.length > 0 && s0.rejection_pct !== null && s0.rejection_pct < 20, s0);
+    const hv = ((await call('GET', '/harvest/records?pageSize=50')).body.rows || []).filter(function (h) { return Number(h.quantity_kg) > 10; })[0];
+    check('unknown reason code refused', (await call('POST', '/product-rejections', { batch_id: hv.batch_id, rejected_on: hv.harvested_on.slice(0, 10), quantity_kg: 1, reason_code: 'bad_luck' })).status === 400);
+    check('more than the harvest picked refused', (await call('POST', '/product-rejections', { batch_id: hv.batch_id, harvest_id: hv.id, rejected_on: hv.harvested_on.slice(0, 10), quantity_kg: Number(hv.quantity_kg) + 1, reason_code: 'decay' })).status === 400);
+    check('recovered kg only for downgrade or rework', (await call('POST', '/product-rejections', { batch_id: hv.batch_id, rejected_on: hv.harvested_on.slice(0, 10), quantity_kg: 2, reason_code: 'decay', disposition: 'discard', recovered_kg: 1 })).status === 400);
+    const cr = await call('POST', '/product-rejections', { batch_id: hv.batch_id, harvest_id: hv.id, rejected_on: hv.harvested_on.slice(0, 10), quantity_kg: 3.5, reason_code: 'sunscald', disposition: 'downgrade', recovered_kg: 2 });
+    const crRow = ok(cr) ? (await call('GET', '/product-rejections/' + cr.body.id)).body : {};
+    check('rejection recorded with a number', ok(cr) && /^RJ-\d{6}-\d{4}$/.test(crRow.rejection_no || ''), crRow);
+    const s1 = (await call('GET', '/harvest/rejections/summary')).body;
+    const sun = s1.by_reason.filter(function (x) { return x.key === 'sunscald'; })[0];
+    check('summary counts it by reason', s1.count === s0.count + 1 && sun && sun.kg >= 3.5 && Math.abs(s1.recovered_kg - s0.recovered_kg - 2) < 0.01, [s0.count, s1.count, sun]);
+    check('filter by reason', ((await call('GET', '/product-rejections?reason_code=sunscald')).body.rows || []).every(function (x) { return x.reason_code === 'sunscald'; }));
+    check('rejection deleted', ok(await call('DELETE', '/product-rejections/' + cr.body.id)));
+  }
+  // ---------------- CRM-004 planting material; irrigation materials category ----------------
+  {
+    console.log('Seeds, seedlings and planting material');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const pl = (await call('GET', '/materials?planting=1&pageSize=200')).body.rows || [];
+    check('planting filter returns seeds and seedlings only', pl.length >= 4 && pl.every(function (m) { return m.category_code === 'SEEDS' || m.category_code === 'PLANT'; }) && pl.some(function (m) { return m.category_code === 'PLANT'; }));
+    const gr = pl.filter(function (m) { return m.propagation === 'grafted'; })[0];
+    check('grafted seedlings carry variety and take rate', gr && gr.variety_name && Number(gr.germination_pct) > 0, gr);
+    const ir = (await call('GET', '/materials?category_code=IRRIG')).body.rows || [];
+    check('irrigation materials category in use', ir.length >= 3);
+    check('unknown propagation type refused', (await call('PUT', '/materials/' + gr.id, { propagation: 'magic' })).status === 400);
+    check('germination over 100 % refused', (await call('PUT', '/materials/' + gr.id, { germination_pct: 120 })).status === 400);
+    check('take rate updated', ok(await call('PUT', '/materials/' + gr.id, { germination_pct: 93.5 })) && Number((await call('GET', '/materials/' + gr.id)).body.germination_pct) === 93.5);
+  }
+  // ---------------- AIH-008 treatment recommendations from the treatment register ----------------
+  {
+    console.log('Treatment advice');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const reg = (await call('GET', '/treatment-products?pageSize=100')).body;
+    check('demo treatment register', reg.total >= 10, reg.total);
+    const todayIso = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+    const batch = ((await call('GET', '/batches?pageSize=100&status=in_progress')).body.rows || []).filter(function (b) { return Number(b.area_m2) > 0 && String(b.start_date).slice(0, 10) <= todayIso && !b.harvest_date; })[0];
+    check('batches filter by greenhouse', ((await call('GET', '/batches?pageSize=50&greenhouse_id=' + batch.greenhouse_id)).body.rows || []).every(function (b) { return Number(b.greenhouse_id) === Number(batch.greenhouse_id); }));
+    const a = (await call('GET', '/ai/treatment-advice?pest=THRIPS&batch_id=' + batch.id + '&severity=1')).body;
+    check('advice ranks register options for the batch', a.pest && a.pest.code === 'THRIPS' && a.options.length >= 2 && a.options[0].rank === 1 && a.batch && a.batch.id === batch.id, a);
+    check('low severity puts non-chemical first', a.ipm_first === true && (a.options.filter(function (o) { return o.usable; })[0] || {}).method !== 'chemical');
+    const bio = a.options.filter(function (o) { return o.method === 'biological'; })[0];
+    check('quantity for the batch area and a treatment prefill', bio && bio.need && bio.need.qty > 0 && bio.prefill.batch_id === batch.id && bio.prefill.pest_code === 'THRIPS', bio);
+    // a product with a 300-day PHI is blocked for a growing batch
+    const np = await call('POST', '/treatment-products', { pest_code: 'THRIPS', method: 'chemical', product_name: 'Smoke long-PHI product', active_ingredient: 'testium', moa_group: 'IRAC 99', dose: 1, dose_unit: 'ml/L', water_l_per_100m2: 100, rei_hours: 12, phi_days: 300 });
+    check('register entry added', ok(np), np.body);
+    const a2 = (await call('GET', '/ai/treatment-advice?pest=THRIPS&batch_id=' + batch.id)).body;
+    const lp = a2.options.filter(function (o) { return o.product_name === 'Smoke long-PHI product'; })[0];
+    check('PHI past the expected harvest blocks the option', lp && !lp.usable && lp.blocked.some(function (b) { return b.code === 'phi'; }) && a2.options[a2.options.length - 1].product_name === 'Smoke long-PHI product', lp);
+    check('concentration without spray volume refused', (await call('POST', '/treatment-products', { pest_code: 'THRIPS', method: 'chemical', product_name: 'X', dose: 1, dose_unit: 'g/L' })).status === 400);
+    check('unknown pest refused in the register', (await call('POST', '/treatment-products', { pest_code: 'NOPE', method: 'cultural', product_name: 'X' })).status === 400);
+    const ov = (await call('GET', '/ai/treatment-advice')).body;
+    check('without a pest: register overview per pest', (ov.pests || []).some(function (p) { return p.code === 'THRIPS' && p.options >= 2; }), ov);
+    check('unknown pest is 404 for advice', (await call('GET', '/ai/treatment-advice?pest=NOPE')).status === 404);
+    check('register entry deleted', ok(await call('DELETE', '/treatment-products/' + np.body.id)));
+  }
+  // ---------------- Climate prediction (SRS 4.2.8) ----------------
+  {
+    console.log('Climate forecast');
+    const cf = await call('GET', '/ai/climate-forecast?hours=24');
+    const t = cf.body.metrics && cf.body.metrics.temperature;
+    check('climate forecast for 24 h with a backtest', cf.status === 200 && t && t.points.length === 24 && t.backtest && t.backtest.days >= 3 && t.backtest.mae > 0, cf.body && t && t.backtest);
+    check('forecast beats holding the last value for humidity', cf.body.metrics.humidity && cf.body.metrics.humidity.backtest && cf.body.metrics.humidity.backtest.mae < cf.body.metrics.humidity.backtest.mae_persistence, cf.body.metrics.humidity && cf.body.metrics.humidity.backtest);
+    check('hours limited to 48', (await call('GET', '/ai/climate-forecast?hours=99')).status === 400);
+    const g1 = ((await call('GET', '/greenhouses?pageSize=1')).body.rows || [])[0];
+    check('integer maximum enforced (scouting severity 0-4)', (await call('POST', '/scouting-records', { greenhouse_id: g1.id, observed_on: day(0), pest_code: 'APHID', severity: 9 })).status === 400);
+    check('unknown greenhouse 404', (await call('GET', '/ai/climate-forecast?greenhouse_id=999999')).status === 404);
+  }
+  // ---------------- Production cost prediction (SRS 3.13) ----------------
+  {
+    console.log('Cost forecast');
+    const cf = (await call('GET', '/ai/cost-forecast')).body;
+    const r = (cf.rows || []).filter(function (x) { return x.predicted_total !== null; })[0];
+    check('cost forecast for growing batches', cf.rows && cf.rows.length > 0 && r && r.predicted_total >= r.cost_to_date && r.rate_per_m2_day > 0, cf.rows && cf.rows[0]);
+    check('cost per kg from predicted yield', r && r.predicted_kg > 0 && Math.abs(r.predicted_cost_per_kg - r.predicted_total / r.predicted_kg) < 0.02, r);
+    check('backtest reported', cf.backtest === null || (cf.backtest.batches >= 1 && cf.backtest.mape_pct >= 0), cf.backtest);
+    const one = (await call('GET', '/ai/cost-forecast?greenhouse_id=' + r.greenhouse_id)).body;
+    check('filter by greenhouse', one.rows.every(function (x) { return x.greenhouse_id === r.greenhouse_id; }) && one.rows.length >= 1);
+  }
+  // ---------------- AIH-009 image-based crop health history ----------------
+  {
+    console.log('Image inference history');
+    const hh = (await call('GET', '/vision/health-history?days=90')).body;
+    check('crop health history with growth trend', hh.photos > 0 && hh.analysed > 0 && Array.isArray(hh.series) && hh.trend && 'canopy_pp_per_week' in hh.trend, { p: hh.photos, a: hh.analysed, i: hh.inferences, t: hh.trend });
+    check('history days limited', (await call('GET', '/vision/health-history?days=2')).status === 400);
+  }
+  // ---------------- per-device poll interval ----------------
+  {
+    console.log('Device poll interval');
+    const ok = function (r) { return r.status >= 200 && r.status < 300; };
+    const sen = ((await call('GET', '/devices?pageSize=100')).body.rows || []).filter(function (x) { return x.device_type === 'sensor' && x.protocol === 'simulated' && x.status === 'online'; })[0];
+    check('poll interval below the engine cycle refused', (await call('PUT', '/devices/' + sen.id, { poll_interval_s: 2 })).status === 400);
+    check('poll interval set', ok(await call('PUT', '/devices/' + sen.id, { poll_interval_s: 3600 })));
+    await sleep(7000); // let the engine pick it up and make its one read
+    const since = new Date().toISOString();
+    await sleep(16000);
+    const slow = ((await call('GET', '/devices/' + sen.id + '/comm-log?dir=read')).body.entries || []).filter(function (e) { return e.at > since; }).length;
+    check('device read once an hour is not read every cycle', slow === 0, slow);
+    check('poll interval cleared', ok(await call('PUT', '/devices/' + sen.id, { poll_interval_s: null })));
+    await sleep(6000);
+    const since2 = new Date().toISOString();
+    await sleep(11000);
+    const fast = ((await call('GET', '/devices/' + sen.id + '/comm-log?dir=read')).body.entries || []).filter(function (e) { return e.at > since2; }).length;
+    check('read every cycle again', fast >= 2, fast);
+  }
+  {
+    console.log('Schema history');
+    const r = await call('GET', '/system/schema');
+    const b = r.body || {};
+    check('schema history readable', r.status === 200 && Array.isArray(b.rows), r.status);
+    check('schema id is 12 hex characters', /^[0-9a-f]{12}$/.test(b.schema_id || ''), b.schema_id);
+    check('a start of this version and schema is recorded', (b.rows || []).some(function (x) { return x.app_version === b.app_version && x.schema_id === b.schema_id && x.status === 'ok'; }));
+    check('first start lists the tables it created', (b.rows || []).some(function (x) { return x.n_changes > 0 && Array.isArray(x.changes); }));
+  }
+  {
+    console.log('JSON and XML import');
+    const b64x = function (s) { return Buffer.from(s, 'utf8').toString('base64'); };
+    const cat = ((await call('GET', '/material-categories?pageSize=5')).body.rows || [])[0];
+    const st = String(Date.now()).slice(-7);
+    const json = JSON.stringify({ exported: 'smoke', materials: [{ code: 'JX-' + st + '-1', name: 'JSON slab', category_code: cat.code, unit: 'pcs', min_stock: 4 }, { code: 'JX-' + st + '-2', name: 'Bad', category_code: cat.code, unit: 'pcs', min_stock: 'x' }] });
+    const pj = (await call('POST', '/import/preview', { target: 'materials', file: b64x(json), filename: 'materials.json' })).body;
+    check('JSON import preview maps fields and finds the bad row', pj.counts && pj.counts.create === 1 && pj.counts.error === 1, pj.counts || pj);
+    const xml = '<?xml version="1.0"?><materials><material code="JX-' + st + '-3"><name>XML clips &amp; hooks</name><category_code>' + cat.code + '</category_code><unit>box</unit><min_stock>2</min_stock></material></materials>';
+    const rx = (await call('POST', '/import/run', { target: 'materials', file: b64x(xml), filename: 'materials.xml' })).body;
+    check('XML import creates the record', rx.counts && rx.counts.created === 1 && rx.counts.failed === 0, rx);
+    const got = ((await call('GET', '/materials?pageSize=5&search=JX-' + st + '-3')).body.rows || [])[0];
+    check('XML entities decoded and category looked up by code', got && got.name === 'XML clips & hooks' && got.category_id === cat.id, got);
+    const xxe = await call('POST', '/import/preview', { target: 'materials', file: b64x('<!DOCTYPE m [<!ENTITY e SYSTEM "file:///c:/windows/win.ini">]><m><x><name>&e;</name></x></m>'), filename: 'm.xml' });
+    check('XML with a DOCTYPE refused', xxe.status === 400 && /DOCTYPE/.test(xxe.body && xxe.body.message || ''), xxe.body);
+    const nest = await call('POST', '/import/preview', { target: 'materials', file: b64x('[{"code":"N","name":{"en":"x"}}]'), filename: 'm.json' });
+    check('nested JSON values refused', nest.status === 400, nest.status);
+  }
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })().catch(function (e) { console.error(e); process.exit(1); });

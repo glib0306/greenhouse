@@ -9,7 +9,9 @@ function clamp(x, a, b) { return Math.max(a, Math.min(b, x)); }
 function dayOfYear(d) { return Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 86400000); }
 
 /** Power draw (kW) of actuators when on - used for simulated energy metering. */
-const POWER_KW = { heater: 45, ventilation_fan: 1.5, circulation_fan: 0.8, cooling_pad: 3, grow_light: 20, dehumidifier: 4, co2_doser: 0.2, irrigation_pump: 5.5, fertigation_pump: 1.1, dosing_pump_a: 0.1, dosing_pump_b: 0.1, acid_pump: 0.1, roof_vent: 0.3, shade_curtain: 0.3, side_window: 0.3 };
+/** Actuator subtype -> end use for energy metering (energy_use_hourly); the 2 kW controller load is 'base'. */
+const END_USE = { heater: 'heating', cooling_pad: 'cooling', ventilation_fan: 'cooling', grow_light: 'lighting', irrigation_pump: 'pumping', fertigation_pump: 'pumping', dosing_pump_a: 'pumping', dosing_pump_b: 'pumping', acid_pump: 'pumping', circulation_fan: 'air', dehumidifier: 'air', mist_system: 'cooling', co2_doser: 'air', roof_vent: 'air', shade_curtain: 'air', side_window: 'air' };
+const POWER_KW = { heater: 45, ventilation_fan: 1.5, circulation_fan: 0.8, cooling_pad: 3, grow_light: 20, dehumidifier: 4, mist_system: 1.5, co2_doser: 0.2, irrigation_pump: 5.5, fertigation_pump: 1.1, dosing_pump_a: 0.1, dosing_pump_b: 0.1, acid_pump: 0.1, roof_vent: 0.3, shade_curtain: 0.3, side_window: 0.3 };
 
 /*
  * Fertigation (EC/pH) physics - see also analytics/fertigation.py, which trains the root-zone response model on the
@@ -71,7 +73,7 @@ class GreenhouseSim {
     const o = this.outside(new Date());
     this.s = { temperature: Math.max(o.temp + 15, 16), humidity: 70, co2: 450, light: 0, soil_moisture: 35, root_temperature: 18, tank_level: 72, nutrient_a_level: 65, nutrient_b_level: 68, water_flow: 0, irrigation_pressure: 0, power: 2, water_temperature: 14, snow_load: 0, supply_ec: 0.35, supply_ph: 7.0, drain_ec: 2.8, drain_ph: 6.3 };
     this.act = {}; // subtype -> number (0..1) aggregated across devices
-    this.energyKwh = 0; this.heatingKwh = 0; this.waterL = 0; this.nutrientL = 0;
+    this.energyKwh = 0; this.heatingKwh = 0; this.waterL = 0; this.nutrientL = 0; this.useKwh = {};
     this.leak = false;
     this.stock = Object.assign({}, DEFAULT_STOCK); // stock-tank contents (the fertigation controller sets them from the active recipe)
     this.rz = { ec: 2.8, ph: 6.3, W: 4.2, irrigating: false, dSum: 0, dEc: 0, dPh: 0 }; // root zone (slab) of a representative drip section
@@ -98,16 +100,18 @@ class GreenhouseSim {
     // Light
     const lightIn = o.light * 0.7 * (1 - 0.8 * a('shade_curtain')) + a('grow_light') * 15000;
     s.light = Math.max(0, lightIn * (1 + 0.01 * n * gauss()));
+    s.solar_radiation = Math.round(s.light / 120); s.par = Math.round(s.light * 0.0185); // for simulated pyranometer / PAR sensors
     // Temperature
     const loss = (o.temp - s.temperature) / 5400;
     const solar = (lightIn / 1000) * 0.00045 * (1 - 0.5 * a('shade_curtain'));
     const heat = a('heater') * 0.012;
-    const cool = a('cooling_pad') * 0.006 * Math.max(0, s.temperature - 12) / 15;
+    // evaporative cooling: pad wall, and high-pressure misting / fogging (works best in dry air)
+    const cool = a('cooling_pad') * 0.006 * Math.max(0, s.temperature - 12) / 15 + a('mist_system') * 0.004 * Math.max(0, s.temperature - 12) / 15 * Math.max(0, 100 - s.humidity) / 50;
     const ventLoss = vent * (o.temp - s.temperature) / 900;
     s.temperature += dt * (loss + solar + heat - cool + ventLoss) + 0.01 * n * gauss();
     // Humidity
     const transp = 0.0025 * (0.3 + s.light / 30000) * (s.temperature > 5 ? 1 : 0.2);
-    s.humidity += dt * (transp + a('cooling_pad') * 0.006 + (a('irrigation_pump') ? 0.002 : 0) - vent * (s.humidity - o.humidity) / 700 - a('dehumidifier') * 0.008) + 0.05 * n * gauss();
+    s.humidity += dt * (transp + a('cooling_pad') * 0.006 + (a('irrigation_pump') ? 0.002 : 0) - vent * (s.humidity - o.humidity) / 700 - a('dehumidifier') * 0.008 + a('mist_system') * 0.01 * Math.max(0, 98 - s.humidity) / 40) + 0.05 * n * gauss();
     s.humidity = clamp(s.humidity, 15, 99.5);
     // CO2
     s.co2 += dt * (-(s.light / 40000) * 0.06 + 0.01 + a('co2_doser') * 0.6 - vent * (s.co2 - o.co2) / 600) + 0.8 * n * gauss();
@@ -135,8 +139,9 @@ class GreenhouseSim {
     }
     this.stepFert(dt, a, irrigating, flow, n);
     // Energy
-    let kw = 2;
-    Object.keys(POWER_KW).forEach(function (k) { kw += (act[k] || 0) * POWER_KW[k]; });
+    let kw = 2; const use = this.useKwh || (this.useKwh = {});
+    use.base = (use.base || 0) + 2 * dt / 3600;
+    Object.keys(POWER_KW).forEach(function (k) { const p = (act[k] || 0) * POWER_KW[k]; kw += p; if (p) { const u = END_USE[k] || 'air'; use[u] = (use[u] || 0) + p * dt / 3600; } });
     s.power = kw * (1 + 0.01 * n * gauss());
     this.energyKwh += kw * dt / 3600;
     this.heatingKwh += a('heater') * POWER_KW.heater * dt / 3600;
@@ -209,6 +214,9 @@ const SENSOR_METRICS = {
   water_temp: [['water_temperature', '°C']],
   snow_load: [['snow_load', 'kPa']],
   weather_station: [['outdoor_temperature', '°C']],
+  // radiation: a pyranometer (W/m2, global radiation, ~1 W/m2 per 120 lx of daylight) and a quantum PAR sensor
+  pyranometer: [['solar_radiation', 'W/m2']],
+  par_sensor: [['par', 'umol/m2/s']],
   // Fertigation: supply (injection line) and drain EC / pH
   ec_supply: [['supply_ec', 'mS/cm']],
   ph_supply: [['supply_ph', 'pH']],
@@ -220,8 +228,11 @@ const VALID_RANGE = {
   temperature: [-40, 70], humidity: [0, 100], co2: [0, 10000], light: [0, 200000], soil_moisture: [0, 100], root_temperature: [-20, 60],
   tank_level: [0, 100], nutrient_a_level: [0, 100], nutrient_b_level: [0, 100], water_flow: [0, 1000], irrigation_pressure: [0, 16],
   power: [0, 5000], water_temperature: [-5, 60], snow_load: [0, 20], outdoor_temperature: [-50, 60],
+  solar_radiation: [0, 1500], outdoor_radiation: [0, 1500], par: [0, 3000], air_pressure: [800, 1100], pressure_diff: [-500, 500], air_speed: [0, 20],
+  wind_speed: [0, 75], wind_direction: [0, 360], rain: [0, 300], leaf_wetness: [0, 100], leaf_temperature: [-20, 60], drain_flow: [0, 1000], drain_volume: [0, 1e9],
+  energy_kwh: [0, 1e12], pv_power: [0, 100000], pv_energy_kwh: [0, 1e12],
   supply_ec: [0, 10], supply_ph: [2, 12], drain_ec: [0, 15], drain_ph: [2, 12]
 };
 
-module.exports = { DEFAULT_OUTDOOR: DEFAULT_OUTDOOR, OUTDOOR_RANGES: OUTDOOR_RANGES, normalizeOutdoor: normalizeOutdoor, GreenhouseSim: GreenhouseSim, SENSOR_METRICS: SENSOR_METRICS, VALID_RANGE: VALID_RANGE, POWER_KW: POWER_KW,
+module.exports = { END_USE: END_USE, DEFAULT_OUTDOOR: DEFAULT_OUTDOOR, OUTDOOR_RANGES: OUTDOOR_RANGES, normalizeOutdoor: normalizeOutdoor, GreenhouseSim: GreenhouseSim, SENSOR_METRICS: SENSOR_METRICS, VALID_RANGE: VALID_RANGE, POWER_KW: POWER_KW,
   DOSING: DOSING, EC_PER_GPL: EC_PER_GPL, FERT_ACID_PER_GPL: FERT_ACID_PER_GPL, ROOT: ROOT, DEFAULT_STOCK: DEFAULT_STOCK, carbonatePh: carbonatePh };

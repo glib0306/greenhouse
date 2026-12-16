@@ -1,12 +1,13 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { api, closeStream, setToken, getToken, setUnauthorizedHandler } from './api';
+import { setBaseCurrency } from './format';
 import { Appearance, DEFAULT_APPEARANCE, loadAppearance, saveAppearance, applyAppearance, systemTheme } from './appearance';
 
 /** The UI has exactly two languages: English and Simplified Chinese. Anything else falls back to English. */
 export type Lang = 'en' | 'zh';
 export const LANGS: { value: Lang; label: string }[] = [{ value: 'en', label: 'English' }, { value: 'zh', label: '简体中文' }];
 export function toLang(v: any): Lang { return /^zh/i.test(String(v || '')) ? 'zh' : 'en'; }
-export type User = { id: number; username: string; display_name: string; role: string; language: Lang; theme: 'dark' | 'light'; unit_system: 'metric' | 'imperial'; permissions: string[] };
+export type User = { id: number; username: string; display_name: string; role: string; language: Lang; theme: 'dark' | 'light'; unit_system: 'metric' | 'imperial'; permissions: string[]; base_currency?: string };
 
 type Ctx = {
   user: User | null; ready: boolean; lang: Lang; theme: 'dark' | 'light'; units: 'metric' | 'imperial';
@@ -45,7 +46,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
   const refreshUser = useCallback(async () => {
     if (!getToken()) { setUser(null); return; }
-    try { const me = await api<User>('/auth/me'); setUser(me); applyPrefs(me); } catch (e) { setUser(null); }
+    try { const me = await api<User>('/auth/me'); setBaseCurrency(me.base_currency); setUser(me); applyPrefs(me); } catch (e) { setUser(null); }
   }, []);
 
   useEffect(() => {

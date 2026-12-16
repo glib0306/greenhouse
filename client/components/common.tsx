@@ -35,7 +35,13 @@ export const METRIC: Record<string, { en: string; zh: string; unit: string; digi
   water_temperature: { en: 'Water Temp.', zh: '水温', unit: '°C', digits: 1 }, snow_load: { en: 'Snow Load', zh: '雪荷载', unit: 'kPa', digits: 2 }, outdoor_temperature: { en: 'Outdoor Temp.', zh: '室外温度', unit: '°C', digits: 1 },
   par: { en: 'PAR', zh: '光合有效辐射', unit: 'µmol/m²/s', digits: 0 }, dli_lag: { en: 'DLI behind schedule', zh: 'DLI 落后计划', unit: 'mol/m²', digits: 2 },
   supply_ec: { en: 'Supply EC', zh: '供液EC', unit: 'mS/cm', digits: 2 }, supply_ph: { en: 'Supply pH', zh: '供液pH', unit: 'pH', digits: 2 },
-  drain_ec: { en: 'Drain EC', zh: '回液EC', unit: 'mS/cm', digits: 2 }, drain_ph: { en: 'Drain pH', zh: '回液pH', unit: 'pH', digits: 2 }
+  drain_ec: { en: 'Drain EC', zh: '回液EC', unit: 'mS/cm', digits: 2 }, drain_ph: { en: 'Drain pH', zh: '回液pH', unit: 'pH', digits: 2 },
+  solar_radiation: { en: 'Solar Radiation', zh: '太阳辐射', unit: 'W/m²', digits: 0 }, outdoor_radiation: { en: 'Outdoor Radiation', zh: '室外辐射', unit: 'W/m²', digits: 0 },
+  air_pressure: { en: 'Air Pressure', zh: '气压', unit: 'hPa', digits: 1 }, pressure_diff: { en: 'Pressure Difference', zh: '室内外压差', unit: 'Pa', digits: 1 },
+  air_speed: { en: 'Air Speed', zh: '风速（室内）', unit: 'm/s', digits: 2 }, wind_speed: { en: 'Wind Speed', zh: '室外风速', unit: 'm/s', digits: 1 }, wind_direction: { en: 'Wind Direction', zh: '风向', unit: '°', digits: 0 },
+  rain: { en: 'Rain', zh: '降雨', unit: 'mm/h', digits: 1 }, leaf_wetness: { en: 'Leaf Wetness', zh: '叶面湿润', unit: '%', digits: 0 }, leaf_temperature: { en: 'Leaf Temp.', zh: '叶温', unit: '°C', digits: 1 },
+  drain_flow: { en: 'Drain Flow', zh: '回液流量', unit: 'L/min', digits: 2 }, drain_volume: { en: 'Drain Volume', zh: '回液累计', unit: 'L', digits: 1 },
+  energy_kwh: { en: 'Energy Counter', zh: '电能累计', unit: 'kWh', digits: 1 }, pv_power: { en: 'PV Power', zh: '光伏功率', unit: 'kW', digits: 1 }, pv_energy_kwh: { en: 'PV Energy Counter', zh: '光伏累计', unit: 'kWh', digits: 1 }
 };
 
 /** A live environment value with unit conversion and its data-source label. Missing data shows "—", never a placeholder number. */

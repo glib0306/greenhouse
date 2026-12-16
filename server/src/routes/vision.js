@@ -6,6 +6,7 @@
 const { Router, bad, notFound } = require('../lib/http');
 const { requirePerm, audit } = require('../lib/auth');
 const db = require('../db');
+const { coerce } = require('../lib/resource');
 const vision = require('../lib/vision');
 
 const r = new Router();
@@ -21,7 +22,7 @@ function imageData(s) {
   return { mime: png ? 'image/png' : 'image/jpeg', data: data, size: buf };
 }
 function pngSize(buf) { return buf.slice(0, 8).toString('hex') === '89504e470d0a1a0a' ? { w: buf.readUInt32BE(16), h: buf.readUInt32BE(20) } : { w: null, h: null }; }
-const LIST = 'SELECT i.id, i.greenhouse_id, g.code AS greenhouse_code, i.zone_id, i.batch_id, b.batch_no, i.taken_at, i.width, i.height, i.source, i.use_for_training, (i.label_mask IS NOT NULL) AS labelled, ' +
+const LIST = 'SELECT i.id, i.greenhouse_id, g.code AS greenhouse_code, i.zone_id, i.device_id, i.batch_id, b.batch_no, i.taken_at, i.width, i.height, i.source, i.use_for_training, (i.label_mask IS NOT NULL) AS labelled, ' +
   'i.model_version, i.canopy_pct, i.symptom_pct, i.top_class, i.status, i.scouting_id, i.notes, i.created_at FROM crop_images i LEFT JOIN greenhouses g ON g.id=i.greenhouse_id LEFT JOIN batches b ON b.id=i.batch_id ';
 
 r.get('/vision/overview', requirePerm('ai:read'), async function () {
@@ -36,9 +37,21 @@ r.get('/vision/images', requirePerm('ai:read'), async function (req) {
   const w = []; const p = [];
   if (req.query.greenhouse_id) { w.push('i.greenhouse_id=?'); p.push(Number(req.query.greenhouse_id)); }
   if (req.query.source) { w.push('i.source=?'); p.push(String(req.query.source)); }
+  if (req.query.device_id) { w.push('i.device_id=?'); p.push(Number(req.query.device_id)); }
   if (req.query.alerts === '1') w.push("i.symptom_pct >= (SELECT IFNULL(MAX(svalue+0),3) FROM settings WHERE skey='vision.alert_pct')");
   const rows = await db.query(LIST + (w.length ? 'WHERE ' + w.join(' AND ') + ' ' : '') + 'ORDER BY i.id DESC LIMIT 200', p);
   return { rows: rows };
+});
+/** Every model result recorded for one photo, newest first (AIH-009). */
+r.get('/vision/images/:id/inferences', requirePerm('ai:read'), async function (req) {
+  const im = await db.one('SELECT id, greenhouse_id FROM crop_images WHERE id=?', [req.params.id]);
+  if (!im) throw notFound();
+  return { image_id: im.id, greenhouse_id: im.greenhouse_id, rows: await require('../lib/imageHistory').ofImage(im.id) };
+});
+/** Image-based crop health history and growth trend: ?greenhouse_id=&batch_id=&days=90 */
+r.get('/vision/health-history', requirePerm('ai:read'), async function (req) {
+  const q = req.query || {};
+  return require('../lib/imageHistory').health({ greenhouse_id: q.greenhouse_id && q.greenhouse_id !== 'all' ? coerce('greenhouse_id', { type: 'int' }, q.greenhouse_id) : null, batch_id: q.batch_id ? coerce('batch_id', { type: 'int' }, q.batch_id) : null, days: q.days ? coerce('days', { type: 'int', min: 7, max: 365 }, q.days) : 90 });
 });
 r.get('/vision/images/:id', requirePerm('ai:read'), async function (req) {
   const x = await db.one(LIST.replace(' FROM crop_images', ', i.mime, i.data, i.label_mask, i.analysis FROM crop_images') + 'WHERE i.id=?', [req.params.id]);

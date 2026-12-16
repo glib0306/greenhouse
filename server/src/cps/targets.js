@@ -17,6 +17,7 @@
  * Stored in climate_targets; a change is logged as an event.
  */
 const db = require('../db');
+const siteClock = require('../lib/siteClock');
 
 const DAY = 86400000;
 const ymd = function (v) { return v ? (v instanceof Date ? db.formatDate(v) : String(v)).slice(0, 10) : null; };
@@ -36,8 +37,22 @@ async function settingsOf() {
   return o;
 }
 
-/** Compute the targets of every greenhouse (no side effects). */
-async function compute() {
+/**
+ * Day/night strategy (climate_strategies): how far into the night the clock hour h is, 0 = day, 1 = night, with a linear
+ * ramp of ramp_min after night_start (cooling down) and after day_start (warming up). Hours wrap round midnight.
+ */
+function nightWeight(h, s) {
+  const dS = Number(s.day_start_h), nS = Number(s.night_start_h), r = Math.max(0, Number(s.ramp_min) || 0) / 60;
+  const since = function (x) { return ((h - x) % 24 + 24) % 24; };
+  const night = since(nS) < since(dS); // the night started more recently than the day
+  if (night) return r ? Math.min(1, since(nS) / r) : 1;
+  return r ? Math.max(0, 1 - since(dS) / r) : 0;
+}
+
+/** Compute the targets of every greenhouse (no side effects). opts.at: Date to evaluate the day/night strategy at. */
+async function compute(opts) {
+  const at = opts && opts.at ? opts.at : new Date();
+  const strat = {}; (await db.query('SELECT * FROM climate_strategies WHERE enabled=1').catch(function () { return []; })).forEach(function (x) { strat[x.greenhouse_id] = x; });
   const today = db.today(); const s = await settingsOf();
   const ghs = await db.query('SELECT g.id, g.code, cp.code AS profile_code, cp.temp_min, cp.temp_max, cp.hum_min, cp.hum_max, cp.co2_min, cp.co2_max, cp.light_min, cp.light_max FROM greenhouses g LEFT JOIN climate_profiles cp ON cp.id=g.climate_profile_id ORDER BY g.code');
   const batches = await db.query("SELECT b.id, b.batch_no, b.greenhouse_id, b.start_date, b.harvest_date, c.id AS crop_id, c.code AS crop_code, c.name_en AS crop_name, c.temp_min, c.temp_max, c.hum_min, c.hum_max, " +
@@ -96,6 +111,19 @@ async function compute() {
       const d = Math.max(-lim, Math.min(lim, Number(a.delta)));
       t[a.field] += d; t.adjustments.push({ field: a.field, delta: d, reason: a.reason });
     });
+    // Day/night strategy on top of the crop target; base_key is the target before it, so a day/night switch is not logged as a target change
+    t.base_key = [t.temp_min, t.temp_max, t.hum_min, t.hum_max, t.co2_min, t.co2_max].map(function (x) { return x === null ? '' : Math.round(x * 10) / 10; }).join('|');
+    t.period = null; t.night_weight = null;
+    const cs = strat[g.id];
+    if (cs) {
+      const sat = opts && opts.at ? at : siteClock.at(g.id, at); const w = nightWeight(sat.getHours() + sat.getMinutes() / 60, cs); t.night_weight = Math.round(w * 100) / 100;
+      t.period = w >= 0.995 ? 'night' : w <= 0.005 ? 'day' : 'transition';
+      const off = Number(cs.day_temp_offset) * (1 - w) + Number(cs.night_temp_offset) * w;
+      if (t.temp_min !== null) t.temp_min += off; if (t.temp_max !== null) t.temp_max += off;
+      if (t.hum_max !== null) t.hum_max += Number(cs.night_hum_offset) * w;
+      if (Number(cs.co2_day_only) && w >= 0.5 && t.co2_min !== null) t.co2_min = 400; // no CO2 enrichment at night
+      t.strategy = { period: t.period, weight: t.night_weight, temp_offset: Math.round(off * 10) / 10 };
+    }
     t.temp_min = r1(clamp(t.temp_min, 2, 40)); t.temp_max = r1(clamp(t.temp_max, 5, 45));
     t.hum_min = r1(clamp(t.hum_min, 20, 95)); t.hum_max = r1(clamp(t.hum_max, 40, 98));
     if (t.hum_min !== null && t.hum_max !== null && t.hum_max < t.hum_min + 5) t.hum_max = Math.min(98, t.hum_min + 5);
@@ -106,7 +134,8 @@ async function compute() {
     if (t.co2_min !== null && t.co2_max !== null && t.co2_max < t.co2_min + 50) t.co2_max = t.co2_min + 50;
     ['co2_min', 'co2_max', 'light_max'].forEach(function (f) { if (t[f] !== null) t[f] = Math.round(t[f]); });
     t.detail = (t.source === 'crop' ? parts.join('; ') : t.source === 'profile' ? 'Nothing growing: climate profile ' + g.profile_code : 'Nothing growing, no climate profile') +
-      (t.conflict ? ' — crop ranges do not overlap, using their average' : '') + (t.adjustments.length ? ' | ' + t.adjustments.map(function (a) { return a.reason; }).join('; ') : '');
+      (t.conflict ? ' — crop ranges do not overlap, using their average' : '') + (t.adjustments.length ? ' | ' + t.adjustments.map(function (a) { return a.reason; }).join('; ') : '') +
+      (t.strategy && t.strategy.period !== 'day' ? ' | ' + t.strategy.period + ' strategy ' + (t.strategy.temp_offset > 0 ? '+' : '') + t.strategy.temp_offset + ' °C' : '');
     out[g.id] = t;
   }
   return out;
@@ -123,16 +152,18 @@ const fmt = function (t) {
 
 /** Compute, store in climate_targets and log changes. Returns the map greenhouse_id -> target. */
 async function refresh(logEvent) {
+  await siteClock.load(db);
   const now = await compute();
   const prev = {}; (await db.query('SELECT * FROM climate_targets')).forEach(function (x) { prev[x.greenhouse_id] = x; });
   for (const id of Object.keys(now)) {
     const t = now[id]; const p = prev[id];
     const changed = !p || p.source !== t.source || STORED.some(function (f) { return num(p[f]) !== t[f]; });
-    const cols = STORED.concat(['water_factor', 'crops', 'source', 'detail']);
+    const logIt = changed && (!p || p.source !== t.source || (p.base_key || '') !== t.base_key || STORED.some(function (f) { return ['temp_min', 'temp_max', 'hum_max', 'co2_min'].indexOf(f) < 0 && num(p[f]) !== t[f]; }));
+    const cols = STORED.concat(['water_factor', 'crops', 'source', 'detail', 'period', 'base_key']);
     await db.query('INSERT INTO climate_targets (greenhouse_id, ' + cols.join(', ') + ', updated_at) VALUES (?,' + cols.map(function () { return '?'; }).join(',') + ',NOW()) ' +
       'ON DUPLICATE KEY UPDATE ' + cols.map(function (c) { return c + '=VALUES(' + c + ')'; }).join(', ') + (changed ? ', updated_at=NOW()' : ''),
-      [t.greenhouse_id].concat(STORED.map(function (f) { return t[f]; }), [t.water_factor, t.crops, t.source, t.detail.slice(0, 500)]));
-    if (changed && logEvent) await logEvent(t.greenhouse_id, null, 'climate', t.conflict ? 'warning' : 'info', t.code + ' control target ' + fmt(t) + ' — ' + t.detail.slice(0, 200), t.code + ' 控制目标 ' + fmt(t) + (t.conflict ? '（作物范围不重叠，取平均）' : ''));
+      [t.greenhouse_id].concat(STORED.map(function (f) { return t[f]; }), [t.water_factor, t.crops, t.source, t.detail.slice(0, 500), t.period, t.base_key]));
+    if (logIt && logEvent) await logEvent(t.greenhouse_id, null, 'climate', t.conflict ? 'warning' : 'info', t.code + ' control target ' + fmt(t) + ' — ' + t.detail.slice(0, 200), t.code + ' 控制目标 ' + fmt(t) + (t.conflict ? '（作物范围不重叠，取平均）' : ''));
   }
   return now;
 }
@@ -140,4 +171,4 @@ async function refresh(logEvent) {
 /** Threshold a rule acts on: the tracked target field plus its offset, else its fixed threshold. */
 function thresholdOf(rule, targets) { return require('./control').thresholdFor(rule, targets && targets[rule.greenhouse_id]); }
 
-module.exports = { compute: compute, refresh: refresh, thresholdOf: thresholdOf, FIELDS: FIELDS, STORED: STORED };
+module.exports = { nightWeight: nightWeight, compute: compute, refresh: refresh, thresholdOf: thresholdOf, FIELDS: FIELDS, STORED: STORED };

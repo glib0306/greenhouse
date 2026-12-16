@@ -6,6 +6,7 @@ import { num, dt } from '../lib/format';
 import { Panel, Kpi, Async, Pill, Btn, Table, Tabs, Select, Empty, DemoBanner, Bar } from '../components/ui';
 import { LineChart, BarChart, SERIES } from '../components/charts';
 import { useGreenhouses, GhSelect } from '../components/common';
+import { ConsumptionTab, SolarTab, PeaksTab, AllocationTab, EfficiencyForecastTab } from '../components/energymgmt';
 
 const FIELD: Record<string, [string, string, string]> = {
   temp_min: ['Heating point', '加热点', '°C'], temp_max: ['Venting point', '通风点', '°C'], dli_target: ['DLI target', 'DLI 目标', 'mol/m²/d'], co2_min: ['CO₂ minimum', 'CO₂ 下限', 'ppm'],
@@ -191,11 +192,11 @@ function CropTab() {
 
 export default function Energy() {
   const { L } = useApp();
-  const [tab, setTab] = useState('light');
+  const [tab, setTab] = useState('consumption');
   return <>
-    <div className="page-head"><h1 className="page-title">{L('Energy & Crop Models', '能耗与作物模型')}</h1></div>
+    <div className="page-head"><h1 className="page-title">{L('Energy Management & Crop Models', '能源管理与作物模型')}</h1></div>
     <DemoBanner />
-    <Tabs value={tab} onChange={setTab} tabs={[{ key: 'light', label: L('Light & CO₂', '光照与 CO₂') }, { key: 'energy', label: L('Energy optimiser', '能耗优化') }, { key: 'scenarios', label: L('Scenarios', '情景分析') }, { key: 'crop', label: L('Crop model', '作物模型') }]} />
-    <div style={{ marginTop: 14 }}>{tab === 'light' ? <LightTab /> : tab === 'energy' ? <EnergyTab /> : tab === 'scenarios' ? <ScenarioTab /> : <CropTab />}</div>
+    <Tabs value={tab} onChange={setTab} tabs={[{ key: 'consumption', label: L('Consumption', '用电') }, { key: 'solar', label: L('Solar & Battery', '光伏与储能') }, { key: 'peaks', label: L('Peak Demand', '需量') }, { key: 'allocation', label: L('Cost Allocation', '成本分摊') }, { key: 'efficiency', label: L('Efficiency & Forecast', '能效与预测') }, { key: 'light', label: L('Light & CO₂', '光照与 CO₂') }, { key: 'energy', label: L('Energy optimiser', '能耗优化') }, { key: 'scenarios', label: L('Scenarios', '情景分析') }, { key: 'crop', label: L('Crop model', '作物模型') }]} />
+    <div style={{ marginTop: 14 }}>{tab === 'consumption' ? <ConsumptionTab /> : tab === 'solar' ? <SolarTab /> : tab === 'peaks' ? <PeaksTab /> : tab === 'allocation' ? <AllocationTab /> : tab === 'efficiency' ? <EfficiencyForecastTab /> : tab === 'light' ? <LightTab /> : tab === 'energy' ? <EnergyTab /> : tab === 'scenarios' ? <ScenarioTab /> : <CropTab />}</div>
   </>;
 }

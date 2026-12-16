@@ -5,6 +5,7 @@ const { requirePerm, audit } = require('../lib/auth');
 const { coerce } = require('../lib/resource');
 const { nextNo } = require('./resources');
 const chain = require('../lib/chain');
+const stock = require('../lib/stock');
 const db = require('../db');
 
 const r = new Router();
@@ -74,6 +75,7 @@ const BATCH_SELECT = 'SELECT b.*, c.name_en AS crop_name, c.name_zh AS crop_name
 r.get('/batches', requirePerm('production:read'), async function (req) {
   const where = []; const p = [];
   if (req.query.status && req.query.status !== 'all') { where.push('b.status=?'); p.push(req.query.status); }
+  if (req.query.greenhouse_id && req.query.greenhouse_id !== 'all') { where.push('b.greenhouse_id=?'); p.push(coerce('greenhouse_id', { type: 'int' }, req.query.greenhouse_id)); }
   if (req.query.from) { where.push('b.start_date >= ?'); p.push(coerce('from', { type: 'date' }, req.query.from)); }
   if (req.query.to) { where.push('b.start_date <= ?'); p.push(coerce('to', { type: 'date' }, req.query.to)); }
   if (req.query.search) { where.push('(b.batch_no LIKE ? OR c.name_en LIKE ? OR v.name LIKE ? OR b.seed_lot LIKE ?)'); const s = '%' + String(req.query.search).slice(0, 60) + '%'; p.push(s, s, s, s); }
@@ -154,6 +156,7 @@ r.post('/batches/:id/status', requirePerm('production:write'), async function (r
   if (b.dispatch_destination) { sets.dispatch_destination = coerce('dispatch_destination', { type: 'string' }, b.dispatch_destination); sets.dispatched_at = db.now(); }
   const keys = Object.keys(sets);
   await db.query('UPDATE batches SET ' + keys.map(function (k) { return k + '=?'; }).join(', ') + ' WHERE id=?', keys.map(function (k) { return sets[k]; }).concat([batch.id]));
+  if (completing) await require('../cropSchema').closePlantings(db.query, batch.id, sets.harvest_date);
   if (completing) await db.query('INSERT INTO batch_events (batch_id, stage, description, occurred_at) VALUES (?,?,?,?)', [batch.id, 'harvest', 'Harvested' + (sets.yield_kg ? ' ' + sets.yield_kg + ' kg' : ''), db.now()]);
   if (climate && climate.score !== null) {
     await chain.storeClimate(db.query, batch.id, climate);
@@ -182,8 +185,10 @@ async function trace(batchId) {
     db.query('SELECT code, name, subtype, protocol FROM devices WHERE greenhouse_id=? AND (zone_id=? OR zone_id IS NULL) ORDER BY device_type, code', [b.greenhouse_id, b.zone_id])
   ]);
   const climate = await chain.climateCompliance(db.query, b.id);
+  const plantings = await db.query('SELECT pr.*, gb.code AS bed_code, gb.substrate, z.code AS zone_code, g.code AS greenhouse_code, fb.code AS from_bed_code FROM planting_records pr JOIN growing_beds gb ON gb.id=pr.bed_id LEFT JOIN zones z ON z.id=gb.zone_id JOIN greenhouses g ON g.id=gb.greenhouse_id LEFT JOIN growing_beds fb ON fb.id=pr.from_bed_id WHERE pr.batch_id=? ORDER BY pr.planted_on, gb.code', [b.id]);
+  const activities = await db.query('SELECT a.*, gb.code AS bed_code, e.name AS employee_name FROM crop_activities a LEFT JOIN growing_beds gb ON gb.id=a.bed_id LEFT JOIN employees e ON e.id=a.employee_id WHERE a.batch_id=? ORDER BY a.performed_on DESC, a.id DESC', [b.id]);
   const sales = await db.query("SELECT so.id, so.so_no, so.status, c.name AS customer_name, l.quantity, l.unit, l.amount FROM sales_order_lines l JOIN sales_orders so ON so.id=l.sales_order_id JOIN customers c ON c.id=so.customer_id WHERE l.batch_id=? AND so.status<>'cancelled' ORDER BY so.order_date", [b.id]);
-  return { batch: b, climate: climate, sales: sales, events: events, materials: materials, tasks: tasks, inspections: inspections, irrigation: irrigation, environment: env, equipment: devices, forward: { harvest_date: b.harvest_date, yield_kg: b.yield_kg, dispatch_destination: b.dispatch_destination, dispatched_at: b.dispatched_at } };
+  return { batch: b, climate: climate, sales: sales, plantings: plantings, activities: activities, events: events, materials: materials, tasks: tasks, inspections: inspections, irrigation: irrigation, environment: env, equipment: devices, forward: { harvest_date: b.harvest_date, yield_kg: b.yield_kg, dispatch_destination: b.dispatch_destination, dispatched_at: b.dispatched_at } };
 }
 r.get('/batches/:id/trace', requirePerm('production:read'), async function (req) { return trace(req.params.id); });
 
@@ -221,10 +226,19 @@ r.get('/inventory/transactions', requirePerm('inventory:read'), async function (
   if (req.query.material_id) { where.push('mt.material_id=?'); p.push(req.query.material_id); }
   const w = where.length ? ' WHERE ' + where.join(' AND ') : '';
   const limit = Math.min(parseInt(req.query.limit, 10) || 50, 500);
-  return { rows: await db.query('SELECT mt.*, m.code, m.name, m.name_zh, m.unit, u.username, po.order_no, b.batch_no, s.name AS supplier_name FROM material_transactions mt JOIN materials m ON m.id=mt.material_id LEFT JOIN users u ON u.id=mt.user_id LEFT JOIN production_orders po ON po.id=mt.production_order_id LEFT JOIN batches b ON b.id=mt.batch_id LEFT JOIN suppliers s ON s.id=mt.supplier_id' + w + ' ORDER BY mt.created_at DESC, mt.id DESC LIMIT ' + limit, p) };
+  if (req.query.location_id) { where.push('mt.id IN (SELECT txn_id FROM stock_moves WHERE location_id=?)'); p.push(Number(req.query.location_id)); }
+  const w2 = where.length ? ' WHERE ' + where.join(' AND ') : '';
+  return { rows: await db.query("SELECT mt.*, m.code, m.name, m.name_zh, m.unit, u.username, po.order_no, b.batch_no, s.name AS supplier_name, sl.code AS location_code, " +
+    "CASE WHEN mt.txn_type='transfer' THEN (SELECT SUM(sm.qty) FROM stock_moves sm WHERE sm.txn_id=mt.id AND sm.qty > 0) END AS moved_qty, " +
+    "CASE WHEN mt.txn_type='transfer' THEN (SELECT GROUP_CONCAT(DISTINCT l2.code) FROM stock_moves sm JOIN stock_locations l2 ON l2.id=sm.location_id WHERE sm.txn_id=mt.id AND sm.qty > 0) END AS to_location_code " +
+    'FROM material_transactions mt JOIN materials m ON m.id=mt.material_id LEFT JOIN stock_locations sl ON sl.id=mt.location_id LEFT JOIN users u ON u.id=mt.user_id LEFT JOIN production_orders po ON po.id=mt.production_order_id LEFT JOIN batches b ON b.id=mt.batch_id LEFT JOIN suppliers s ON s.id=mt.supplier_id' + w2 + ' ORDER BY mt.created_at DESC, mt.id DESC LIMIT ' + limit, p) };
 });
 
-/** Receipt (+), issue/consumption (-), adjustment (+/-). Stock never goes negative. */
+/**
+ * Receipt (+), issue/consumption (-), adjustment (+/-). Stock never goes negative. A receipt goes to location_id (or the
+ * material's home location) as lot lot_no with expiry_date; an issue takes from location_id and, with from_lot, only
+ * from lot lot_no, otherwise the lot that expires first (lib/stock.js).
+ */
 r.post('/inventory/transactions', requirePerm('inventory:write'), async function (req) {
   const b = req.body || {};
   const type = coerce('txn_type', { type: 'enum', required: true, values: ['receipt', 'issue', 'consumption', 'adjustment'] }, b.txn_type);
@@ -238,12 +252,15 @@ r.post('/inventory/transactions', requirePerm('inventory:write'), async function
     const m = (await c.query('SELECT id, current_stock, unit_cost FROM materials WHERE id=? FOR UPDATE', [materialId]))[0];
     if (!m) throw notFound('Material not found');
     if (Number(m.current_stock) + qty < 0) throw conflict('Insufficient stock (available ' + Number(m.current_stock) + ')');
-    const unitCost = b.unit_cost !== undefined && b.unit_cost !== '' ? coerce('unit_cost', { type: 'number', min: 0 }, b.unit_cost) : Number(m.unit_cost);
-    const ins = await c.query('INSERT INTO material_transactions (material_id, txn_type, quantity, unit_cost, lot_no, production_order_id, batch_id, supplier_id, notes, user_id) VALUES (?,?,?,?,?,?,?,?,?,?)',
-      [materialId, type, qty, unitCost, coerce('lot_no', { type: 'string', max: 60 }, b.lot_no), poId, batchId, coerce('supplier_id', { type: 'int' }, b.supplier_id), coerce('notes', { type: 'string' }, b.notes), req.user.id]);
-    await c.query('UPDATE materials SET current_stock=current_stock+?' + (type === 'receipt' && b.unit_cost ? ', unit_cost=?' : '') + ' WHERE id=?', type === 'receipt' && b.unit_cost ? [qty, unitCost, materialId] : [qty, materialId]);
-    await audit(req, type, 'materials', materialId, { quantity: qty, txn: ins.insertId });
-    return { id: ins.insertId };
+    const unitCost = b.unit_cost !== undefined && b.unit_cost !== '' && b.unit_cost !== null ? coerce('unit_cost', { type: 'number', min: 0 }, b.unit_cost) : Number(m.unit_cost);
+    const locationId = coerce('location_id', { type: 'int' }, b.location_id === '' ? null : b.location_id) || null;
+    if (locationId && !(await c.query("SELECT id FROM stock_locations WHERE id=? AND status='active'", [locationId]))[0]) throw bad('location_id: no such active location', { field: 'location_id' });
+    const ins = await stock.post(c.query.bind(c), { material_id: materialId, txn_type: type, quantity: qty, unit_cost: unitCost, lot_no: coerce('lot_no', { type: 'string', max: 60 }, b.lot_no) || null,
+      expiry_date: qty > 0 ? coerce('expiry_date', { type: 'date' }, b.expiry_date) || null : null, location_id: locationId, from_lot: qty < 0 && (b.from_lot === true || b.from_lot === 1 || b.from_lot === '1'),
+      production_order_id: poId, batch_id: batchId, supplier_id: coerce('supplier_id', { type: 'int' }, b.supplier_id), notes: coerce('notes', { type: 'string' }, b.notes), user_id: req.user.id });
+    if (type === 'receipt' && b.unit_cost) await stock.receiptCost(c.query.bind(c), materialId, qty, unitCost); // weighted average (inventory.costing)
+    await audit(req, type, 'materials', materialId, { quantity: qty, txn: ins.id });
+    return { id: ins.id, parts: ins.parts };
   });
 });
 
@@ -309,6 +326,80 @@ r.post('/quality/inspections', requirePerm('quality:write'), async function (req
     await audit(req, 'create', 'quality_inspections', ins.insertId, { result: result });
     return { id: ins.insertId, inspection_no: no, result: result, ncr_id: ncrId };
   });
+});
+
+
+/* ---------------- Maintenance: spare parts, service history, equipment lifecycle (SRS 3.18) ---------------- */
+/** Parts issued to a work order: consumed from stock (lot by lot) and added to the order's cost. */
+r.get('/maintenance-orders/:id/parts', requirePerm('maintenance:read'), async function (req) {
+  const wo = await db.one('SELECT id, wo_no, status, cost FROM maintenance_orders WHERE id=?', [req.params.id]); if (!wo) throw notFound();
+  const rows = await db.query('SELECT p.*, m.code AS material_code, m.name AS material_name, m.name_zh AS material_name_zh, m.unit, u.username FROM maintenance_parts p JOIN materials m ON m.id=p.material_id LEFT JOIN users u ON u.id=p.created_by WHERE p.order_id=? ORDER BY p.id', [wo.id]);
+  return { order: wo, rows: rows, parts_cost: Math.round(rows.reduce(function (s, x) { return s + Number(x.quantity) * Number(x.unit_cost); }, 0) * 100) / 100 };
+});
+r.post('/maintenance-orders/:id/parts', requirePerm('maintenance:write'), async function (req) {
+  const b = req.body || {};
+  const materialId = coerce('material_id', { type: 'int', required: true }, b.material_id);
+  const qty = coerce('quantity', { type: 'number', required: true, min: 0.001 }, b.quantity);
+  const lot = coerce('lot_no', { type: 'string', max: 60 }, b.lot_no) || null;
+  return db.transaction(async function (c) {
+    const q = c.query.bind(c);
+    const wo = (await q('SELECT id, wo_no, status, device_id FROM maintenance_orders WHERE id=? FOR UPDATE', [req.params.id]))[0]; if (!wo) throw notFound();
+    if (wo.status === 'completed' || wo.status === 'cancelled') throw conflict('Work order ' + wo.wo_no + ' is ' + wo.status + ': parts can no longer be issued');
+    const m = (await q('SELECT id, code, unit_cost, current_stock FROM materials WHERE id=?', [materialId]))[0]; if (!m) throw bad('Unknown material', { field: 'material_id' });
+    if (Number(m.current_stock) < qty - 0.0005) throw bad('Only ' + Number(m.current_stock) + ' in stock', { field: 'quantity' });
+    const t = await stock.post(q, { material_id: materialId, txn_type: 'consumption', quantity: -qty, unit_cost: Number(m.unit_cost), lot_no: lot, from_lot: !!lot, notes: 'Maintenance ' + wo.wo_no, user_id: req.user.id });
+    const ins = await q('INSERT INTO maintenance_parts (order_id, material_id, quantity, unit_cost, lot_no, material_txn_id, created_by) VALUES (?,?,?,?,?,?,?)', [wo.id, materialId, qty, Number(m.unit_cost), lot, t.id, req.user.id]);
+    await q('UPDATE maintenance_orders SET cost = cost + ? WHERE id=?', [Math.round(qty * Number(m.unit_cost) * 100) / 100, wo.id]);
+    await audit(req, 'issue_part', 'maintenance_orders', wo.id, { material_id: materialId, quantity: qty, txn: t.id });
+    return { id: ins.insertId, material_txn_id: t.id };
+  });
+});
+/** Return an issued part to stock (the consumption is reversed) while the order is still open. */
+r.del('/maintenance-orders/:id/parts/:partId', requirePerm('maintenance:write'), async function (req) {
+  return db.transaction(async function (c) {
+    const q = c.query.bind(c);
+    const p = (await q('SELECT p.*, o.status, o.wo_no FROM maintenance_parts p JOIN maintenance_orders o ON o.id=p.order_id WHERE p.id=? AND p.order_id=? FOR UPDATE', [req.params.partId, req.params.id]))[0]; if (!p) throw notFound();
+    if (p.status === 'completed' || p.status === 'cancelled') throw conflict('Work order ' + p.wo_no + ' is ' + p.status);
+    if (p.material_txn_id) await stock.reverse(q, p.material_txn_id, { notes: 'Returned from maintenance ' + p.wo_no, user_id: req.user.id });
+    await q('UPDATE maintenance_orders SET cost = GREATEST(0, cost - ?) WHERE id=?', [Math.round(Number(p.quantity) * Number(p.unit_cost) * 100) / 100, p.order_id]);
+    await q('DELETE FROM maintenance_parts WHERE id=?', [p.id]);
+    await audit(req, 'return_part', 'maintenance_orders', p.order_id, { part: p.id });
+    return { ok: true };
+  });
+});
+
+/** Service history of one device: work orders with parts, preventive plans, calibrations, totals and MTBF. */
+r.get('/devices/:id/service-history', requirePerm('maintenance:read'), async function (req) {
+  const d = await db.one('SELECT id, code, name, greenhouse_id, subtype, install_date, operating_hours, expected_life_years, replacement_cost, retired_on FROM devices WHERE id=?', [req.params.id]); if (!d) throw notFound();
+  const orders = await db.query('SELECT o.id, o.wo_no, o.issue, o.mtype, o.priority, o.status, o.scheduled_date, o.started_at, o.completed_at, o.downtime_hours, o.cost, o.created_at, e.name AS technician_name, (SELECT COUNT(*) FROM maintenance_parts p WHERE p.order_id=o.id) AS parts FROM maintenance_orders o LEFT JOIN employees e ON e.id=o.technician_id WHERE o.device_id=? ORDER BY o.created_at DESC', [d.id]);
+  const plans = await db.query('SELECT id, task, interval_days, interval_hours, last_done, next_due, enabled FROM pm_plans WHERE device_id=? ORDER BY next_due', [d.id]);
+  const cals = await db.query('SELECT * FROM calibration_records WHERE device_id=? ORDER BY calibrated_at DESC LIMIT 20', [d.id]).catch(function () { return []; });
+  const done = orders.filter(function (o) { return o.status === 'completed'; });
+  const failures = orders.filter(function (o) { return o.mtype === 'CM' && o.status !== 'cancelled'; }).map(function (o) { return new Date(String(o.created_at).replace(' ', 'T')).getTime(); }).sort();
+  const mtbf = failures.length >= 2 ? Math.round((failures[failures.length - 1] - failures[0]) / (failures.length - 1) / 864e5 * 10) / 10 : null;
+  return { device: Object.assign(d, lifecycleOf(d)), orders: orders, plans: plans, calibrations: cals,
+    totals: { orders: orders.length, completed: done.length, corrective: failures.length, downtime_hours: Math.round(orders.reduce(function (s, o) { return s + Number(o.downtime_hours || 0); }, 0) * 10) / 10, cost: Math.round(orders.reduce(function (s, o) { return s + Number(o.cost || 0); }, 0) * 100) / 100, mtbf_days: mtbf } };
+});
+
+/** Age, remaining life and replacement status from install date and expected life. */
+function lifecycleOf(d) {
+  const today = new Date(db.today() + 'T00:00:00');
+  const inst = d.install_date ? new Date(String(d.install_date).slice(0, 10) + 'T00:00:00') : null;
+  const age = inst ? Math.round((today - inst) / (365.25 * 864e5) * 10) / 10 : null;
+  const life = d.expected_life_years ? Number(d.expected_life_years) : null;
+  const remaining = life !== null && age !== null ? Math.round((life - age) * 10) / 10 : null;
+  const status = d.retired_on ? 'retired' : remaining === null ? 'unknown' : remaining <= 0 ? 'replace' : remaining <= 1 ? 'plan_replacement' : 'in_service';
+  return { age_years: age, remaining_years: remaining, life_status: status };
+}
+/** Equipment lifecycle: every device with age, expected life, remaining life, maintenance cost to date. */
+r.get('/equipment/lifecycle', requirePerm('maintenance:read'), async function (req) {
+  const rows = await db.query('SELECT d.id, d.code, d.name, d.device_type, d.subtype, d.greenhouse_id, g.code AS greenhouse_code, d.install_date, d.operating_hours, d.expected_life_years, d.replacement_cost, d.retired_on, d.status, ' +
+    '(SELECT COALESCE(SUM(o.cost),0) FROM maintenance_orders o WHERE o.device_id=d.id AND o.status<>\'cancelled\') AS maintenance_cost, (SELECT COUNT(*) FROM maintenance_orders o WHERE o.device_id=d.id AND o.mtype=\'CM\' AND o.status<>\'cancelled\') AS failures ' +
+    'FROM devices d LEFT JOIN greenhouses g ON g.id=d.greenhouse_id ORDER BY d.code');
+  rows.forEach(function (d) { Object.assign(d, lifecycleOf(d)); d.maintenance_cost = Number(d.maintenance_cost); d.cost_ratio = d.replacement_cost ? Math.round(100 * d.maintenance_cost / Number(d.replacement_cost)) : null; });
+  const count = function (s) { return rows.filter(function (x) { return x.life_status === s; }).length; };
+  return { rows: rows, summary: { devices: rows.length, replace: count('replace'), plan_replacement: count('plan_replacement'), in_service: count('in_service'), unknown: count('unknown'), retired: count('retired'),
+    replacement_budget: Math.round(rows.filter(function (x) { return x.life_status === 'replace' || x.life_status === 'plan_replacement'; }).reduce(function (s, x) { return s + Number(x.replacement_cost || 0); }, 0) * 100) / 100 } };
 });
 
 module.exports = { router: r, trace: trace };

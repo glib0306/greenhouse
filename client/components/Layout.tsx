@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
-import { LayoutGrid, Lock, Unlock, RotateCcw, Palette, Menu, Home, Factory, Warehouse, Thermometer, Droplets, ShieldCheck, Wrench, BarChart3, LayoutDashboard, ClipboardList, Sprout, FileText, Layers, Boxes, Cpu, Bell, Settings, Sun, Moon, LogOut, KeyRound, Ruler, ChevronDown, Leaf, Radio, Briefcase, ShoppingCart, Truck, Wallet, Users, Workflow, BrainCircuit, Zap, Microscope, CalendarRange, FlaskConical, Wheat, Bug, Map as MapIcon, Network } from 'lucide-react';
+import { LayoutGrid, Lock, Unlock, RotateCcw, Palette, Menu, Home, Factory, Warehouse, Thermometer, Droplets, ShieldCheck, Wrench, BarChart3, LayoutDashboard, ClipboardList, Sprout, FileText, Layers, Boxes, Cpu, Bell, Settings, Sun, Moon, LogOut, KeyRound, Ruler, ChevronDown, Leaf, Radio, Briefcase, ShoppingCart, Truck, Wallet, Users, Workflow, BrainCircuit, Zap, Microscope, CalendarRange, FlaskConical, Wheat, Bug, Map as MapIcon, Network, PackageCheck, Shovel } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { BRAND } from '../lib/brand';
 import { api, useApi, useLive, useLiveStatus } from '../lib/api';
@@ -12,10 +12,10 @@ import * as layout from '../lib/layout';
 // perm 'erp': shown when the user can open any of the ERP pages, linking to the first one they can open.
 const TOP: { href: string; en: string; zh: string; icon: any; match: string[]; perm?: 'erp' }[] = [
   { href: '/', en: 'Home', zh: '首页', icon: Home, match: ['/'] },
-  { href: '/production', en: 'Production', zh: '生产', icon: Factory, match: ['/production', '/planning', '/production-orders', '/operations', '/crops', '/batches', '/harvest', '/pests', '/inventory'] },
+  { href: '/production', en: 'Production', zh: '生产', icon: Factory, match: ['/production', '/planning', '/production-orders', '/operations', '/crops', '/batches', '/harvest', '/logistics', '/pests', '/inventory'] },
   { href: '/greenhouse', en: 'Greenhouse', zh: '温室', icon: Warehouse, match: ['/greenhouse', '/site-map'] },
   { href: '/climate', en: 'Climate Control', zh: '环境控制', icon: Thermometer, match: ['/climate', '/equipment', '/energy', '/automation'] },
-  { href: '/irrigation', en: 'Irrigation', zh: '灌溉', icon: Droplets, match: ['/irrigation', '/fertigation'] },
+  { href: '/irrigation', en: 'Irrigation', zh: '灌溉', icon: Droplets, match: ['/irrigation', '/fertigation', '/substrate'] },
   { href: '/quality', en: 'Quality', zh: '质量', icon: ShieldCheck, match: ['/quality'] },
   { href: '/maintenance', en: 'Maintenance', zh: '维护', icon: Wrench, match: ['/maintenance'] },
   { href: '/sales', en: 'Business', zh: '经营', icon: Briefcase, match: ['/sales', '/purchasing', '/finance', '/hr', '/value-chain'], perm: 'erp' },
@@ -34,8 +34,10 @@ const SIDE: { href: string; en: string; zh: string; icon: any; perm?: string }[]
   { href: '/production-orders', en: 'Production Orders', zh: '生产订单', icon: FileText },
   { href: '/batches', en: 'Batches & Traceability', zh: '批次与追溯', icon: Layers },
   { href: '/harvest', en: 'Harvest', zh: '采收管理', icon: Wheat },
+  { href: '/logistics', en: 'Packing & Logistics', zh: '包装与物流', icon: PackageCheck, perm: 'production:read' },
   { href: '/pests', en: 'Pest & Disease', zh: '病虫害管理', icon: Bug, perm: 'scouting:read' },
   { href: '/fertigation', en: 'Fertigation', zh: '水肥一体化', icon: FlaskConical },
+  { href: '/substrate', en: 'Substrate & Root Zone', zh: '基质与根区', icon: Shovel },
   { href: '/automation', en: 'Automation Studio', zh: '自动化工作室', icon: Network },
   { href: '/inventory', en: 'Inventory & Materials', zh: '库存与物料', icon: Boxes },
   { href: '/sales', en: 'Sales & Customers', zh: '销售与客户', icon: ShoppingCart, perm: 'sales:read' },

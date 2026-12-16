@@ -15,10 +15,21 @@
  *     plus a PI trim on the measured supply EC; split between stock A and B by the recipe's A:B volume ratio and the
  *     stock concentrations (grams per litre in each tank). pH: acid meq/L from the raw water alkalinity (carbonate
  *     buffer, minus the fertilizer's own acidity fert.fert_acidity meq per g - from a titration) plus a PI trim on the measured supply pH. Levels are clamped to 0..100 %, slew-limited, anti-windup.
- *  3. Protections (safe stop): no valid supply EC/pH reading (sensor fault / communication loss) or supply EC above
- *     the recipe limit + 1.5 mS/cm -> all dosing to 0 for the rest of the run and a major alarm; no water flow ->
- *     dosing paused (the engine aborts the run after 60 s without flow). Supply EC or pH outside the recipe tolerance
- *     for longer than fert.alarm_delay_s (after fert.settle_s) -> major alarm, cleared when back in tolerance.
+ *  3. Protections (safe stop -> all dosing to 0 and a major alarm), limits configurable (fert.* settings):
+ *     - no valid supply EC/pH reading (sensor fault / communication loss);
+ *     - supply EC above the recipe's ec_max + fert.ec_cutoff_margin (over-dosing of stock A/B);
+ *     - supply pH below the recipe target - fert.ph_low_margin for fert.ph_low_delay_s (over-dosing of acid);
+ *     - stock dosed in this run above fert.max_stock_l_run (A+B) or fert.max_acid_l_run, or stock per m3 of water
+ *       above fert.max_dose_factor x the recipe's nominal amount (after 200 L of water);
+ *     - dosing for longer than fert.max_dosing_min in one run.
+ *     A safe stop holds for the rest of the run unless an operator resumes it (resume(): reason required, the cause
+ *     must have cleared, at most fert.max_resumes per run, volume and time limits cannot be resumed; audited).
+ *     No water flow -> dosing paused (the engine aborts the run after 60 s without flow). Supply EC or pH outside the
+ *     recipe tolerance for longer than fert.alarm_delay_s (after fert.settle_s) -> major alarm, cleared when back in
+ *     tolerance.
+ *  The model-predictive setpoint (step 1) acts on the dosing pumps, so it is off until an administrator switches it
+ *  on (fert.mpc = 'true'; SRS 3.13: autonomous actuation needs explicit authorization). The change is kept in the
+ *  settings history with who made it.
  *  4. At the end of the run: stock volumes dosed (from the pump levels actually applied), fertilizer consumption per
  *     recipe item booked to inventory (material_transactions 'consumption', labelled simulated), cost, drain values,
  *     and the run logged in fert_runs (also the data for retraining the model).
@@ -31,7 +42,12 @@ const engine = require('./engine');
 const sim = require('./simModel');
 const fertModel = require('../lib/fertModel');
 
-const SETTING_DEFAULTS = { section_area_m2: 250, raw_water_ec: 0.35, raw_water_alk: 2.5, fert_acidity: 0.4, alarm_delay_s: 120, settle_s: 60, mpc: 'true' };
+const SETTING_DEFAULTS = { section_area_m2: 250, raw_water_ec: 0.35, raw_water_alk: 2.5, fert_acidity: 0.4, alarm_delay_s: 120, settle_s: 60, mpc: 'false',
+  ec_cutoff_margin: 1.5, ph_low_margin: 1.0, ph_low_delay_s: 20, max_stock_l_run: 60, max_acid_l_run: 5, max_dose_factor: 2.5, max_dosing_min: 150, max_resumes: 2 };
+/** Valid range of each numeric setting (also used by the settings API). */
+const SETTING_RANGES = { section_area_m2: [1, 100000], raw_water_ec: [0, 3], raw_water_alk: [0, 15], fert_acidity: [0, 5], alarm_delay_s: [10, 3600], settle_s: [0, 1800],
+  ec_cutoff_margin: [0.2, 3], ph_low_margin: [0.3, 2.5], ph_low_delay_s: [0, 300], max_stock_l_run: [1, 2000], max_acid_l_run: [0.1, 500], max_dose_factor: [1.2, 10], max_dosing_min: [5, 600], max_resumes: [0, 5] };
+const RESUMABLE = ['sensor', 'ec_high', 'ph_low'];
 const DEVICE_DEFS = [
   { sub: 'ec_supply', type: 'sensor', code: 'ECS', en: 'Supply EC Sensor' },
   { sub: 'ph_supply', type: 'sensor', code: 'PHS', en: 'Supply pH Sensor' },
@@ -81,10 +97,11 @@ async function init() {
   try { const r = await fertModel.installStarter(); if (r && r.version) console.log('[fertigation] starter root-zone model registered (synthetic, val MAE drain EC ' + (r.metrics && r.metrics.drain_ec ? r.metrics.drain_ec.mae : '?') + ')'); } catch (e) { console.error('[fertigation] model:', e.message); }
 }
 
-async function loadSettings() {
+async function loadSettings() { // also called by the settings API after a fert.* change
   const rows = await db.query("SELECT skey, svalue FROM settings WHERE skey LIKE 'fert.%'");
   const o = Object.assign({}, SETTING_DEFAULTS);
   rows.forEach(function (r) { const k = r.skey.slice(5); if (k in SETTING_DEFAULTS) o[k] = typeof SETTING_DEFAULTS[k] === 'number' ? num(r.svalue, SETTING_DEFAULTS[k]) : String(r.svalue); });
+  Object.keys(SETTING_RANGES).forEach(function (k) { o[k] = clamp(o[k], SETTING_RANGES[k][0], SETTING_RANGES[k][1]); });
   S.settings = o; S.settingsAt = Date.now();
 }
 
@@ -200,7 +217,7 @@ async function startLoop(gid, run) {
   if (s && simulated) { s.stock.a_gpl = sum.stock_a_gpl || sim.DEFAULT_STOCK.a_gpl; s.stock.b_gpl = sum.stock_b_gpl || sim.DEFAULT_STOCK.b_gpl; s.stock.acid_meq_ml = num(recipe.acid_meq_per_ml, 1.5); s.dosedL = { a: 0, b: 0, acid: 0 }; }
   const plan = await planSetpoint(gid, recipe, run);
   const L = { runId: run.id, zoneId: run.zone_id, recipe: recipe, summary: sum, sp_ec: plan.sp_ec, sp_ph: Number(recipe.target_ph), plan: plan, mode: plan.mode, iEc: 0, iPh: 0, u: { dosing_pump_a: 0, dosing_pump_b: 0, acid_pump: 0 },
-    startedAt: Date.now(), flowAt: null, outEcSince: null, outPhSince: null, safe: null, status: 'starting', dosed: { a: 0, b: 0, acid: 0 }, sumEc: 0, sumPh: 0, n: 0, lastCmd: 0, source: simulated ? 'simulated' : 'measured' };
+    startedAt: Date.now(), flowAt: null, outEcSince: null, outPhSince: null, lowPhSince: null, safe: null, safeKind: null, resumes: [], waterL: 0, dosingS: 0, status: 'starting', dosed: { a: 0, b: 0, acid: 0 }, sumEc: 0, sumPh: 0, n: 0, lastCmd: 0, source: simulated ? 'simulated' : 'measured' };
   S.gh[gid] = L;
   await db.query("INSERT INTO fert_runs (run_id, recipe_id, greenhouse_id, mode, sp_ec, sp_ph, features, pred_drain_ec, pred_drain_ph, status, source, started_at) VALUES (?,?,?,?,?,?,?,?,?,'running',?,?) ON DUPLICATE KEY UPDATE mode=VALUES(mode), sp_ec=VALUES(sp_ec), sp_ph=VALUES(sp_ph), features=VALUES(features), pred_drain_ec=VALUES(pred_drain_ec), pred_drain_ph=VALUES(pred_drain_ph)",
     [run.id, recipe.id, gid, plan.mode, plan.sp_ec, L.sp_ph, plan.row ? JSON.stringify({ row: plan.row, named: plan.features, model_version: plan.model_version }) : JSON.stringify({ row: null, why: plan.why }), plan.pred_drain_ec || null, plan.pred_drain_ph || null, L.source, db.now()]);
@@ -213,9 +230,9 @@ async function startLoop(gid, run) {
   return L;
 }
 
-async function safeStop(gid, L, reason, reasonZh) {
+async function safeStop(gid, L, reason, reasonZh, kind) {
   if (L.safe) return;
-  L.safe = reason; L.status = 'safe_stop';
+  L.safe = reason; L.safeKind = kind || 'other'; L.status = 'safe_stop'; L.safeAt = db.now();
   await allOff(gid, L);
   const gh = engine.state.greenhouses[gid];
   await engine.raiseAlarm('fert:safe:' + gid, { greenhouse_id: gid, level: 'major', message_en: (gh ? gh.code + ': ' : '') + 'fertigation dosing stopped - ' + reason, message_zh: (gh ? gh.code + '：' : '') + '施肥加药已安全停止 - ' + (reasonZh || reason) });
@@ -242,12 +259,25 @@ async function controlStep(gid, L, dt) {
   // Applied dosing (from the device levels actually set) -> stock volumes
   const flow = e.water_flow ? e.water_flow.value : null;
   const lv = {}; engine.DOSING_SUBTYPES.forEach(function (k) { lv[k] = dosingDevices(gid)[k].reduce(function (m, d) { return Math.max(m, engine.levelOf(d.state)); }, 0); });
-  if (flow !== null && flow >= 1) { L.dosed.a += lv.dosing_pump_a * sim.DOSING.a_lph * dt / 3600; L.dosed.b += lv.dosing_pump_b * sim.DOSING.b_lph * dt / 3600; L.dosed.acid += lv.acid_pump * sim.DOSING.acid_lph * dt / 3600; }
+  if (flow !== null && flow >= 1) {
+    L.dosed.a += lv.dosing_pump_a * sim.DOSING.a_lph * dt / 3600; L.dosed.b += lv.dosing_pump_b * sim.DOSING.b_lph * dt / 3600; L.dosed.acid += lv.acid_pump * sim.DOSING.acid_lph * dt / 3600;
+    L.waterL += flow * dt / 60;
+    if (lv.dosing_pump_a || lv.dosing_pump_b || lv.acid_pump) L.dosingS += dt;
+  }
   if (L.safe) { if (lv.dosing_pump_a || lv.dosing_pump_b || lv.acid_pump) await allOff(gid, L); return; }
+  const lim = limitsOf(L);
   const ec = e.supply_ec, ph = e.supply_ph;
-  if (!ec || !ph) return safeStop(gid, L, 'no valid supply ' + (!ec ? 'EC' : 'pH') + ' reading (sensor fault or communication loss)', '供液' + (!ec ? 'EC' : 'pH') + '无有效读数（传感器故障或通信中断）');
-  const ecMax = r.ec_max !== null && r.ec_max !== undefined ? Number(r.ec_max) : Number(r.target_ec) + 0.8;
-  if (ec.value > ecMax + 1.5) return safeStop(gid, L, 'supply EC ' + ec.value + ' above limit ' + r2(ecMax + 1.5) + ' (over-dosing protection)', '供液EC ' + ec.value + ' 超过上限 ' + r2(ecMax + 1.5) + '（防过量加药）');
+  if (!ec || !ph) return safeStop(gid, L, 'no valid supply ' + (!ec ? 'EC' : 'pH') + ' reading (sensor fault or communication loss)', '供液' + (!ec ? 'EC' : 'pH') + '无有效读数（传感器故障或通信中断）', 'sensor');
+  if (ec.value > lim.ec_cutoff) return safeStop(gid, L, 'supply EC ' + ec.value + ' above limit ' + lim.ec_cutoff + ' (over-dosing protection)', '供液EC ' + ec.value + ' 超过上限 ' + lim.ec_cutoff + '（防过量加药）', 'ec_high');
+  if (ph.value < lim.ph_low) {
+    L.lowPhSince = L.lowPhSince || nowMs;
+    if (nowMs - L.lowPhSince >= st.ph_low_delay_s * 1000) return safeStop(gid, L, 'supply pH ' + ph.value + ' below limit ' + lim.ph_low + ' (acid over-dosing protection)', '供液pH ' + ph.value + ' 低于下限 ' + lim.ph_low + '（防酸过量）', 'ph_low');
+  } else L.lowPhSince = null;
+  const stockL = L.dosed.a + L.dosed.b;
+  if (stockL > st.max_stock_l_run) return safeStop(gid, L, 'stock A+B dosed ' + r2(stockL, 1) + ' L above the limit of ' + st.max_stock_l_run + ' L per run', '本次加药 A+B ' + r2(stockL, 1) + ' L 超过每次上限 ' + st.max_stock_l_run + ' L', 'volume');
+  if (L.dosed.acid > st.max_acid_l_run) return safeStop(gid, L, 'acid dosed ' + r2(L.dosed.acid, 2) + ' L above the limit of ' + st.max_acid_l_run + ' L per run', '本次加酸 ' + r2(L.dosed.acid, 2) + ' L 超过每次上限 ' + st.max_acid_l_run + ' L', 'volume');
+  if (L.waterL >= 200 && lim.stock_l_m3 && stockL / (L.waterL / 1000) > lim.stock_l_m3) return safeStop(gid, L, 'stock A+B ' + r2(stockL / (L.waterL / 1000), 1) + ' L/m3 of water above ' + lim.stock_l_m3 + ' L/m3 (' + st.max_dose_factor + ' x the recipe)', '每立方米水加药 ' + r2(stockL / (L.waterL / 1000), 1) + ' L 超过 ' + lim.stock_l_m3 + ' L（配方的 ' + st.max_dose_factor + ' 倍）', 'volume');
+  if (L.dosingS > st.max_dosing_min * 60) return safeStop(gid, L, 'dosing for more than ' + st.max_dosing_min + ' min in one run', '单次加药超过 ' + st.max_dosing_min + ' 分钟', 'time');
   if (flow === null || flow < 1) { // no water: never inject into a standing line
     L.status = 'waiting_flow'; L.flowAt = null; L.u = { dosing_pump_a: 0, dosing_pump_b: 0, acid_pump: 0 };
     if (lv.dosing_pump_a || lv.dosing_pump_b || lv.acid_pump) await allOff(gid, L);
@@ -285,6 +315,44 @@ async function controlStep(gid, L, dt) {
   if (settled) { L.sumEc += ec.value; L.sumPh += ph.value; L.n++; }
   await toleranceAlarm(gid, L, 'ec', 'supply_ec', ec.value, L.sp_ec, Number(r.ec_tol), settled, nowMs);
   await toleranceAlarm(gid, L, 'ph', 'supply_ph', ph.value, L.sp_ph, Number(r.ph_tol), settled, nowMs);
+}
+
+/** Safety limits of a loop, from its recipe and the fert.* settings. */
+function limitsOf(L) {
+  const st = S.settings; const r = L.recipe; const sum = L.summary || {};
+  const ecMax = r.ec_max !== null && r.ec_max !== undefined ? Number(r.ec_max) : Number(r.target_ec) + 0.8;
+  const nominal = (Number(sum.target_a_l_m3) || 0) + (Number(sum.target_b_l_m3) || 0);
+  return { ec_cutoff: r2(ecMax + st.ec_cutoff_margin), ph_low: r2(Number(r.target_ph) - st.ph_low_margin), max_stock_l_run: st.max_stock_l_run, max_acid_l_run: st.max_acid_l_run,
+    stock_l_m3: nominal > 0 ? r2(nominal * st.max_dose_factor, 1) : null, max_dosing_min: st.max_dosing_min, max_resumes: st.max_resumes };
+}
+
+/**
+ * Operator override after a safe stop: dosing resumes on the same run. Allowed only for a stop caused by a sensor
+ * reading or the EC/pH limits, once the cause has cleared (valid readings, EC below the cut-off, pH above the low
+ * limit), and at most fert.max_resumes times per run. Volume and time limits end the run's dosing for good.
+ * Returns the loop state; throws { status, message } otherwise.
+ */
+async function resume(gid, by, reason) {
+  const L = S.gh[gid];
+  const fail = function (m) { const e = new Error(m); e.status = 409; return e; };
+  if (!L) throw fail('No fertigation run in progress');
+  if (!L.safe) throw fail('Dosing is not in a safe stop');
+  if (RESUMABLE.indexOf(L.safeKind) < 0) throw fail('A ' + (L.safeKind === 'time' ? 'dosing-time' : 'dose-volume') + ' limit cannot be overridden: start a new run after checking the dosing unit');
+  if (L.resumes.length >= S.settings.max_resumes) throw fail('This run was already resumed ' + L.resumes.length + ' time(s) (limit fert.max_resumes = ' + S.settings.max_resumes + ')');
+  const e = envOf(gid); const lim = limitsOf(L);
+  if (!e.supply_ec || !e.supply_ph) throw fail('No valid supply EC/pH reading yet: the cause of the stop has not cleared');
+  if (e.supply_ec.value > lim.ec_cutoff) throw fail('Supply EC ' + e.supply_ec.value + ' is still above ' + lim.ec_cutoff);
+  if (e.supply_ph.value < lim.ph_low) throw fail('Supply pH ' + e.supply_ph.value + ' is still below ' + lim.ph_low);
+  const entry = { at: db.now(), by: by, reason: String(reason).slice(0, 200), stop: L.safe };
+  L.resumes.push(entry);
+  L.safe = null; L.safeKind = null; L.status = 'starting'; L.flowAt = null; L.lowPhSince = null; L.outEcSince = null; L.outPhSince = null; L.iEc = 0; L.iPh = 0;
+  L.u = { dosing_pump_a: 0, dosing_pump_b: 0, acid_pump: 0 };
+  await engine.clearAlarm('fert:safe:' + gid);
+  await db.query('UPDATE fert_runs SET resumes=?, overrides=? WHERE run_id=?', [L.resumes.length, JSON.stringify(L.resumes).slice(0, 2000), L.runId]);
+  const gh = engine.state.greenhouses[gid];
+  await engine.logEvent(gid, null, 'irrigation', 'warning', (gh ? gh.code + ': ' : '') + 'fertigation run #' + L.runId + ' dosing resumed by an operator after safe stop (' + entry.stop + '): ' + entry.reason,
+    (gh ? gh.code + '：' : '') + '施肥灌溉 #' + L.runId + ' 安全停止后由操作员恢复加药：' + entry.reason);
+  return { run_id: L.runId, resumes: L.resumes.length, max_resumes: S.settings.max_resumes, stop: entry.stop };
 }
 
 function record(gid, L) {
@@ -353,9 +421,8 @@ async function runStopped(run, status, water) {
         if (q < ln.qty - 0.0005) short.push(ln.code);
         cost += ln.qty * Number(m.unit_cost);
         if (q <= 0) continue;
-        await c.query("INSERT INTO material_transactions (material_id, txn_type, quantity, unit_cost, batch_id, notes, user_id) VALUES (?, 'consumption', ?, ?, ?, ?, NULL)",
-          [ln.material_id, -q, Number(m.unit_cost), batch ? batch.id : null, ('Fertigation run #' + run.id + ', recipe ' + L.recipe.code + ' (' + L.source + ' dosing' + (q < ln.qty - 0.0005 ? ', short ' + r2(ln.qty - q, 3) + ' ' + ln.unit : '') + ')').slice(0, 255)]);
-        await c.query('UPDATE materials SET current_stock=current_stock-? WHERE id=?', [q, ln.material_id]);
+        await require('../lib/stock').post(c.query.bind(c), { material_id: ln.material_id, txn_type: 'consumption', quantity: -q, unit_cost: Number(m.unit_cost), batch_id: batch ? batch.id : null, allow_short: true,
+          notes: 'Fertigation run #' + run.id + ', recipe ' + L.recipe.code + ' (' + L.source + ' dosing' + (q < ln.qty - 0.0005 ? ', short ' + r2(ln.qty - q, 3) + ' ' + ln.unit : '') + ')' });
       }
       await c.query('UPDATE fert_runs SET booked=1 WHERE run_id=?', [run.id]);
     });
@@ -384,9 +451,11 @@ function live(gid) {
     sensors: { supply_ec: v('supply_ec'), supply_ph: v('supply_ph'), drain_ec: v('drain_ec'), drain_ph: v('drain_ph'), water_flow: v('water_flow') },
     dosing: lv, max_rate_lph: sim.DOSING, light_mol_since_run: r2(S.light[gid] || 0, 2), last_run: S.lastRun[gid] || null,
     loop: L ? { run_id: L.runId, zone_id: L.zoneId, recipe_id: L.recipe.id, recipe_code: L.recipe.code, recipe_name: L.recipe.name, sp_ec: L.sp_ec, sp_ph: L.sp_ph, mode: L.mode, status: L.status, safe_stop: L.safe,
+      safe_kind: L.safeKind, safe_at: L.safeAt || null, can_resume: !!L.safe && RESUMABLE.indexOf(L.safeKind) >= 0 && L.resumes.length < S.settings.max_resumes, resumes: L.resumes,
+      limits: limitsOf(L), water_l: r2(L.waterL, 1), dosing_min: r2(L.dosingS / 60, 1),
       plan: L.plan, dosed_l: { a: r2(L.dosed.a, 3), b: r2(L.dosed.b, 3), acid: r2(L.dosed.acid, 3) }, i_ec: r2(L.iEc, 3), i_ph: r2(L.iPh, 3), last_error: L.lastError || null, source: L.source } : null,
     history: S.hist[gid] || [], settings: S.settings
   };
 }
 
-module.exports = { tick: tick, runStopped: runStopped, live: live, loadRecipe: loadRecipe, recipeSummary: recipeSummary, ensureDevices: ensureDevices, init: init, planSetpoint: planSetpoint, acidFeedforward: acidFeedforward, unitFactor: unitFactor, SETTING_DEFAULTS: SETTING_DEFAULTS, state: S };
+module.exports = { loadSettings: loadSettings, resume: resume, limitsOf: limitsOf, SETTING_RANGES: SETTING_RANGES, tick: tick, runStopped: runStopped, live: live, loadRecipe: loadRecipe, recipeSummary: recipeSummary, ensureDevices: ensureDevices, init: init, planSetpoint: planSetpoint, acidFeedforward: acidFeedforward, unitFactor: unitFactor, SETTING_DEFAULTS: SETTING_DEFAULTS, state: S };

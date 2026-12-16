@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { useRouter } from 'next/router';
 import { Camera, Upload, ScanLine, Brush, Save, GraduationCap, Sparkles, Trash2, ClipboardCheck } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { api, useApi } from '../lib/api';
@@ -6,6 +7,7 @@ import { num, dt } from '../lib/format';
 import { Panel, Async, Pill, Btn, Table, Select, Modal, DemoBanner, Empty } from '../components/ui';
 import { useGreenhouses } from '../components/common';
 import { DiagnosisSection } from '../components/diagnosis';
+import { InferenceHistory, HealthHistoryPanel } from '../components/imageHistory';
 
 const CLS: { id: number; en: string; zh: string; color: [number, number, number] }[] = [
   { id: 0, en: 'Background', zh: '背景', color: [0, 0, 0] }, { id: 1, en: 'Healthy leaf', zh: '健康叶片', color: [60, 170, 60] },
@@ -113,6 +115,7 @@ function Detail({ id, onClose, onChange }: { id: number; onClose: () => void; on
           {x.scouting_id ? <Pill status="active" label={L('Scouting record #', '巡查记录 #') + x.scouting_id} /> : a.suggestion.pest_code && can('scouting:write') && x.greenhouse_id ? <Btn size="sm" kind="primary" icon={<ClipboardCheck size={14} />} busy={busy === 's'} onClick={() => scout(a.suggestion)}>{L('Record scouting: ', '记录巡查：') + a.suggestion.pest_code + L(' severity ', ' 严重度 ') + a.suggestion.severity}</Btn> : null}
         </div>}
       </div>}
+      <InferenceHistory key={(a ? a.model_version : 0) + '-' + (x.diagnosis ? 'd' : '')} id={x.id} />
       {label && <Labeller img={x} onClose={() => setLabel(false)} onSaved={() => { setLabel(false); q.reload(true); onChange(); }} />}
     </Modal>;
   }}</Async>;
@@ -125,6 +128,8 @@ export default function Vision() {
   const [filter, setFilter] = useState(''); const [gh, setGh] = useState('');
   const list = useApi<any>('/vision/images' + (filter === 'alerts' ? '?alerts=1' : filter ? '?source=' + filter : ''), { refreshMs: 120000 });
   const [open, setOpen] = useState<number | null>(null); const [busy, setBusy] = useState('');
+  const router = useRouter();
+  useEffect(() => { const im = Number(router.query.image); if (im > 0) setOpen(im); }, [router.query.image]); // /vision?image=<id> (e.g. from an IP camera's photos)
   const fileRef = useRef<HTMLInputElement>(null); const camRef = useRef<HTMLInputElement>(null);
   const reload = () => { ov.reload(true); list.reload(true); };
   const upload = async (files: FileList | null, source: string) => {
@@ -148,6 +153,7 @@ export default function Vision() {
       {o.model && o.model.metrics && o.model.metrics.iou && <div className="row dim" style={{ gap: 12, fontSize: 12.5, marginTop: 6, flexWrap: 'wrap' }}>IoU: {Object.keys(o.model.metrics.iou).map((k) => <span key={k}>{k} {num(o.model.metrics.iou[k], 2)}</span>)}</div>}
       <p className="dim" style={{ fontSize: 12.5, margin: '8px 0 0' }}>{L('Per-pixel classifier (ONNX): background, healthy leaf, chlorosis, necrosis, powdery mildew. The starter model is trained on SYNTHETIC images (drawn leaves with painted symptoms); label your own photos and retrain — a new version is activated only if it is at least as good on held-out images.', '逐像素分类器（ONNX）：背景、健康叶片、黄化、坏死斑、白粉。初始模型基于合成图像（绘制叶片与症状）训练；请标注自己的照片后重新训练 — 只有在留出图像上不差于当前模型时才启用新版本。')}</p>
     </Panel>}</Async>
+    <HealthHistoryPanel />
     <Panel title={L('Photos', '照片')} style={{ marginTop: 14 }} right={<div className="row" style={{ gap: 8 }}>
       <Select value={filter} onChange={setFilter} options={[{ value: '', label: L('All', '全部') }, { value: 'alerts', label: L('Symptom alerts', '症状预警') }, { value: 'upload', label: L('Uploaded', '上传') }, { value: 'camera', label: L('Camera', '拍照') }, { value: 'synthetic', label: L('Synthetic', '合成') }]} />
       {can('ai:write') && <><Select value={gh} onChange={setGh} options={[{ value: '', label: L('Greenhouse…', '温室…') }].concat(ghs.list.map((g: any) => ({ value: String(g.id), label: g.code })))} />

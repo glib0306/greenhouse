@@ -9,8 +9,9 @@ import { LineChart } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { useGreenhouses, GhSelect, EnvVal, METRIC } from '../components/common';
 import { DeviceControl, subtypeLabel, stateText, isActive, manualAllowed } from '../components/DeviceControl';
+import { StrategyPanel } from '../components/rootzone';
 
-const TARGETS = ['ventilation_fan', 'heater', 'cooling_pad', 'roof_vent', 'shade_curtain', 'grow_light', 'dehumidifier', 'circulation_fan', 'co2_doser'];
+const TARGETS = ['ventilation_fan', 'heater', 'cooling_pad', 'roof_vent', 'shade_curtain', 'grow_light', 'dehumidifier', 'circulation_fan', 'co2_doser', 'mist_system', 'side_window'];
 
 export default function Climate() {
   const { L, lang, can, toast } = useApp();
@@ -70,6 +71,7 @@ export default function Climate() {
             {ct.conflict && <p className="warn-note">{L('Crops in this greenhouse need ranges that do not overlap — the target is their average. Consider moving a batch.', '本温室作物所需范围不重叠，目标取平均值。建议调整批次所在温室。')}</p>}
             {ct.corrections && ct.corrections.length > 0 && <p style={{ fontSize: 12.5, marginBottom: 0 }}><ShieldAlert size={14} style={{ verticalAlign: -2 }} /> {L('Disease-risk corrections active until', '病害风险修正生效至')} {String(ct.corrections[ct.corrections.length - 1].expires_at).slice(0, 16)}: {ct.corrections.map((a: any) => a.field + ' ' + (a.delta > 0 ? '+' : '') + num(a.delta)).join(', ')}</p>}
           </Panel>}
+          <StrategyPanel gid={gid} target={ct} onSaved={() => tq.reload(true)} />
           <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.4fr) minmax(0,1fr)', alignItems: 'start' }}>
             <Panel title={L('Climate Actuators', '环境执行器')} right={<span className="row" style={{ gap: 6 }}>{L('Mode', '模式')}: <Pill status={g.control_mode === 'auto' ? 'active' : 'warning'} label={g.control_mode === 'auto' ? L('Automatic', '自动') : g.control_mode === 'manual' ? L('Manual', '手动') : L('Maintenance', '维护')} /></span>}>
               {g.control_mode === 'auto' && can('control:operate') && <p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}><ShieldAlert size={14} style={{ verticalAlign: -2 }} /> {L('Automation rules drive these actuators. Switch the greenhouse to Manual on the Greenhouse page to operate them by hand.', '自动规则正在驱动这些执行器。如需手动操作，请在温室页面切换到手动模式。')}</p>}

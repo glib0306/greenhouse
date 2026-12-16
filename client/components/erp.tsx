@@ -2,13 +2,36 @@ import React, { useState } from 'react';
 import { Plus, Trash2, Banknote, XCircle } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { api, useApi } from '../lib/api';
-import { num, d, today, addDays } from '../lib/format';
+import { num, d, today, addDays, CUR } from '../lib/format';
 import { Async, Pill, Btn, Table, Select, Confirm, Pager } from './ui';
 import { ResourceForm, FieldDef } from './ResourceForm';
 
 /** Money with two decimals. The currency is shown in column headers and KPI units, not on every value. */
 export const money = (v: any) => num(v, 2);
-export const CUR = 'CNY';
+export { CUR };
+
+/** An amount in a document's currency: the code is added when it is not the base currency (column headers name the base). */
+export function Amt({ v, c, strong }: { v: any; c?: string | null; strong?: boolean }) {
+  const m = money(v); const foreign = !!c && c !== CUR;
+  return <>{strong ? <b>{m}</b> : m}{foreign && <span className="dim" style={{ fontSize: 12 }}> {c}</span>}</>;
+}
+
+/** Currency field of an order editor: empty = the party's default. Shows the rate the order will take, or why it cannot be saved. */
+export function DocCurrency({ value, onChange, partyCurrency, options, effective, rate, message }: { value: string; onChange: (v: string) => void; partyCurrency?: string | null; options: { value: string; label: string }[]; effective: string; rate: number | null; message?: string }) {
+  const { L } = useApp();
+  return <div className="field"><label>{L('Currency', '币种')}</label>
+    <select className="input" value={value} onChange={(e) => onChange(e.target.value)}><option value="">{L('Party default', '往来方默认')} ({partyCurrency || CUR})</option>{options.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}</select>
+    {effective !== CUR && <span className={'hint' + (rate ? '' : ' down')}>{rate ? '1 ' + effective + ' = ' + rate + ' ' + CUR : (message || L('No exchange rate for this date', '该日期无汇率'))}</span>}
+  </div>;
+}
+
+/** Active currencies for selects; the first option (empty) means the party's default currency, or the base. */
+export function useCurrencies() {
+  const q = useApi<any>('/finance/currencies');
+  const list: any[] = q.data ? q.data.currencies.filter((c: any) => c.is_active) : [];
+  const options = list.map((c: any) => ({ value: c.code, label: c.code + ' · ' + c.name + (c.is_base ? ' (base)' : '') }));
+  return { base: q.data ? q.data.base : CUR, list, options, multi: list.length > 1 };
+}
 
 /** Run a document action (confirm, deliver, receive, …) with a toast; resolves true on success. */
 export function useAction() {
@@ -43,7 +66,7 @@ let lineSeq = 1;
 export const newLine = (o?: Partial<DocLine>): DocLine => Object.assign({ key: lineSeq++, description: '', quantity: '', unit: 'kg', unit_price: '' }, o || {});
 
 /** Editable document lines with live amounts and totals. kind 'so' = sales (batch / crop / free text), 'po' = purchase (material). */
-export function LinesEditor({ kind, lines, setLines, taxRate, options }: { kind: 'so' | 'po'; lines: DocLine[]; setLines: (l: DocLine[]) => void; taxRate: number; options: { batches?: any[]; crops?: any[]; materials?: any[]; cropInfo?: Record<string, any> } }) {
+export function LinesEditor({ kind, lines, setLines, taxRate, options, currency }: { kind: 'so' | 'po'; lines: DocLine[]; setLines: (l: DocLine[]) => void; taxRate: number; options: { batches?: any[]; crops?: any[]; materials?: any[]; cropInfo?: Record<string, any> }; currency?: string }) {
   const { L, lang } = useApp();
   const info = (l: DocLine) => (!l.batch_id && l.crop_id && options.cropInfo ? options.cropInfo[String(l.crop_id)] : null);
   const set = (k: number, patch: Partial<DocLine>) => setLines(lines.map((l) => l.key === k ? Object.assign({}, l, patch) : l));
@@ -91,7 +114,7 @@ export function LinesEditor({ kind, lines, setLines, taxRate, options }: { kind:
       </tr>)}</tbody>
     </table></div>
     <div className="row mt"><Btn size="sm" icon={<Plus size={14} />} onClick={() => setLines(lines.concat([newLine({ unit: kind === 'so' ? 'kg' : '' })]))}>{L('Add line', '添加行')}</Btn><div className="spacer" style={{ flex: 1 }} />
-      <span className="dim">{L('Subtotal', '小计')}</span><b>{money(sub)}</b><span className="dim">{L('Tax', '税额')} ({num(taxRate, 1)}%)</span><b>{money(tax)}</b><span className="dim">{L('Total', '合计')}</span><b style={{ fontSize: 16 }}>{money(sub + tax)} {CUR}</b></div>
+      <span className="dim">{L('Subtotal', '小计')}</span><b>{money(sub)}</b><span className="dim">{L('Tax', '税额')} ({num(taxRate, 1)}%)</span><b>{money(tax)}</b><span className="dim">{L('Total', '合计')}</span><b style={{ fontSize: 16 }}>{money(sub + tax)} {currency || CUR}</b></div>
   </div>;
 }
 
@@ -99,10 +122,12 @@ export function LinesEditor({ kind, lines, setLines, taxRate, options }: { kind:
 export function PaymentForm({ inv, onClose, onSaved }: { inv: any; onClose: () => void; onSaved: () => void }) {
   const { L } = useApp();
   const balance = Math.round((Number(inv.total) - Number(inv.paid_amount)) * 100) / 100;
+  const cur = inv.currency || CUR; const foreign = cur !== CUR;
   const fields: FieldDef[] = [
-    { name: 'amount', label: L('Amount', '金额') + ' (' + CUR + ')', type: 'number', required: true, hint: L('Open balance', '未结余额') + ': ' + money(balance) },
+    { name: 'amount', label: L('Amount', '金额') + ' (' + cur + ')', type: 'number', required: true, hint: L('Open balance', '未结余额') + ': ' + money(balance) + ' ' + cur },
     { name: 'pay_date', label: L('Date', '日期'), type: 'date', required: true },
     { name: 'method', label: L('Method', '方式'), type: 'select', required: true, options: [['bank', L('Bank transfer', '银行转账')], ['cash', L('Cash', '现金')], ['wechat', L('WeChat Pay', '微信支付')], ['alipay', L('Alipay', '支付宝')], ['cheque', L('Cheque', '支票')], ['card', L('Card', '银行卡')], ['other', L('Other', '其他')]].map((x) => ({ value: x[0], label: x[1] })) },
+    ...(foreign ? [{ name: 'fx_rate', label: L('Actual rate', '实际汇率') + ' (1 ' + cur + ' = ? ' + CUR + ')', type: 'number', hint: L('Empty = the rate entered for the payment date. Invoice rate', '留空 = 付款日录入的汇率。发票汇率') + ': ' + Number(inv.fx_rate || 1) + '. ' + L('The difference is booked as an exchange gain or loss.', '差额记入汇兑损益。') } as FieldDef] : []),
     { name: 'reference', label: L('Reference', '参考号') }, { name: 'notes', label: L('Notes', '备注'), type: 'textarea' }
   ];
   return <ResourceForm title={(inv.kind === 'ar' ? L('Receive Payment — ', '收款 — ') : L('Pay Bill — ', '付款 — ')) + inv.inv_no + (inv.party_name ? ' · ' + inv.party_name : '')} path={'/invoices/' + inv.id + '/payments'} method="POST" fields={fields} initial={{ amount: balance, pay_date: today(), method: 'bank' }} onClose={onClose} onSaved={onSaved} />;
@@ -129,8 +154,8 @@ export function InvoiceList({ kind, canWrite, onChanged, refreshKey }: { kind: '
         { key: 'src', label: L('Source', '来源'), render: (r: any) => r.so_no || r.po_no || L('Manual', '手工') },
         { key: 'issue_date', label: L('Issued', '开票日'), render: (r: any) => d(r.issue_date) },
         { key: 'due_date', label: L('Due', '到期日'), render: (r: any) => <span className={Number(r.overdue) ? 'down' : ''}>{d(r.due_date)}{Number(r.overdue) ? ' (' + r.days_overdue + ' ' + L('d late', '天逾期') + ')' : ''}</span> },
-        { key: 'total', label: L('Total', '合计') + ' (' + CUR + ')', num: true, render: (r: any) => money(r.total) },
-        { key: 'balance', label: L('Balance', '余额'), num: true, render: (r: any) => <b>{money(r.balance)}</b> },
+        { key: 'total', label: L('Total', '合计') + ' (' + CUR + ')', num: true, render: (r: any) => <Amt v={r.total} c={r.currency} /> },
+        { key: 'balance', label: L('Balance', '余额'), num: true, render: (r: any) => <Amt v={r.balance} c={r.currency} strong /> },
         { key: 'status', label: L('Status', '状态'), render: (r: any) => <Pill status={Number(r.overdue) ? 'overdue' : r.status} /> },
         { key: 'a', label: '', render: (r: any) => canWrite && <span className="actions">
           {(r.status === 'open' || r.status === 'partial') && <Btn size="sm" icon={<Banknote size={14} />} onClick={() => setPay(r)}>{r.kind === 'ar' ? L('Receive', '收款') : L('Pay', '付款')}</Btn>}

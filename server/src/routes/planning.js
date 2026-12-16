@@ -494,6 +494,12 @@ async function checkPlan(plan, lineIds) {
     if (o.type === 'labour') { if (lines.some(function (l) { return overlapDays(l.start_date, l.end_date, o.week) > 0; })) warnings.push(Object.assign({ message: 'Labour demand ' + o.demand + ' h exceeds available ' + o.capacity + ' h in week ' + isoWeek(o.week) + ' (estimate)' }, o)); return; }
     if (touches(o.greenhouse_id, o.zone_id, o.week)) warnings.push(Object.assign({ message: (o.type === 'zone' ? 'Zone ' : 'Greenhouse ') + o.code + ' area ' + o.demand + ' m² exceeds capacity ' + o.capacity + ' m² in week ' + isoWeek(o.week) + ' (estimate)' }, o));
   });
+  // Crop rotation in soil (lib/rotation.js): a line on a zone after a crop of the same family, inside the family's gap
+  const rot = require('../lib/rotation');
+  for (const l of lines) {
+    if (!l.zone_id) continue;
+    (await rot.check(db.query, { crop_id: l.crop_id, start_date: l.start_date, zone_id: l.zone_id })).forEach(function (w) { warnings.push(Object.assign({ line_id: l.id, greenhouse_id: l.greenhouse_id, zone_id: l.zone_id }, w)); });
+  }
   return { ok: warnings.length === 0, warnings: warnings, lines: lines.map(function (l) { return l.id; }), from: c.from, to: c.to, labour_basis: c.labour_basis };
 }
 const parseIds = function (v) { return Array.isArray(v) ? v.map(Number).filter(function (x) { return Number.isInteger(x) && x > 0; }) : null; };
@@ -541,10 +547,10 @@ r.put('/planning/settings', requirePerm('production:write'), async function (req
     if (b[k] === undefined) continue;
     const v = coerce(k, { type: 'number', min: 0, max: k === 'plan.capacity_weeks' ? 52 : 1000 }, b[k]);
     if (v === null) continue;
-    await db.query('INSERT INTO settings (skey, svalue) VALUES (?,?) ON DUPLICATE KEY UPDATE svalue=VALUES(svalue), updated_at=NOW()', [k, String(v)]);
     saved[k] = v;
   }
   if (!Object.keys(saved).length) throw bad('No valid settings');
+  await require('../lib/settingsHistory').save(req, saved, { action: 'save', note: 'Planning settings' }); // versioned, can be rolled back in Settings
   await audit(req, 'update', 'settings', 'plan', saved);
   return { settings: await planSettings() };
 });

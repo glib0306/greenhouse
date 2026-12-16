@@ -5,7 +5,7 @@ import { useApp } from '../lib/app';
 import { api, useApi } from '../lib/api';
 import { num, d, dt, today, addDays } from '../lib/format';
 import { Async, Pill, Btn, Table, Modal, Confirm } from './ui';
-import { money, CUR, useAction, LinesEditor, DocLine, newLine } from './erp';
+import { money, CUR, useAction, LinesEditor, DocLine, newLine, useCurrencies, DocCurrency } from './erp';
 import { SupplyCheck } from './chain';
 
 /** Create or edit a draft sales order. */
@@ -15,14 +15,20 @@ export function OrderEditor({ order, onClose, onSaved }: { order: any; onClose: 
   const batches = useApi<any>('/sales/available-batches');
   const crops = useApi<any>('/crops?pageSize=200');
   const settings = useApi<any>('/settings');
-  const [h, setH] = useState<any>({ customer_id: order.customer_id || '', order_date: d(order.order_date || today()), delivery_date: order.delivery_date ? d(order.delivery_date) : addDays(today(), 3), tax_rate: order.tax_rate === undefined ? '' : order.tax_rate, notes: order.notes || '' });
+  const [h, setH] = useState<any>({ customer_id: order.customer_id || '', order_date: d(order.order_date || today()), delivery_date: order.delivery_date ? d(order.delivery_date) : addDays(today(), 3), tax_rate: order.tax_rate === undefined ? '' : order.tax_rate, notes: order.notes || '', currency: order.currency && order.currency !== CUR ? order.currency : '' });
   const [lines, setLines] = useState<DocLine[]>([newLine()]);
+  const curs = useCurrencies();
   const [busy, setBusy] = useState<string | null>(null); const [err, setErr] = useState('');
   const ctx = useApi<any>('/sales/order-context?customer_id=' + (h.customer_id || 0) + '&due=' + (h.delivery_date || '') + (order.id ? '&exclude=' + order.id : ''), { deps: [h.customer_id, h.delivery_date] });
   const cu = ctx.data && ctx.data.customer;
   const sub = lines.reduce((t, l) => t + Math.round((Number(l.quantity) || 0) * (Number(l.unit_price) || 0) * 100) / 100, 0);
   const total = Math.round(sub * (1 + (Number(h.tax_rate) || 0) / 100) * 100) / 100;
-  const overCredit = !!(cu && cu.headroom !== null && total > cu.headroom);
+  const party = custs.data && custs.data.rows.find((c: any) => String(c.id) === String(h.customer_id));
+  const cur = h.currency || (party && party.currency) || CUR;
+  const rq = useApi<any>(cur !== CUR ? '/finance/rate?currency=' + cur + '&date=' + h.order_date : null, { deps: [cur, h.order_date] });
+  const rate = cur === CUR ? 1 : rq.data ? rq.data.rate : null;
+  // Credit is in the base currency
+  const overCredit = !!(cu && cu.headroom !== null && total * (rate || 1) > cu.headroom);
   const badDate = !!(h.delivery_date && h.order_date && h.delivery_date < h.order_date);
   useEffect(() => { if (h.tax_rate === '' && settings.data) setH((x: any) => Object.assign({}, x, { tax_rate: settings.data['erp.tax_rate'] || 0 })); }, [settings.data]);
   useEffect(() => {
@@ -52,20 +58,22 @@ export function OrderEditor({ order, onClose, onSaved }: { order: any; onClose: 
       <div className="field"><label>{L('Customer', '客户')}<span style={{ color: 'var(--critical)' }}> *</span></label><select className="input" value={h.customer_id} onChange={set('customer_id')}><option value="">{L('— select —', '— 请选择 —')}</option>{custs.data && custs.data.rows.map((c: any) => <option key={c.id} value={c.id}>{c.code} · {lang === 'zh' && c.name_zh ? c.name_zh : c.name}</option>)}</select></div>
       <div className="field"><label>{L('VAT rate (%)', '增值税率 (%)')}</label><input className="input" type="number" step="any" min="0" value={h.tax_rate} onChange={set('tax_rate')} /></div>
       <div className="field"><label>{L('Order date', '订单日期')}</label><input className="input" type="date" value={h.order_date} onChange={set('order_date')} /></div>
+      {curs.multi && <DocCurrency value={h.currency} onChange={(v) => setH(Object.assign({}, h, { currency: v }))} partyCurrency={party && party.currency} options={curs.options} effective={cur} rate={rate} message={rq.data && rq.data.message} />}
       <div className="field"><label>{L('Requested delivery', '要求交货日期')}</label><input className="input" type="date" min={h.order_date} value={h.delivery_date} onChange={set('delivery_date')} style={badDate ? { borderColor: 'var(--critical)' } : undefined} />{badDate && <span className="hint down">{L('Before the order date', '早于订单日期')}</span>}</div>
       <div className="field full"><label>{L('Notes', '备注')}</label><input className="input" value={h.notes} onChange={set('notes')} /></div>
     </div>
     {cu && <div className="row wrap" style={{ gap: 18, marginTop: 10, padding: '8px 12px', border: '1px solid ' + (overCredit || cu.overdue_ar > 0 ? 'var(--warning)' : 'var(--border)'), borderRadius: 8, background: 'var(--panel-2)', fontSize: 13 }}>
+      <span className="dim">{L('Credit, in', '信用额度，单位')} {CUR}:</span>
       <span><span className="dim">{L('Payment terms', '付款期限')} </span><b>{cu.payment_terms_days} {L('days', '天')}</b></span>
       <span><span className="dim">{L('Open receivables', '未结应收')} </span><b>{money(cu.open_ar)}</b>{cu.overdue_ar > 0 && <span className="down"> ({L('overdue', '逾期')} {money(cu.overdue_ar)})</span>}</span>
       <span><span className="dim">{L('Confirmed orders not invoiced', '已确认未开票')} </span><b>{money(cu.open_so)}</b></span>
       <span><span className="dim">{L('Credit limit', '信用额度')} </span><b>{cu.credit_limit > 0 ? money(cu.credit_limit) : L('no limit', '不限')}</b></span>
       {cu.headroom !== null && <span><span className="dim">{L('Available', '可用')} </span><b className={overCredit ? 'down' : 'up'}>{money(cu.headroom)}</b></span>}
-      {overCredit && <span className="down" style={{ width: '100%' }}><AlertTriangle size={14} style={{ verticalAlign: -2 }} /> {L('This order (' + money(total) + ') exceeds the available credit: confirming it needs a credit override.', '本订单（' + money(total) + '）超出可用额度：确认时需要越权批准。')}</span>}
+      {overCredit && <span className="down" style={{ width: '100%' }}><AlertTriangle size={14} style={{ verticalAlign: -2 }} /> {L('This order (' + (money(total * (rate || 1)) + ' ' + CUR) + ') exceeds the available credit: confirming it needs a credit override.', '本订单（' + (money(total * (rate || 1)) + ' ' + CUR) + '）超出可用额度：确认时需要越权批准。')}</span>}
     </div>}
     <h4 style={{ margin: '16px 0 8px' }}>{L('Lines', '明细')}</h4>
     <p className="dim" style={{ margin: '0 0 8px', fontSize: 12.5 }}>{L('Pick a harvested batch to sell traced produce: delivery records the customer on the batch for forward traceability.', '选择已采收批次以销售可追溯产品：交货时会在批次上记录客户，实现正向追溯。')}</p>
-    <LinesEditor kind="so" lines={lines} setLines={setLines} taxRate={Number(h.tax_rate) || 0} options={{ batches: avail, crops: crops.data ? crops.data.rows : [], cropInfo: ctx.data ? ctx.data.crops : undefined }} />
+    <LinesEditor kind="so" currency={cur} lines={lines} setLines={setLines} taxRate={Number(h.tax_rate) || 0} options={{ batches: avail, crops: crops.data ? crops.data.rows : [], cropInfo: ctx.data ? ctx.data.crops : undefined }} />
     <p className="dim" style={{ margin: '8px 0 0', fontSize: 12 }}>{L('Choosing a crop fills the description, unit and last price. Stock and growing supply are counted up to the requested delivery date; a shortfall is planned as production when the order is confirmed.', '选择作物会自动填入描述、单位和上次价格。库存和在种供应按要求交货日期计算；确认订单时，缺口会自动安排生产。')}</p>
     {err && <p className="err-text" role="alert">{err}</p>}
   </Modal>;
@@ -110,7 +118,7 @@ export function OrderDetail({ id, onClose, onChanged, onEdit, hideFollow }: { id
       { key: 'unit_price', label: L('Unit price', '单价'), num: true, render: (r: any) => money(r.unit_price) },
       { key: 'amount', label: L('Amount', '金额'), num: true, render: (r: any) => <b>{money(r.amount)}</b> }
     ]} />}</Async>
-    <div className="row mt" style={{ justifyContent: 'flex-end', gap: 16 }}><span className="dim">{L('Subtotal', '小计')} <b>{money(o.subtotal)}</b></span><span className="dim">{L('Tax', '税额')} <b>{money(o.tax_amount)}</b></span><span>{L('Total', '合计')} <b style={{ fontSize: 17 }}>{money(o.total)} {CUR}</b></span></div>
+    <div className="row mt" style={{ justifyContent: 'flex-end', gap: 16 }}><span className="dim">{L('Subtotal', '小计')} <b>{money(o.subtotal)}</b></span><span className="dim">{L('Tax', '税额')} <b>{money(o.tax_amount)}</b></span><span>{L('Total', '合计')} <b style={{ fontSize: 17 }}>{money(o.total)} {o.currency || CUR}</b>{o.currency && o.currency !== CUR && <span className="dim" style={{ fontSize: 12 }}> · {L('rate', '汇率')} {Number(o.fx_rate)} ≈ {money(Number(o.total) * Number(o.fx_rate))} {CUR}</span>}</span></div>
     <SupplyCheck key={o.status} soId={id} onPlanned={after} />
     {can('sales:read') && !hideFollow && <div className="mt"><Link href={'/value-chain?so=' + id}><a className="link-btn">{L('Follow this order through production, climate and cash →', '查看本订单的生产、环境与收款全过程 →')}</a></Link></div>}
     {ask === 'credit' && <Confirm title={L('Credit limit exceeded', '超出信用额度')} message={<><p style={{ marginTop: 0 }}>{creditMsg}</p><p>{L('Confirm the order anyway? The override is recorded in the audit log.', '仍要确认订单？此次越权操作将记录在审计日志中。')}</p></>} confirmLabel={L('Confirm anyway', '仍然确认')}

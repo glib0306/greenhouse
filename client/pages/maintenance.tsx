@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
-import { Plus, Pencil, Boxes, Activity, CalendarClock, AlertOctagon, ClipboardList, Wallet, Check, Play, CheckCircle2 } from 'lucide-react';
+import { Plus, Pencil, Boxes, Activity, CalendarClock, AlertOctagon, ClipboardList, Wallet, Check, Play, CheckCircle2, Package, Trash2 } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { api, useApi } from '../lib/api';
 import { num, d, dt, today, addDays } from '../lib/format';
-import { Panel, Kpi, Async, Pill, Btn, Table, Select, Tabs, Bar, SearchBox, Pager } from '../components/ui';
+import { Panel, Kpi, Async, Pill, Btn, Table, Select, Tabs, Bar, SearchBox, Pager, Modal } from '../components/ui';
 import { BarChart, Legend } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 
@@ -13,6 +13,7 @@ export default function Maintenance() {
   const { L, lang, can, toast } = useApp();
   const [tab, setTab] = useState('overview'); const [status, setStatus] = useState('all'); const [search, setSearch] = useState(''); const [page, setPage] = useState(1);
   const [form, setForm] = useState<{ kind: string; v: any } | null>(null);
+  const [parts, setParts] = useState<any>(null);
   const stats = useApi<any>('/maintenance/stats', { refreshMs: 60000 });
   const wos = useApi<any>(tab === 'orders' ? '/maintenance-orders?pageSize=20&page=' + page + '&status=' + status + '&search=' + encodeURIComponent(search) : null);
   const pms = useApi<any>(tab === 'pm' ? '/pm-plans?pageSize=300' : null);
@@ -51,6 +52,7 @@ export default function Maintenance() {
     { key: 'a', label: '', render: (r: any) => w && <span className="actions">
       {r.status === 'open' && <button className="act" title={L('Start', '开始')} onClick={() => setWo(r, 'in_progress')}><Play size={15} /></button>}
       {r.status === 'in_progress' && <button className="act" title={L('Complete', '完成')} onClick={() => setForm({ kind: 'wo', v: Object.assign({}, r, { status: 'completed' }) })}><CheckCircle2 size={15} /></button>}
+      <button className="act" title={L('Spare parts', '备件')} onClick={() => setParts(r)}><Package size={15} /></button>
       <button className="act" title={L('Edit', '编辑')} onClick={() => setForm({ kind: 'wo', v: r })}><Pencil size={15} /></button></span> }
   ];
   return (
@@ -66,7 +68,9 @@ export default function Maintenance() {
         <Kpi icon={<ClipboardList size={24} />} color="var(--s5)" label={L('Open Work Orders', '未完成工单')} value={s.open_work_orders} />
         <Kpi icon={<Wallet size={24} />} color="var(--s3)" label={L('Cost This Month', '本月费用')} value={num(s.cost_this_month)} unit="CNY" sub={<span className="dim">{num(s.downtime_this_month, 1)} h {L('downtime', '停机')}</span>} />
       </div>}</Async>
-      <Tabs value={tab} onChange={(k) => { setTab(k); setPage(1); }} tabs={[{ key: 'overview', label: L('Overview', '概览') }, { key: 'orders', label: L('Work Orders', '工单') }, { key: 'pm', label: L('Preventive Maintenance', '预防性维护') }, { key: 'calibration', label: L('Calibration', '校准记录') }]} />
+      <Tabs value={tab} onChange={(k) => { setTab(k); setPage(1); }} tabs={[{ key: 'overview', label: L('Overview', '概览') }, { key: 'orders', label: L('Work Orders', '工单') }, { key: 'pm', label: L('Preventive Maintenance', '预防性维护') }, { key: 'calibration', label: L('Calibration', '校准记录') }, { key: 'lifecycle', label: L('Lifecycle', '生命周期') }]} />
+      {tab === 'lifecycle' && <Lifecycle />}
+      {parts && <PartsModal wo={parts} canWrite={!!w} onClose={() => { setParts(null); reload(); }} />}
       {tab === 'overview' && <Async q={stats}>{(s) => { const days = Array.from({ length: 30 }, (_, i) => addDays(today(), i - 29)); const v = (dd: string, t: string) => { const r = s.trend.filter((x: any) => String(x.d).slice(0, 10) === dd && x.mtype === t)[0]; return r ? r.n : 0; };
         const series = [{ name: L('Preventive (PM)', '预防性 (PM)'), color: 'var(--s1)', values: days.map((dd) => v(dd, 'PM')) }, { name: L('Corrective (CM)', '纠正性 (CM)'), color: 'var(--s2)', values: days.map((dd) => v(dd, 'CM')) }];
         return <>
@@ -110,4 +114,54 @@ export default function Maintenance() {
       {form && form.kind === 'cal' && <ResourceForm title={L('Calibration Record', '校准记录')} path="/calibration-records" fields={calFields} initial={form.v} onClose={() => setForm(null)} onSaved={reload} />}
     </>
   );
+}
+
+/** Spare parts issued to a work order: consumed from stock and added to its cost; returned while the order is open. */
+function PartsModal({ wo, canWrite, onClose }: { wo: any; canWrite: boolean; onClose: () => void }) {
+  const { L, lang, toast } = useApp();
+  const q = useApi<any>('/maintenance-orders/' + wo.id + '/parts');
+  const mats = useApi<any>('/materials?pageSize=500');
+  const [mid, setMid] = useState(''); const [qty, setQty] = useState('1'); const [busy, setBusy] = useState(false);
+  const open = wo.status !== 'completed' && wo.status !== 'cancelled';
+  const issue = () => { setBusy(true); api('/maintenance-orders/' + wo.id + '/parts', { method: 'POST', body: { material_id: Number(mid), quantity: Number(qty) } }).then(() => { toast(L('Part issued from stock', '备件已出库'), 'success'); setMid(''); setQty('1'); q.reload(true); }).catch((e: any) => toast(e.message, 'error')).finally(() => setBusy(false)); };
+  const back = (p: any) => api('/maintenance-orders/' + wo.id + '/parts/' + p.id, { method: 'DELETE' }).then(() => { toast(L('Part returned to stock', '备件已退回库存'), 'success'); q.reload(true); }).catch((e: any) => toast(e.message, 'error'));
+  return <Modal title={L('Spare parts · ', '备件 · ') + wo.wo_no} onClose={onClose}>
+    <Async q={q}>{(x) => <>
+      <Table rows={x.rows} columns={[{ key: 'material', label: L('Part', '备件'), render: (r: any) => r.material_code + ' · ' + (lang === 'zh' && r.material_name_zh ? r.material_name_zh : r.material_name) }, { key: 'quantity', label: L('Qty', '数量'), num: true, render: (r: any) => num(r.quantity, 2) + ' ' + r.unit }, { key: 'unit_cost', label: L('Unit cost', '单价'), num: true, render: (r: any) => num(r.unit_cost, 2) }, { key: 'created_at', label: L('Issued', '出库'), render: (r: any) => dt(r.created_at) + (r.username ? ' · ' + r.username : '') }, { key: 'a', label: '', render: (r: any) => canWrite && open && <button className="act" title={L('Return to stock', '退回库存')} onClick={() => back(r)}><Trash2 size={15} /></button> }]} />
+      <p className="dim" style={{ fontSize: 12.5 }}>{L('Parts cost', '备件费用')}: <b>{num(x.parts_cost, 2)}</b> · {L('work order cost', '工单费用')} {num(x.order.cost, 2)}</p>
+    </>}</Async>
+    {canWrite && open && <div className="row" style={{ gap: 8, marginTop: 8 }}>
+      <Select value={mid} onChange={setMid} options={[{ value: '', label: L('Choose a part…', '选择备件…') }].concat(((mats.data && mats.data.rows) || []).map((m: any) => ({ value: String(m.id), label: m.code + ' · ' + (lang === 'zh' && m.name_zh ? m.name_zh : m.name) + ' (' + num(m.current_stock, 1) + ' ' + m.unit + ')' })))} />
+      <input className="input" type="number" min={0} step="any" style={{ width: 90 }} value={qty} onChange={(e) => setQty(e.target.value)} />
+      <Btn kind="accent" size="sm" busy={busy} disabled={!mid || !(Number(qty) > 0)} onClick={issue}>{L('Issue', '出库')}</Btn>
+    </div>}
+    {!open && <p className="dim" style={{ fontSize: 12.5 }}>{L('The work order is closed: parts can no longer be issued or returned.', '工单已关闭，不能再出库或退回备件。')}</p>}
+  </Modal>;
+}
+
+const LIFE: Record<string, [string, string, string]> = { replace: ['Replace now', '应更换', 'critical'], plan_replacement: ['Plan replacement (≤ 1 year)', '计划更换（≤1 年）', 'warning'], in_service: ['In service', '在用', 'ok'], unknown: ['No expected life', '未设寿命', 'neutral'], retired: ['Retired', '已退役', 'inactive'] };
+/** Equipment lifecycle: age against expected life, maintenance cost to date and the replacement budget. */
+function Lifecycle() {
+  const { L } = useApp();
+  const q = useApi<any>('/equipment/lifecycle');
+  const [f, setF] = useState('');
+  return <Async q={q}>{(x) => <>
+    <div className="kpis">
+      <Kpi icon={<AlertOctagon size={24} />} color="var(--critical)" label={L('Replace now', '应更换')} value={x.summary.replace} />
+      <Kpi icon={<CalendarClock size={24} />} color="var(--warning)" label={L('Replace within a year', '一年内更换')} value={x.summary.plan_replacement} />
+      <Kpi icon={<Wallet size={24} />} color="var(--s3)" label={L('Replacement budget', '更换预算')} value={num(x.summary.replacement_budget)} sub={<span className="dim">{L('devices due or due within a year', '到期及一年内到期设备')}</span>} />
+      <Kpi icon={<Boxes size={24} />} color="var(--s2)" label={L('No expected life set', '未设预期寿命')} value={x.summary.unknown} sub={<span className="dim">{L('of ', '共 ')}{x.summary.devices}</span>} />
+    </div>
+    <Panel title={L('Equipment Lifecycle', '设备生命周期')} right={<Select value={f} onChange={setF} options={[{ value: '', label: L('All', '全部') }].concat(Object.keys(LIFE).map((k) => ({ value: k, label: L(LIFE[k][0], LIFE[k][1]) })))} />}>
+      <Table rows={x.rows.filter((r: any) => !f || r.life_status === f)} columns={[
+        { key: 'code', label: L('Device', '设备'), render: (r: any) => <span><b>{r.code}</b> <span className="dim">{r.name}</span></span> }, { key: 'greenhouse_code', label: L('Greenhouse', '温室'), render: (r: any) => r.greenhouse_code || '—' },
+        { key: 'install_date', label: L('Installed', '安装'), render: (r: any) => d(r.install_date) }, { key: 'age_years', label: L('Age (y)', '使用年限'), num: true, render: (r: any) => r.age_years === null ? '—' : num(r.age_years, 1) },
+        { key: 'expected_life_years', label: L('Expected life (y)', '预期寿命'), num: true, render: (r: any) => r.expected_life_years === null ? '—' : num(r.expected_life_years, 1) },
+        { key: 'remaining_years', label: L('Remaining (y)', '剩余'), num: true, render: (r: any) => r.remaining_years === null ? '—' : <span className={r.remaining_years <= 0 ? 'down' : ''}>{num(r.remaining_years, 1)}</span> },
+        { key: 'operating_hours', label: L('Running h', '运行小时'), num: true, render: (r: any) => num(r.operating_hours, 0) },
+        { key: 'failures', label: L('Breakdowns', '故障次数'), num: true }, { key: 'maintenance_cost', label: L('Maintenance cost', '维护费用'), num: true, render: (r: any) => num(r.maintenance_cost, 0) + (r.cost_ratio !== null ? ' (' + r.cost_ratio + '%)' : '') },
+        { key: 'life_status', label: L('Status', '状态'), render: (r: any) => <Pill status={LIFE[r.life_status][2]} label={L(LIFE[r.life_status][0], LIFE[r.life_status][1])} /> }]} />
+      <p className="dim" style={{ fontSize: 12, marginBottom: 0 }}>{L('Set the expected life, replacement cost and retirement date on each device (Equipment → Edit). The percentage is the maintenance cost so far against the replacement cost.', '请在设备编辑中设置预期寿命、更换成本和退役日期。百分比为累计维护费用占更换成本的比例。')}</p>
+    </Panel>
+  </>}</Async>;
 }

@@ -199,12 +199,25 @@ r.post('/fertigation/runs', requirePerm('control:operate'), async function (req)
   if (busy) throw bad('Zone is already irrigating (run #' + busy.id + ')');
   const ghBusy = await db.one("SELECT r.id FROM irrigation_runs r LEFT JOIN irrigation_plans p ON p.id=r.plan_id WHERE r.greenhouse_id=? AND r.status='running' AND (r.recipe_id IS NOT NULL OR p.recipe_id IS NOT NULL)", [zone.greenhouse_id]);
   if (ghBusy) throw bad('The dosing unit of this greenhouse is busy with run #' + ghBusy.id);
-  const ins = await db.query("INSERT INTO irrigation_runs (greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, started_at, status, source, recipe_id, decision) VALUES (?,?,?,?,?,?,'running','simulated',?,?)", [zone.greenhouse_id, zoneId, db.today(), 'manual', dur, db.now(), rid, 'manual fertigation run']);
+  const ins = await db.query("INSERT INTO irrigation_runs (greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, started_at, status, source, recipe_id, decision) VALUES (?,?,?,?,?,?,'running','simulated',?,?)", [zone.greenhouse_id, zoneId, require('../lib/siteClock').today(zone.greenhouse_id), 'manual', dur, db.now(), rid, 'manual fertigation run']);
   const run = { id: ins.insertId, greenhouse_id: zone.greenhouse_id, zone_id: zoneId, planned_duration_min: dur, nutrient_a_l: 0, nutrient_b_l: 0 };
   try { await engine.startRun(run); }
   catch (e) { await engine.stopRun(run, 'aborted', e.message); const err = bad(e.message); err.status = e.status || 409; throw err; }
   await audit(req, 'start_fertigation', 'zones', zoneId, { duration_min: dur, recipe_id: rid, run_id: ins.insertId });
   return { id: ins.insertId };
+});
+
+/** Operator override after a dosing safe stop (cps/fertigation.js resume(): reason, cause cleared, limited per run). */
+r.post('/fertigation/live/:ghId/resume', requirePerm('control:operate'), async function (req) {
+  const gid = Number(req.params.ghId);
+  if (!Number.isInteger(gid) || gid <= 0) throw notFound('Greenhouse not found');
+  const reason = String((req.body && req.body.reason) || '').trim();
+  if (reason.length < 5) throw bad('A reason of at least 5 characters is required to resume dosing', { field: 'reason' });
+  let res;
+  try { res = await ctl.resume(gid, req.user.username || String(req.user.id), reason); }
+  catch (e) { if (e.status === 409) throw conflict(e.message); throw e; }
+  await audit(req, 'resume_dosing', 'fert_runs', res.run_id, { reason: reason, stop: res.stop, resumes: res.resumes });
+  return res;
 });
 
 // ---------------- Root-zone model ----------------

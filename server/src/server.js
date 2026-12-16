@@ -8,12 +8,15 @@ const config = require('./config');
 const db = require('./db');
 const { Router, createHandler } = require('./lib/http');
 const { authenticate } = require('./lib/auth');
+const scope = require('./lib/scope');
 const sse = require('./lib/sse');
 const engine = require('./cps/engine');
 
 const api = new Router();
 function mountPrivate(router) {
-  router.routes.forEach(function (r) { r.handlers = [authenticate].concat(r.handlers); });
+  // authenticate, then the user's site / farm scope (lib/scope.js): requests naming another site's greenhouse are
+  // refused and the lists in the response are filtered
+  router.routes.forEach(function (r) { const h = r.handlers; r.handlers = [authenticate, scope.guard].concat(h.slice(0, -1), [scope.wrap(h[h.length - 1])]); });
   api.use('/api', router);
 }
 
@@ -22,6 +25,8 @@ api.use('/api', authRoutes.pub);
 api.use('/api', require('./routes/cps').ingest);
 const tlsRoutes = require('./routes/tls');
 api.use('/api', tlsRoutes.pub);
+const replRoutes = require('./routes/replication');
+api.use('/api', replRoutes.pub); // site servers, authenticated by their replication token
 
 const stream = new Router();
 stream.get('/stream', function (req, res) { sse.subscribe(req, res); });
@@ -31,6 +36,7 @@ mountPrivate(authRoutes.priv);
 mountPrivate(require('./routes/mes').router);
 mountPrivate(require('./routes/cps').router);
 mountPrivate(require('./routes/analytics').router);
+mountPrivate(require('./routes/bi').router);
 mountPrivate(require('./routes/erp').router);
 mountPrivate(require('./routes/chain').router);
 mountPrivate(require('./routes/compliance').router);
@@ -43,16 +49,28 @@ mountPrivate(require('./routes/fertigation').router);
 mountPrivate(require('./routes/harvest').router);
 mountPrivate(require('./routes/studio').router);
 mountPrivate(require('./routes/ledger').router);
+mountPrivate(require('./routes/finance').router);
+mountPrivate(require('./routes/requisitions').router);
+mountPrivate(require('./routes/logistics').router);
+mountPrivate(require('./routes/stock').router);
+mountPrivate(require('./routes/cultivation').router);
+mountPrivate(require('./routes/rootzone').router);
+mountPrivate(require('./routes/energymgmt').router);
 mountPrivate(tlsRoutes.router);
 mountPrivate(require('./routes/sync').router);
 mountPrivate(require('./routes/diagnosis').router);
 mountPrivate(require('./routes/updates').router);
 mountPrivate(require('./routes/recalls').router);
+mountPrivate(replRoutes.router);
+mountPrivate(require('./routes/reports').router);
+mountPrivate(require('./routes/platform').router);
+mountPrivate(require('./routes/dataimport').router);
 const system = require('./routes/system');
 mountPrivate(system.router);
 mountPrivate(require('./routes/resources').router);
+require('./lib/internal').setRouter(api);
 
-const apiHandler = createHandler(api, { corsOrigins: config.corsOrigins });
+const apiHandler = createHandler(api, { corsOrigins: config.corsOrigins, metrics: require('./lib/metrics') });
 require('./lib/dispatch').setHandler(apiHandler); // sync push replays device changes through the same API
 // Desktop build: the same port also serves the exported UI, so the UI calls the API on its own origin.
 const serveUi = config.uiDir ? require('./lib/static').createStatic(config.uiDir) : null;
@@ -62,6 +80,8 @@ function onRequest(req, res) {
 }
 const server = http.createServer(onRequest);
 server.keepAliveTimeout = 65000;
+const liveWs = require('./lib/ws'); // WebSocket live channel /api/ws on both listeners
+liveWs.attach(server);
 let httpsServer = null;
 /** HTTPS on the local network with the server's own CA (lib/tls.js). A failure here never stops the HTTP API. */
 function startHttps() {
@@ -70,6 +90,7 @@ function startHttps() {
     const t = require('./lib/tls').ensure();
     httpsServer = require('https').createServer({ key: t.key, cert: t.cert, minVersion: 'TLSv1.2' }, onRequest);
     httpsServer.keepAliveTimeout = 65000;
+    liveWs.attach(httpsServer);
     httpsServer.on('error', function (e) { console.error('[tls] HTTPS listener: ' + e.message); tlsRoutes.attach({ listening: false, error: e.message }); });
     httpsServer.listen(config.httpsPort, config.host, function () {
       tlsRoutes.attach({ listening: true, error: null, server: httpsServer });
@@ -117,16 +138,26 @@ async function main() {
   setInterval(function () { try { tlsRoutes.refresh(); } catch (e) { console.error('[tls] ' + e.message); } }, 3600e3).unref();
   await engine.start();
   require('./lib/ai').start(); // local AI: climate roll-up and self-learning (hourly)
+  require('./lib/commLog').start(); // stored device communication failures and hourly counters (IOT-010)
+  require('./lib/stockAlerts').start(); // reorder alarms when stock falls below the minimum (every 15 min)
+  require('./lib/cropSchedule').start(); // crop-work tasks from the cultivation schedules (every 6 h)
   require('./cps/energy').start();
   require('./lib/demoDay').start(); // demo installs: today's operation plan advances through the day
 require('./lib/vision').installStarter().then(function (r) { if (r && r.version) console.log('[vision] starter model registered (synthetic, mIoU ' + r.miou + ')'); }).catch(function (e) { console.error('[vision] starter model: ' + e.message); }); // daily energy optimiser (when energy.auto_apply)
 require('./lib/harvestModel').ensure().then(function (r) { if (r && r.registered) console.log('[harvest] model v' + r.version + ' registered (model estimate, demo data)'); }).catch(function (e) { console.error('[harvest] model: ' + e.message); });
   setInterval(scheduler, 60000);
+  // scheduled custom reports: the last complete day, week or month (routes/reports.js)
+  const reportRun = function () { require('./routes/reports').runSchedules().then(function (n) { if (n) console.log('[reports] ' + n + ' scheduled report(s) written'); }, function (e) { console.error('[reports] schedule: ' + e.message); }); };
+  setTimeout(reportRun, 90e3).unref(); setInterval(reportRun, 15 * 60e3).unref();
+  // replication to a head office, when this server is connected to one (lib/replication.js)
+  setInterval(function () { require('./lib/replication').tick(); }, 60000).unref();
   // offline sync: prune the change log once a day (routes/sync.js)
   setInterval(function () { require('./routes/sync').prune().then(function (n) { if (n) console.log('[sync] pruned ' + n + ' change-log entries'); }, function (e) { console.error('[sync] prune: ' + e.message); }); }, 24 * 3600e3).unref();
 }
 
 process.on('unhandledRejection', function (e) { console.error('[unhandled]', e); });
+// Started by server/tools/supervise.js: stop when the supervisor is gone (killed hard), so no orphan keeps the port
+if (process.env.GHN_SUPERVISED === '1' && process.ppid) setInterval(function () { try { process.kill(process.ppid, 0); } catch (e) { if (e.code === 'ESRCH') { console.error('[api] supervisor gone; stopping'); shutdown(); } } }, 5000).unref();
 let stopping = false;
 function shutdown() {
   if (stopping) return; stopping = true;

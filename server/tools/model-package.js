@@ -8,7 +8,7 @@
  *   node server/tools/model-package.js pack --onnx MODEL.onnx --card CARD.json --key NAME.private.pem --out MODEL.ghnmodel
  *        Checks the card, embeds the model, signs. Copy the .ghnmodel to a USB stick or <data>/model-inbox.
  *   node server/tools/model-package.js verify MODEL.ghnmodel --pub NAME.public.pem
- *   node server/tools/model-package.js test-model --key NAME.private.pem --out test.ghnmodel
+ *   node server/tools/model-package.js test-model --key NAME.private.pem --out test.ghnmodel [--task diagnosis|maturity|fruit_count|weed|plant_id|fruit_size|plant_height]
  *        A TEST-ONLY package (mean colour -> 3 labels) to check the import / validation / diagnosis pipeline.
  *        It is not a diagnosis model and is marked test_only everywhere it appears.
  */
@@ -60,6 +60,48 @@ function testModel() {
   return { onnx: onnx, card: card };
 }
 
+/**
+ * TEST-ONLY pipeline models for the other image tasks (never real results):
+ *   maturity     mean colour: green -> UNRIPE, yellow -> TURNING, red -> RIPE
+ *   fruit_count  20 x the mean red level (0-1) of the photo
+ *   weed, plant_id  mean colour classes; fruit_size 10 + 60 x red (mm); plant_height 5 + 100 x green (cm)
+ */
+function testTaskModel(task) {
+  const W = require('../src/lib/onnxWriter');
+  const common = { publisher: 'Greenhouse IIMS tests', test_only: true, crops: ['*'], input: { size: 32, mean: [0, 0, 0], std: [1, 1, 1], scale: 255 },
+    training: { images: 0, source: 'none: hand-set weights on mean colour, for pipeline tests only' } };
+  if (task === 'maturity') {
+    return { onnx: W.meanColourClassifier([[-4, 6, -4], [4, 4, -8], [6, -6, -2]], [0, -2, -1], 32), card: Object.assign({ kind: 'maturity', name: 'Pipeline test (maturity by colour)', version: '0.0.1',
+      labels: [{ code: 'UNRIPE', type: 'maturity', name_en: 'Unripe', name_zh: '未成熟' }, { code: 'TURNING', type: 'maturity', name_en: 'Turning', name_zh: '变色期' }, { code: 'RIPE', type: 'maturity', name_en: 'Ripe', name_zh: '成熟' }],
+      validation: { images: 0, accuracy: null, dataset: 'none' }, description: 'TEST ONLY. Maturity from the average colour of the photo. Not a maturity model.' }, common) };
+  }
+  const byColour = function (kind, name, labels, desc) { // green -> labels[0], yellow -> labels[1], red -> labels[2]
+    return { onnx: W.meanColourClassifier([[-4, 6, -4], [4, 4, -8], [6, -6, -2]], [0, -2, -1], 32), card: Object.assign({ kind: kind, name: name, version: '0.0.1', labels: labels,
+      validation: { images: 0, accuracy: null, dataset: 'none' }, description: desc }, common) };
+  };
+  if (task === 'weed') {
+    return byColour('weed', 'Pipeline test (weed cover by colour)', [{ code: 'HIGH', type: 'weed', name_en: 'Weeds over 25 %', name_zh: '杂草 25% 以上' }, { code: 'LOW', type: 'weed', name_en: 'Few weeds', name_zh: '少量杂草' }, { code: 'NONE', type: 'weed', name_en: 'No weeds', name_zh: '无杂草' }],
+      'TEST ONLY. Green photo -> many weeds, yellow -> few, red/brown -> none. Not a weed model.');
+  }
+  if (task === 'plant_id') {
+    return byColour('plant_id', 'Pipeline test (crop by colour)', [{ code: 'CR-004', type: 'crop', name_en: 'Lettuce', name_zh: '生菜' }, { code: 'CR-005', type: 'crop', name_en: 'Pepper', name_zh: '辣椒' }, { code: 'CR-002', type: 'crop', name_en: 'Tomato', name_zh: '番茄' }],
+      'TEST ONLY. Green photo -> lettuce, yellow -> pepper, red -> tomato. Not a plant identification model.');
+  }
+  if (task === 'fruit_size') {
+    return { onnx: W.meanColourLinear([[60, 0, 0]], [10], 32), card: Object.assign({ kind: 'fruit_size', name: 'Pipeline test (size from red level)', version: '0.0.1', output: 'value', unit: 'mm',
+      capture: 'one fruit filling the frame, camera 30 cm away (test model: ignored)', validation: { images: 0, mae: null, dataset: 'none' }, description: 'TEST ONLY. "Measures" 10 + 60 x the average red level (mm). Not a size model.' }, common) };
+  }
+  if (task === 'plant_height') {
+    return { onnx: W.meanColourLinear([[0, 100, 0]], [5], 32), card: Object.assign({ kind: 'plant_height', name: 'Pipeline test (height from green level)', version: '0.0.1', output: 'value', unit: 'cm',
+      validation: { images: 0, mae: null, dataset: 'none' }, description: 'TEST ONLY. "Measures" 5 + 100 x the average green level (cm). Not a height model.' }, common) };
+  }
+  if (task === 'fruit_count') {
+    return { onnx: W.meanColourLinear([[20, 0, 0]], [0], 32), card: Object.assign({ kind: 'fruit_count', name: 'Pipeline test (count from red level)', version: '0.0.1', output: 'count',
+      validation: { images: 0, mae: null, dataset: 'none' }, description: 'TEST ONLY. "Counts" 20 x the average red level of the photo. Not a counting model.' }, common) };
+  }
+  return testModel();
+}
+
 if (require.main === module) {
   const a = process.argv.slice(2);
   const opt = function (n, d) { const i = a.indexOf('--' + n); return i >= 0 ? a[i + 1] : d; };
@@ -69,9 +111,9 @@ if (require.main === module) {
       const pkg = pack(fs.readFileSync(opt('onnx')), JSON.parse(fs.readFileSync(opt('card'), 'utf8')), fs.readFileSync(opt('key'), 'utf8'));
       fs.writeFileSync(opt('out'), JSON.stringify(pkg)); console.log('written ' + opt('out') + ' (key id ' + pkg.signature.key_id + ', model sha256 ' + pkg.onnx_sha256.slice(0, 16) + '…)');
     } else if (a[0] === 'verify') { const v = verify(JSON.parse(fs.readFileSync(a[1], 'utf8')), fs.readFileSync(opt('pub'), 'utf8')); console.log(v.reason); process.exit(v.ok ? 0 : 1); }
-    else if (a[0] === 'test-model') { const t = testModel(); fs.writeFileSync(opt('out', 'test.ghnmodel'), JSON.stringify(pack(t.onnx, t.card, fs.readFileSync(opt('key'), 'utf8')))); console.log('TEST-ONLY package written: ' + opt('out', 'test.ghnmodel')); }
+    else if (a[0] === 'test-model') { const t = testTaskModel(opt('task', 'diagnosis')); fs.writeFileSync(opt('out', 'test.ghnmodel'), JSON.stringify(pack(t.onnx, t.card, fs.readFileSync(opt('key'), 'utf8')))); console.log('TEST-ONLY package written: ' + opt('out', 'test.ghnmodel')); }
     else { console.log(fs.readFileSync(__filename, 'utf8').split('*/')[0]); process.exit(1); }
   } catch (e) { console.error(e.message); process.exit(1); }
 }
 
-module.exports = { keygen: keygen, pack: pack, verify: verify, testModel: testModel, keyId: keyId, canonical: canonical };
+module.exports = { keygen: keygen, pack: pack, verify: verify, testModel: testModel, testTaskModel: testTaskModel, keyId: keyId, canonical: canonical };

@@ -3,7 +3,8 @@ import { Plus, Pencil, Droplets, Timer, RotateCw, FlaskConical, LayoutGrid, Perc
 import { useApp } from '../lib/app';
 import { api, useApi, useLive } from '../lib/api';
 import { num, time, fmtUnit, addDays, today } from '../lib/format';
-import { Panel, Kpi, Async, Pill, Btn, Table, Toggle, Src, Bar, DemoBanner, Confirm, Select } from '../components/ui';
+import { Panel, Kpi, Async, Pill, Btn, Table, Toggle, Src, Bar, DemoBanner, Confirm, Select, Tabs } from '../components/ui';
+import { IrrigationPerformance } from '../components/rootzone';
 import { BarChart } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { useGreenhouses, GhSelect, EnvVal } from '../components/common';
@@ -16,6 +17,7 @@ export default function Irrigation() {
   const q = useApi<any>(gid ? '/irrigation/' + gid : null, { refreshMs: 15000 });
   useLive((type) => { if (type === 'irrigation' || type === 'device') q.reload(true); });
   const [form, setForm] = useState<any>(null); const [manual, setManual] = useState<any>(false); const [stop, setStop] = useState<any>(null);
+  const [tab, setTab] = useState('today');
   const w = can('irrigation:write'); const op = can('control:operate');
   const planFields: FieldDef[] = [
     { name: 'zone_id', label: L('Zone', '区域'), type: 'select', required: true, optionsFrom: { path: '/zones?pageSize=100&greenhouse_id=' + gid, label: (r) => r.code + ' · ' + r.name } },
@@ -34,7 +36,9 @@ export default function Irrigation() {
         {op && <Btn kind="accent" icon={<Play size={16} />} onClick={() => setManual({ duration_min: 10 })}>{L('Manual Run', '手动灌溉')}</Btn>}
       </div>
       <DemoBanner />
-      <Async q={q}>{(x) => {
+      <Tabs value={tab} onChange={setTab} tabs={[{ key: 'today', label: L('Today', '今日') }, { key: 'performance', label: L('Performance', '灌溉表现') }]} />
+      {tab === 'performance' && <div className="mt"><IrrigationPerformance gid={gid} /></div>}
+      {tab === 'today' && <div className="mt"><Async q={q}>{(x) => {
         const t = x.today; const days = Array.from({ length: 7 }, (_, i) => addDays(today(), i - 6));
         const val = (dd: string, res: string) => { const r = x.trend.filter((y: any) => String(y.d).slice(0, 10) === dd && y.resource === res)[0]; return r ? Number(r.amount) : 0; };
         const running = x.plans.filter((p: any) => p.run_status === 'running').concat(x.manual_runs.filter((r: any) => r.status === 'running'));
@@ -83,7 +87,7 @@ export default function Irrigation() {
           </div>
           {running.length > 0 && <p className="dim" style={{ fontSize: 12.5 }}>{running.length} {L('run(s) in progress', '个灌溉正在进行')}</p>}
         </>;
-      }}</Async>
+      }}</Async></div>}
       {form && <ResourceForm title={L('Irrigation Plan', '灌溉计划')} path="/irrigation-plans" id={form.id} fields={planFields} initial={form} transform={(b) => Object.assign(b, { greenhouse_id: gid })} onClose={() => setForm(null)} onSaved={() => q.reload()} />}
       {manual && <ResourceForm title={L('Start Manual Irrigation', '启动手动灌溉')} path="/irrigation/runs" method="POST" initial={manual} fields={[
         { name: 'zone_id', label: L('Zone', '区域'), type: 'select', required: true, optionsFrom: { path: '/zones?pageSize=100&greenhouse_id=' + gid, label: (r) => r.code + ' · ' + r.name } },

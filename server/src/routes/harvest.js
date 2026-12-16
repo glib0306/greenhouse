@@ -16,6 +16,8 @@
  *   GET  /harvest/board                   growing batches near their expected harvest, with PHI / REI status
  *   GET  /harvest/records                 harvest log;  POST: record a (partial or final) harvest;  DELETE /:id
  *   GET  /harvest/phi-check               ?batch_id=&date= pre-harvest interval check
+ *   GET  /harvest/rejections/summary   rejected products (PRM-008) by reason, disposition, crop and week, and the rejection
+ *                                     rate against the kg harvested (?from=&to=&greenhouse_id=); records at /product-rejections
  *   GET  /harvest/forecast                yield and harvest-date MODEL ESTIMATES per growing batch (ONNX MLP)
  *
  * Partial harvests (harvest_records) roll up into batches.yield_kg and quality_grade (grade with the most kg); the
@@ -158,10 +160,11 @@ async function bookMaterial(q, o) {
   const m = (await q('SELECT id, code, name, unit, current_stock, unit_cost FROM materials WHERE id=? FOR UPDATE', [o.material_id]))[0];
   if (!m) throw bad('Material not found', { field: 'material_id' });
   if (Number(m.current_stock) - o.qty < 0) throw conflictWith('Insufficient stock of ' + m.name + ' (available ' + Number(m.current_stock) + ' ' + m.unit + ', needed ' + round(o.qty, 3) + ')', { field: 'quantity_used' });
-  const ins = await q('INSERT INTO material_transactions (material_id, txn_type, quantity, unit_cost, lot_no, production_order_id, batch_id, supplier_id, notes, user_id) VALUES (?,?,?,?,?,NULL,?,NULL,?,?)',
-    [m.id, 'consumption', -o.qty, Number(m.unit_cost), o.lot_no || null, o.batch_id || null, String(o.notes || '').slice(0, 255), o.user_id || null]);
-  await q('UPDATE materials SET current_stock=current_stock-? WHERE id=?', [o.qty, m.id]);
-  return { txn_id: ins.insertId, material: m };
+  // A named lot that is in stock is used; otherwise the lot that expires first (the name is kept on the record)
+  const named = o.lot_no ? (await q('SELECT id FROM stock_balances WHERE material_id=? AND lot_no=? AND qty > 0 LIMIT 1', [m.id, o.lot_no]))[0] : null;
+  const ins = await require('../lib/stock').post(q, { material_id: m.id, txn_type: 'consumption', quantity: -o.qty, unit_cost: Number(m.unit_cost), lot_no: o.lot_no || null, from_lot: !!named,
+    batch_id: o.batch_id || null, notes: String(o.notes || '').slice(0, 255), user_id: o.user_id || null, allow_short: true });
+  return { txn_id: ins.id, material: m };
 }
 
 function treatmentBody(b) {
@@ -301,6 +304,43 @@ async function efficacy(days, id) {
   }
   return out;
 }
+/**
+ * Disease progression (SRS 3.7 AIH-007): per greenhouse and pest, the scouting curve, AUDPC, weekly rate, trend,
+ * zone spread, treatments with incidence before / after, and the photo symptom share (model estimate). lib/diseaseProgress.js
+ * ?days=90 (14-365), greenhouse_id, pest_code, include_resolved=0 to hide resolved outbreaks.
+ */
+r.get('/disease-progression', requirePerm('scouting:read'), async function (req) {
+  const dp = require('../lib/diseaseProgress');
+  const q = req.query || {};
+  const days = Math.max(14, Math.min(365, parseInt(q.days, 10) || 90));
+  const today = db.today(); const from = db.formatDate(new Date(Date.now() - days * DAY)).slice(0, 10);
+  const w = ['s.observed_on >= ?']; const p = [from];
+  if (q.greenhouse_id) { w.push('s.greenhouse_id=?'); p.push(Number(q.greenhouse_id)); }
+  if (q.pest_code) { w.push('s.pest_code=?'); p.push(String(q.pest_code).slice(0, 30)); }
+  const rows = await db.query('SELECT s.greenhouse_id, g.code AS greenhouse_code, s.zone_id, s.pest_code, p.name_en AS pest_name, p.name_zh AS pest_name_zh, p.kind AS pest_kind, s.observed_on, s.severity, s.incidence_pct ' +
+    'FROM scouting_records s JOIN greenhouses g ON g.id=s.greenhouse_id LEFT JOIN pests p ON p.code=s.pest_code WHERE ' + w.join(' AND ') + ' ORDER BY s.observed_on, s.id', p);
+  const groups = {};
+  rows.forEach(function (r) { const k = r.greenhouse_id + '|' + r.pest_code; (groups[k] = groups[k] || { greenhouse_id: r.greenhouse_id, greenhouse_code: r.greenhouse_code, pest_code: r.pest_code, pest_name: r.pest_name || r.pest_code, pest_name_zh: r.pest_name_zh || r.pest_name || r.pest_code, pest_kind: r.pest_kind, rows: [] }).rows.push(r); });
+  const SYMPTOM = { POWDERY: 'powdery', BOTRYTIS: 'necrosis' }; // leaf-symptom classes of the Crop Vision model (lib/vision.js SYMPTOM_PEST)
+  const out = [];
+  for (const k of Object.keys(groups)) {
+    const g = groups[k];
+    const series = dp.daily(g.rows);
+    const a = dp.assess(series, today);
+    if (!a || (q.include_resolved === '0' && a.trend === 'resolved')) continue;
+    const tr = await db.query("SELECT id, treatment_no, applied_at, method, product_name, efficacy_pct FROM pest_treatments WHERE greenhouse_id=? AND pest_code=? AND status<>'cancelled' AND applied_at >= ? ORDER BY applied_at", [g.greenhouse_id, g.pest_code, from + ' 00:00:00']);
+    const photos = SYMPTOM[g.pest_code] ? await db.query("SELECT DATE_FORMAT(taken_at, '%Y-%m-%d') AS date, ROUND(AVG(symptom_pct),1) AS symptom_pct, COUNT(*) AS n FROM crop_images WHERE greenhouse_id=? AND top_class=? AND symptom_pct IS NOT NULL AND taken_at >= ? GROUP BY date ORDER BY date", [g.greenhouse_id, SYMPTOM[g.pest_code], from + ' 00:00:00']) : [];
+    out.push(Object.assign({ greenhouse_id: g.greenhouse_id, greenhouse_code: g.greenhouse_code, pest_code: g.pest_code, pest_name: g.pest_name, pest_name_zh: g.pest_name_zh, pest_kind: g.pest_kind }, a,
+      { series: series.map(function (s) { return { date: s.date, severity: s.severity, incidence: s.incidence, zones: s.zones }; }), treatments: dp.aroundTreatments(series, tr),
+        photos: photos.map(function (x) { return { date: x.date, symptom_pct: Number(x.symptom_pct), n: Number(x.n) }; }) }));
+  }
+  const order = { rising: 0, new: 1, unchecked: 2, stable: 3, falling: 4, resolved: 5 };
+  out.sort(function (a, b) { return order[a.trend] - order[b.trend] || b.latest.severity - a.latest.severity || (b.relative_audpc || 0) - (a.relative_audpc || 0); });
+  const summary = {}; ['rising', 'new', 'unchecked', 'stable', 'falling', 'resolved'].forEach(function (t) { summary[t] = out.filter(function (o) { return o.trend === t; }).length; });
+  return { from: from, to: today, days: days, outbreaks: out, summary: summary,
+    rules: { rate_days: dp.RATE_DAYS, unchecked_days: dp.UNCHECKED_DAYS, rising_pp_week: dp.RISING_PP_WEEK, min_rate_points: dp.MIN_RATE_POINTS, min_rate_days: dp.MIN_RATE_DAYS },
+    note: 'From scouting records (severity 0-4, incidence %). Photo symptom share is a model estimate shown for comparison, not used in the trend.' };
+});
 r.get('/pest-treatments/efficacy', requirePerm('scouting:read'), async function (req) {
   const days = Math.max(3, Math.min(60, parseInt(req.query.days, 10) || 14));
   const rows = await efficacy(days);
@@ -363,12 +403,8 @@ r.post('/pest-treatments/:id/cancel', requirePerm('scouting:write'), async funct
     if (t.status !== 'applied') throw conflict('Already cancelled');
     let rev = null;
     if (t.material_txn_id) {
-      const mt = (await c.query('SELECT material_id, quantity, unit_cost, batch_id FROM material_transactions WHERE id=?', [t.material_txn_id]))[0];
-      if (mt) {
-        const ins = await c.query("INSERT INTO material_transactions (material_id, txn_type, quantity, unit_cost, batch_id, notes, user_id) VALUES (?, 'adjustment', ?, ?, ?, ?, ?)", [mt.material_id, -Number(mt.quantity), mt.unit_cost, mt.batch_id, ('Reversal: pest treatment ' + t.treatment_no + ' cancelled').slice(0, 255), req.user.id]);
-        await c.query('UPDATE materials SET current_stock=current_stock+? WHERE id=?', [-Number(mt.quantity), mt.material_id]);
-        rev = ins.insertId;
-      }
+      const mt = (await c.query('SELECT id FROM material_transactions WHERE id=?', [t.material_txn_id]))[0];
+      if (mt) rev = (await require('../lib/stock').reverse(c.query.bind(c), mt.id, { notes: 'Reversal: pest treatment ' + t.treatment_no + ' cancelled', user_id: req.user.id })).id;
     }
     await c.query("UPDATE pest_treatments SET status='cancelled', notes=? WHERE id=?", [((t.notes ? t.notes + ' | ' : '') + 'Cancelled: ' + reason).slice(0, 255), t.id]);
     return { ok: true, reversal_txn_id: rev };
@@ -381,6 +417,28 @@ r.post('/pest-treatments/:id/cancel', requirePerm('scouting:write'), async funct
 /** Harvest entries: the records, plus completed batches with a yield but no records (harvested before this module). */
 const ENTRIES = '(SELECT hr.batch_id, hr.harvested_on AS day, hr.quantity_kg AS kg, hr.grade, hr.labour_hours, \'record\' AS src FROM harvest_records hr ' +
   'UNION ALL SELECT b0.id, b0.harvest_date, b0.yield_kg, b0.quality_grade, NULL, \'batch\' FROM batches b0 WHERE b0.status=\'completed\' AND b0.yield_kg > 0 AND b0.harvest_date IS NOT NULL AND NOT EXISTS (SELECT 1 FROM harvest_records h0 WHERE h0.batch_id=b0.id)) x';
+
+r.get('/harvest/rejections/summary', requirePerm('production:read'), async function (req) {
+  const from = req.query.from ? coerce('from', { type: 'date' }, req.query.from) : addDays(db.today(), -90);
+  const to = req.query.to ? coerce('to', { type: 'date' }, req.query.to) : db.today();
+  const gh = req.query.greenhouse_id && req.query.greenhouse_id !== 'all' ? coerce('greenhouse_id', { type: 'int' }, req.query.greenhouse_id) : null;
+  const scoped = req.scope ? req.scope : null;
+  const ghWhere = function (col, p) { let w = ''; if (gh) { w += ' AND ' + col + '=?'; p.push(gh); } if (scoped) { w += ' AND ' + col + ' IN (?)'; const ids = Array.from(scoped.ids); p.push(ids.length ? ids : [0]); } return w; };
+  const p1 = [from, to];
+  const rows = await db.query('SELECT t.rejection_no, t.rejected_on, t.quantity_kg, t.recovered_kg, t.reason_code, t.disposition, b.crop_id, c.name_en AS crop_name, c.name_zh AS crop_name_zh FROM product_rejections t JOIN batches b ON b.id=t.batch_id JOIN crops c ON c.id=b.crop_id WHERE t.rejected_on BETWEEN ? AND ?' + ghWhere('b.greenhouse_id', p1), p1);
+  const p2 = [from, to];
+  const hv = await db.one('SELECT IFNULL(SUM(x.kg),0) AS kg FROM ' + ENTRIES + ' JOIN batches b ON b.id=x.batch_id WHERE x.day BETWEEN ? AND ?' + ghWhere('b.greenhouse_id', p2), p2);
+  const sum = function (key, nameOf) { const m = {}; rows.forEach(function (x) { const k = x[key]; const g = (m[k] = m[k] || Object.assign({ key: k, kg: 0, recovered_kg: 0, count: 0 }, nameOf ? nameOf(x) : {})); g.kg += Number(x.quantity_kg); g.recovered_kg += Number(x.recovered_kg || 0); g.count++; });
+    return Object.keys(m).map(function (k) { return Object.assign(m[k], { kg: round(m[k].kg, 2), recovered_kg: round(m[k].recovered_kg, 2) }); }).sort(function (a, b) { return b.kg - a.kg; }); };
+  const kg = rows.reduce(function (s, x) { return s + Number(x.quantity_kg); }, 0), rec = rows.reduce(function (s, x) { return s + Number(x.recovered_kg || 0); }, 0);
+  const harvested = Number(hv.kg);
+  const weekOf = function (day) { const t = new Date(ymd(day) + 'T00:00:00'); t.setDate(t.getDate() - (t.getDay() + 6) % 7); return db.formatDate(t).slice(0, 10); };
+  const wk = {}; rows.forEach(function (x) { const w = weekOf(x.rejected_on); wk[w] = (wk[w] || 0) + Number(x.quantity_kg); });
+  return { from: from, to: to, count: rows.length, rejected_kg: round(kg, 2), recovered_kg: round(rec, 2), lost_kg: round(kg - rec, 2), harvested_kg: round(harvested, 2),
+    rejection_pct: harvested > 0 ? round(100 * kg / harvested, 2) : null,
+    by_reason: sum('reason_code'), by_disposition: sum('disposition'), by_crop: sum('crop_id', function (x) { return { crop_name: x.crop_name, crop_name_zh: x.crop_name_zh }; }),
+    weekly: Object.keys(wk).sort().map(function (w) { return { week: w, kg: round(wk[w], 2) }; }) };
+});
 
 r.get('/harvest/overview', requirePerm('production:read'), async function (req) {
   const from = req.query.from ? coerce('from', { type: 'date' }, req.query.from) : addDays(db.today(), -180);
@@ -488,6 +546,7 @@ r.post('/harvest/records', requirePerm('production:write'), async function (req)
   if (final) {
     const chain = require('../lib/chain');
     await db.query("UPDATE batches SET status='completed', harvest_date=? WHERE id=?", [tot.last_on, batchId]);
+    await require('../cropSchema').closePlantings(db.query, batchId, tot.last_on);
     if (climate && climate.score !== null) {
       await chain.storeClimate(db.query, batchId, climate);
       await db.query('INSERT INTO batch_events (batch_id, stage, description, occurred_at) VALUES (?,?,?,?)', [batchId, 'climate', 'CPS climate compliance ' + climate.score + '% (' + climate.status + '), ' + climate.alarms.total + ' alarms', db.now()]);
@@ -550,11 +609,14 @@ async function seedDemo(query) {
   const hasH = (await q('SELECT COUNT(*) AS n FROM harvest_records WHERE demo=1'))[0];
   if (!Number(hasH.n)) {
     const picker = await emp('E007');
+    const pickers = []; for (const c of ['E007', 'E002', 'E003']) { const id = await emp(c); if (id) pickers.push(id); }
     const done = await q("SELECT b.id, b.harvest_date, b.yield_kg, b.quality_grade, b.dispatch_destination FROM batches b WHERE b.status='completed' AND b.yield_kg > 0 AND b.harvest_date IS NOT NULL AND NOT EXISTS (SELECT 1 FROM harvest_records h WHERE h.batch_id=b.id) ORDER BY b.harvest_date");
     for (const b of done) {
       const no = await nextNoQ(q, 'harvest_records', 'harvest_no', 'HV-' + ym(ymd(b.harvest_date)) + '-');
-      await q('INSERT INTO harvest_records (harvest_no, batch_id, harvested_on, quantity_kg, grade, employee_id, destination, is_final, notes, demo) VALUES (?,?,?,?,?,?,?,1,?,1)',
-        [no, b.id, ymd(b.harvest_date), Number(b.yield_kg), b.quality_grade, picker, b.dispatch_destination, 'DEMO: batch total backfilled as one harvest record']);
+      // crew hours at a demo picking rate of 30-48 kg per person-hour, crews of up to 8 h each
+      const hours = round(Number(b.yield_kg) / (30 + (b.id % 7) * 3), 1); const crew = Math.max(1, Math.ceil(hours / 8));
+      await q('INSERT INTO harvest_records (harvest_no, batch_id, harvested_on, quantity_kg, grade, employee_id, crew_size, labour_hours, destination, is_final, notes, demo) VALUES (?,?,?,?,?,?,?,?,?,1,?,1)',
+        [no, b.id, ymd(b.harvest_date), Number(b.yield_kg), b.quality_grade, pickers.length ? pickers[b.id % pickers.length] : picker, crew, hours, b.dispatch_destination, 'DEMO: batch total backfilled as one harvest record']);
       out.harvests++;
     }
     // only batches old enough to bear a crop (half the minimum cycle, at least 8 days)
@@ -569,6 +631,21 @@ async function seedDemo(query) {
         out.harvests++;
       }
       await rollup(q, b.id, false);
+    }
+  }
+  // PRM-008 demo: rejected product against recent harvest records (2-6 % of the kg, typical reasons)
+  const hasR = (await q("SELECT COUNT(*) AS n FROM product_rejections WHERE notes LIKE 'DEMO:%'"))[0];
+  if (!Number(hasR.n)) {
+    const hv = await q('SELECT id, batch_id, harvested_on, quantity_kg FROM harvest_records WHERE harvested_on >= ? AND quantity_kg > 20 ORDER BY harvested_on DESC, id DESC LIMIT 8', [addDays(today, -80)]);
+    const plan = [['mechanical_damage', 'discard'], ['size_out_of_spec', 'downgrade'], ['pest_damage', 'compost'], ['cracking', 'downgrade'], ['decay', 'compost'], ['colour_defect', 'rework'], ['disease', 'discard'], ['shape_defect', 'animal_feed']];
+    out.rejections = 0;
+    for (let i = 0; i < hv.length; i++) {
+      const h = hv[i]; const day = ymd(h.harvested_on); const kg = round(Number(h.quantity_kg) * (0.02 + (i % 5) * 0.01), 1);
+      const rec = plan[i][1] === 'downgrade' || plan[i][1] === 'rework' ? round(kg * 0.6, 1) : null;
+      const no = await nextNoQ(q, 'product_rejections', 'rejection_no', 'RJ-' + ym(day) + '-');
+      await q('INSERT INTO product_rejections (rejection_no, batch_id, harvest_id, rejected_on, quantity_kg, reason_code, disposition, recovered_kg, notes) VALUES (?,?,?,?,?,?,?,?,?)',
+        [no, h.batch_id, h.id, day, kg, plan[i][0], plan[i][1], rec, 'DEMO: grading line reject']);
+      out.rejections++;
     }
   }
   return out;

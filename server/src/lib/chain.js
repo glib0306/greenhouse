@@ -274,9 +274,7 @@ async function issueMaterials(query, poId, userId) {
     const qty = round(Math.min(r.remaining, Number(m.current_stock)), 3);
     if (qty < r.remaining) short.push({ code: r.code, name: r.name, unit: r.unit, short: round(r.remaining - qty, 3) });
     if (qty <= 0) continue;
-    await query("INSERT INTO material_transactions (material_id, txn_type, quantity, unit_cost, production_order_id, batch_id, notes, user_id) VALUES (?, 'issue', ?, ?, ?, ?, ?, ?)",
-      [r.material_id, -qty, Number(m.unit_cost), po.id, batch ? batch.id : null, 'Issued per bill of materials for ' + po.order_no, userId || null]);
-    await query('UPDATE materials SET current_stock=current_stock-? WHERE id=?', [qty, r.material_id]);
+    await require('./stock').post(query, { material_id: r.material_id, txn_type: 'issue', quantity: -qty, unit_cost: Number(m.unit_cost), production_order_id: po.id, batch_id: batch ? batch.id : null, notes: 'Issued per bill of materials for ' + po.order_no, user_id: userId || null, allow_short: true });
     issued.push({ code: r.code, name: r.name, unit: r.unit, quantity: qty });
   }
   if (batch && issued.length) {
@@ -387,8 +385,10 @@ async function autoPurchaseDrafts(query, opts) {
     const lines = items.map(function (x) { const price = Number(x.unit_cost) || 0; return { material_id: x.id, description: (x.name + ' - for ' + x.for_orders.join(', ')).slice(0, 200), quantity: x.suggested_qty, unit_price: price, amount: round(x.suggested_qty * price, 2) }; });
     const sub = round(lines.reduce(function (t, l) { return t + l.amount; }, 0), 2); const tax = round(sub * Number(st['erp.tax_rate'] || 0) / 100, 2);
     const no = await erp.nextDocNo(query, 'purchase_orders', 'po_no', 'PUR-' + todayStr().slice(0, 4) + '-');
-    const ins = await query("INSERT INTO purchase_orders (po_no, supplier_id, order_date, status, tax_rate, subtotal, tax_amount, total, notes, created_by) VALUES (?,?,?,'draft',?,?,?,?,?,?)",
-      [no, Number(sid), todayStr(), Number(st['erp.tax_rate'] || 0), sub, tax, round(sub + tax, 2), ('Auto-drafted: materials short for production orders ' + Array.from(new Set([].concat.apply([], items.map(function (x) { return x.for_orders; })))).join(', ') + '. Review before sending.').slice(0, 500), opts.user_id || null]);
+    // Prices are the materials' unit costs, which are kept in the base currency: drafts are in the base currency
+    const baseCur = await require('./fx').base(query);
+    const ins = await query("INSERT INTO purchase_orders (po_no, supplier_id, order_date, status, currency, fx_rate, tax_rate, subtotal, tax_amount, total, notes, created_by) VALUES (?,?,?,'draft',?,1,?,?,?,?,?,?)",
+      [no, Number(sid), todayStr(), baseCur, Number(st['erp.tax_rate'] || 0), sub, tax, round(sub + tax, 2), ('Auto-drafted: materials short for production orders ' + Array.from(new Set([].concat.apply([], items.map(function (x) { return x.for_orders; })))).join(', ') + '. Review before sending.').slice(0, 500), opts.user_id || null]);
     for (const l of lines) await query('INSERT INTO purchase_order_lines (purchase_order_id, material_id, description, quantity, unit_price, amount) VALUES (?,?,?,?,?,?)', [ins.insertId, l.material_id, l.description, l.quantity, l.unit_price, l.amount]);
     created.push({ id: ins.insertId, po_no: no, supplier_id: Number(sid), supplier_name: items[0].supplier_name, lines: lines.length, total: round(sub + tax, 2), materials: items.map(function (x) { return x.code; }) });
   }

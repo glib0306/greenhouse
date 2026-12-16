@@ -4,6 +4,7 @@ const { Router, HttpError, bad, notFound } = require('../lib/http');
 const { requirePerm, audit, hashPassword, verifyPassword } = require('../lib/auth');
 const { coerce } = require('../lib/resource');
 const engine = require('../cps/engine');
+const heartbeat = require('../cps/heartbeat'); // registers with the engine tick
 const db = require('../db');
 
 const r = new Router();       // authenticated
@@ -85,6 +86,11 @@ r.post('/devices/:id/command', requirePerm('control:operate'), async function (r
 r.post('/devices/:id/test', requirePerm('devices:write'), async function (req) {
   const d = await db.one('SELECT id, code, name, device_type, subtype, greenhouse_id, zone_id, protocol, address, ip_address, register_map FROM devices WHERE id=?', [req.params.id]);
   if (!d) throw notFound();
+  if (d.protocol === 'camera') { // one still image, not stored
+    const cam = require('../lib/cameraCapture'); const t1 = Date.now();
+    try { const o = cam.validate(d.address, d.register_map); const s = await cam.fetchSnapshot(d.address, o); const sz = cam.imageSize(s.buf, s.mime); return { ok: true, protocol: 'camera', readings: [], ms: s.ms, note: s.mime.replace('image/', '').toUpperCase() + (sz.w ? ' ' + sz.w + '×' + sz.h : '') + ', ' + Math.round(s.buf.length / 1000) + ' kB. Nothing stored; use Capture now to save a photo.', image: 'data:' + s.mime + ';base64,' + s.buf.toString('base64') }; }
+    catch (e) { return { ok: false, protocol: 'camera', error: String(e.message || e), ms: Date.now() - t1 }; }
+  }
   const adapter = engine.adapters[d.protocol];
   if (!adapter) throw bad('No adapter for protocol ' + d.protocol);
   const t0 = Date.now();
@@ -94,6 +100,18 @@ r.post('/devices/:id/test', requirePerm('devices:write'), async function (req) {
   } catch (e) {
     return { ok: false, protocol: d.protocol, error: String(e.message || e), ms: Date.now() - t0 };
   }
+});
+
+/** IP camera: take one photo now and store it in Crop Vision (analysed unless the camera's analyse option is false). */
+r.post('/devices/:id/capture', requirePerm('devices:write'), async function (req) {
+  const d = await db.one('SELECT * FROM devices WHERE id=?', [req.params.id]);
+  if (!d) throw notFound();
+  if (d.protocol !== 'camera') throw bad('Only devices with protocol camera can capture photos');
+  let out;
+  try { out = await require('../lib/cameraCapture').capture(db, d, req.user.id); }
+  catch (e) { throw new HttpError(e.status || 502, 'capture_failed', e.message); }
+  await audit(req, 'capture', 'crop_images', out.id, { device_id: d.id });
+  return out;
 });
 
 /** Generate a per-device API key for HTTP push devices (ESP32). Shown once. */
@@ -126,6 +144,57 @@ r.post('/greenhouses/:id/emergency-stop', requirePerm('control:operate'), async 
   return { ok: true };
 });
 
+/** Communication log of one device: its last reads, writes and pushes with timing and errors (in memory, lib/commLog.js). */
+r.get('/devices/:id/comm-log', requirePerm('devices:read'), async function (req) {
+  const d = await db.one('SELECT id, code, name, protocol, status, last_seen_at FROM devices WHERE id=?', [req.params.id]);
+  if (!d) throw notFound();
+  const q = req.query || {};
+  if (q.dir && ['read', 'write', 'push'].indexOf(q.dir) < 0) throw bad('dir must be read, write or push', { field: 'dir' });
+  return Object.assign({ device: d }, require('../lib/commLog').get(d.id, { errors: q.errors === '1', dir: q.dir, limit: q.limit }));
+});
+/** Stored communication history of one device (failures, recoveries, hourly counters): ?days=7&limit=200 */
+r.get('/devices/:id/comm-history', requirePerm('devices:read'), async function (req) {
+  const d = await db.one('SELECT id, code, name, protocol, status, greenhouse_id FROM devices WHERE id=?', [req.params.id]);
+  if (!d) throw notFound();
+  return Object.assign({ device: d }, await require('../lib/commLog').history(d.id, { days: req.query.days, limit: req.query.limit }));
+});
+/** Communication health of all devices over the last hours (?hours=24), worst failure share first. */
+r.get('/cps/comm-health', requirePerm('devices:read'), async function (req) {
+  return require('../lib/commLog').health(req.query.hours);
+});
+r.del('/devices/:id/comm-log', requirePerm('devices:write'), async function (req) {
+  const d = await db.one('SELECT id FROM devices WHERE id=?', [req.params.id]);
+  if (!d) throw notFound();
+  require('../lib/commLog').clear(d.id);
+  return { ok: true };
+});
+
+/** Clocks: the server's time zone, each greenhouse's site time zone and which clock its time-of-day control follows (control.clock). */
+/** Server heartbeat to field controllers (cps/heartbeat.js): period, counter and delivery per watchdog device. */
+r.get('/cps/heartbeat', requirePerm('greenhouse:read'), async function () {
+  return heartbeat.status();
+});
+r.get('/cps/clock', requirePerm('greenhouse:read'), async function () {
+  const sc = require('../lib/siteClock');
+  await sc.load(db);
+  const ghs = await db.query('SELECT g.id, g.code, s.code AS site_code, s.timezone FROM greenhouses g LEFT JOIN sites s ON s.id=g.site_id ORDER BY g.code');
+  return sc.describe(ghs);
+});
+
+/** Sensor fault detection: stuck, spike, noise and peer disagreement over the last 15 minutes (lib/sensorHealth.js). */
+r.get('/sensors/health', requirePerm('devices:read'), async function (req) {
+  const sh = require('../lib/sensorHealth');
+  if (req.query.refresh === '1') sh.evaluate();
+  const rep = sh.report(function (gid) { const g = engine.state.greenhouses[gid]; return g ? g.code : null; });
+  const devices = Object.keys(engine.state.devices).map(function (k) { return engine.state.devices[k]; }).filter(function (d) { return d.device_type === 'sensor'; });
+  rep.devices = { sensors: devices.length, online: devices.filter(function (d) { return d.status === 'online'; }).length, offline: devices.filter(function (d) { return d.status === 'offline'; }).length, fault: devices.filter(function (d) { return d.status === 'fault'; }).length };
+  rep.out_of_range = await db.query("SELECT sl.device_id, d.code AS device_code, sl.metric, sl.value, sl.unit, sl.recorded_at FROM sensor_latest sl JOIN devices d ON d.id=sl.device_id WHERE sl.quality='bad' ORDER BY d.code");
+  rep.test_faults = Array.from(engine.adapters.simulated.faults.keys()).map(function (id) { return { device_id: id, fault: engine.adapters.simulated.faults.get(id).type }; });
+  const types = {}; rep.faults.forEach(function (f) { types[f.type] = (types[f.type] || 0) + 1; });
+  rep.summary = { series: rep.series.length, ok: rep.series.filter(function (x) { return x.status === 'ok'; }).length, learning: rep.series.filter(function (x) { return x.status === 'learning'; }).length, faulty_series: rep.series.filter(function (x) { return x.status === 'fault'; }).length, by_type: types, out_of_range: rep.out_of_range.length };
+  return rep;
+});
+
 // ---------------- Simulation controls (testing disconnection/recovery) ----------------
 r.post('/simulation/devices/:id/disconnect', requirePerm('devices:write'), async function (req) {
   engine.adapters.simulated.disconnected.add(Number(req.params.id));
@@ -135,6 +204,15 @@ r.post('/simulation/devices/:id/disconnect', requirePerm('devices:write'), async
 r.post('/simulation/devices/:id/reconnect', requirePerm('devices:write'), async function (req) {
   engine.adapters.simulated.disconnected.delete(Number(req.params.id));
   return { ok: true };
+});
+r.post('/simulation/devices/:id/fault', requirePerm('devices:write'), async function (req) {
+  const type = coerce('fault', { type: 'enum', required: true, values: ['none', 'stuck', 'drift', 'spike', 'noise'] }, (req.body || {}).fault);
+  const d = await db.one('SELECT id, protocol, device_type FROM devices WHERE id=?', [req.params.id]);
+  if (!d) throw notFound('Device not found');
+  if (d.protocol !== 'simulated' || d.device_type !== 'sensor') throw bad('Test faults apply to simulated sensors only');
+  engine.adapters.simulated.setFault(d.id, type);
+  await audit(req, 'sim_fault', 'devices', d.id, { fault: type });
+  return { ok: true, fault: type };
 });
 r.post('/simulation/greenhouses/:id/leak', requirePerm('devices:write'), async function (req) {
   const sim = engine.state.sims[req.params.id]; if (!sim) throw notFound();
@@ -187,7 +265,7 @@ r.get('/events', requirePerm('alarms:read'), async function (req) {
 r.get('/climate/:ghId', requirePerm('climate:read'), async function (req) {
   const gh = await db.one('SELECT g.*, cp.code AS profile_code, cp.name AS profile_name, cp.temp_min, cp.temp_max, cp.hum_min, cp.hum_max, cp.co2_min, cp.co2_max, cp.light_min, cp.light_max, cp.frost_protect_temp, cp.is_verified FROM greenhouses g LEFT JOIN climate_profiles cp ON cp.id=g.climate_profile_id WHERE g.id=?', [req.params.ghId]);
   if (!gh) throw notFound();
-  const actuators = await db.query("SELECT id, code, name, subtype, status, state, protocol FROM devices WHERE greenhouse_id=? AND subtype IN ('ventilation_fan','circulation_fan','heater','cooling_pad','roof_vent','side_window','shade_curtain','grow_light','dehumidifier','co2_doser') ORDER BY FIELD(subtype,'ventilation_fan','roof_vent','side_window','shade_curtain','heater','cooling_pad','grow_light','dehumidifier','co2_doser','circulation_fan'), code", [gh.id]);
+  const actuators = await db.query("SELECT id, code, name, subtype, status, state, protocol FROM devices WHERE greenhouse_id=? AND subtype IN ('ventilation_fan','circulation_fan','heater','cooling_pad','roof_vent','side_window','shade_curtain','grow_light','dehumidifier','co2_doser','mist_system') ORDER BY FIELD(subtype,'ventilation_fan','roof_vent','side_window','shade_curtain','heater','cooling_pad','mist_system','grow_light','dehumidifier','co2_doser','circulation_fan'), code", [gh.id]);
   const rules = await db.query('SELECT * FROM automation_rules WHERE greenhouse_id=? ORDER BY priority, id', [gh.id]);
   const env = engine.state.env[gh.id] || {};
   // VPD derived from measured temperature and humidity (Tetens) - labelled as derived
@@ -200,12 +278,13 @@ r.get('/climate/:ghId', requirePerm('climate:read'), async function (req) {
 const MAP_SUBTYPES = ['irrigation_pump', 'fertigation_pump', 'dosing_pump_a', 'dosing_pump_b', 'acid_pump', 'ec_supply', 'ph_supply', 'ec_drain', 'ph_drain', 'valve', 'water_level', 'nutrient_level_a', 'nutrient_level_b', 'flow', 'pressure', 'soil_moisture'];
 /** Irrigation map data: the site layout, this greenhouse's zones with today's irrigation and its hydraulic devices. */
 async function irrigationMap(gid) {
+  const td = require('../lib/siteClock').today(gid);
   const site = await db.query("SELECT g.id, g.code, g.name, g.name_zh, g.length_m, g.width_m, g.height_m, g.site_x_m, g.site_y_m, g.site_rotation_deg, g.irrigation_mode, " +
-    "(SELECT COUNT(*) FROM irrigation_runs r WHERE r.greenhouse_id=g.id AND r.run_date=CURDATE() AND r.status='running') AS running, " +
-    "(SELECT IFNULL(SUM(r.water_l),0) FROM irrigation_runs r WHERE r.greenhouse_id=g.id AND r.run_date=CURDATE()) AS water_l " +
+    "(SELECT COUNT(*) FROM irrigation_runs r WHERE r.greenhouse_id=g.id AND r.run_date='" + td + "' AND r.status='running') AS running, " +
+    "(SELECT IFNULL(SUM(r.water_l),0) FROM irrigation_runs r WHERE r.greenhouse_id=g.id AND r.run_date='" + td + "') AS water_l " +
     'FROM greenhouses g WHERE g.site_id=(SELECT site_id FROM greenhouses WHERE id=?) ORDER BY g.code', [gid]);
   const zones = await db.query('SELECT id, code, name, zone_type, area_m2 FROM zones WHERE greenhouse_id=? ORDER BY code', [gid]);
-  const runs = await db.query("SELECT zone_id, COUNT(*) AS runs, IFNULL(SUM(water_l),0) AS water_l, IFNULL(SUM(nutrient_a_l+nutrient_b_l),0) AS nutrient_l, SUM(status='running') AS running, SUM(status='completed') AS completed, SUM(status='aborted') AS aborted FROM irrigation_runs WHERE greenhouse_id=? AND run_date=CURDATE() AND status IN ('running','completed','aborted') GROUP BY zone_id", [gid]);
+  const runs = await db.query("SELECT zone_id, COUNT(*) AS runs, IFNULL(SUM(water_l),0) AS water_l, IFNULL(SUM(nutrient_a_l+nutrient_b_l),0) AS nutrient_l, SUM(status='running') AS running, SUM(status='completed') AS completed, SUM(status='aborted') AS aborted FROM irrigation_runs WHERE greenhouse_id=? AND run_date='" + td + "' AND status IN ('running','completed','aborted') GROUP BY zone_id", [gid]);
   const devices = await db.query('SELECT d.id, d.code, d.name, d.device_type, d.subtype, d.status, d.state, d.pos_x, d.pos_y, d.pos_z, z.code AS zone_code FROM devices d LEFT JOIN zones z ON z.id=d.zone_id WHERE d.greenhouse_id=? AND d.subtype IN (?) ORDER BY d.code', [gid, MAP_SUBTYPES]);
   const latest = devices.length ? await db.query('SELECT device_id, metric, value, unit, quality, source FROM sensor_latest WHERE device_id IN (?)', [devices.map(function (d) { return d.id; })]) : [];
   devices.forEach(function (d) { d.readings = latest.filter(function (l) { return l.device_id === d.id; }); });
@@ -221,12 +300,13 @@ r.get('/irrigation/:ghId', requirePerm('irrigation:read'), async function (req) 
   const gid = req.params.ghId;
   const gh = await db.one('SELECT id, code, irrigation_mode, area_m2 FROM greenhouses WHERE id=?', [gid]);
   if (!gh) throw notFound();
-  const today = await db.one("SELECT COUNT(*) AS cycles, IFNULL(SUM(TIMESTAMPDIFF(MINUTE, started_at, IFNULL(ended_at, NOW()))),0) AS minutes, IFNULL(SUM(water_l),0) AS water, IFNULL(SUM(nutrient_a_l+nutrient_b_l),0) AS nutrient, SUM(status='completed') AS completed, SUM(status='aborted') AS aborted FROM irrigation_runs WHERE greenhouse_id=? AND run_date=CURDATE() AND status IN ('completed','running','aborted')", [gid]);
-  const area = await db.one("SELECT IFNULL(SUM(z.area_m2),0) AS a FROM zones z WHERE z.greenhouse_id=? AND z.id IN (SELECT zone_id FROM irrigation_runs WHERE greenhouse_id=? AND run_date=CURDATE())", [gid, gid]);
-  const plans = await db.query("SELECT p.*, z.code AS zone_code, r.id AS run_id, r.status AS run_status, r.water_l, r.abort_reason, r.decision, r.planned_duration_min AS run_minutes FROM irrigation_plans p JOIN zones z ON z.id=p.zone_id LEFT JOIN irrigation_runs r ON r.plan_id=p.id AND r.run_date=CURDATE() WHERE p.greenhouse_id=? ORDER BY p.start_time", [gid]);
-  const manualRuns = await db.query("SELECT r.*, z.code AS zone_code FROM irrigation_runs r JOIN zones z ON z.id=r.zone_id WHERE r.greenhouse_id=? AND r.run_date=CURDATE() AND r.plan_id IS NULL ORDER BY r.id", [gid]);
+  const td = require('../lib/siteClock').today(gh.id); // the greenhouse's today (site clock when control.clock = site)
+  const today = await db.one("SELECT COUNT(*) AS cycles, IFNULL(SUM(TIMESTAMPDIFF(MINUTE, started_at, IFNULL(ended_at, NOW()))),0) AS minutes, IFNULL(SUM(water_l),0) AS water, IFNULL(SUM(nutrient_a_l+nutrient_b_l),0) AS nutrient, SUM(status='completed') AS completed, SUM(status='aborted') AS aborted FROM irrigation_runs WHERE greenhouse_id=? AND run_date='" + td + "' AND status IN ('completed','running','aborted')", [gid]);
+  const area = await db.one("SELECT IFNULL(SUM(z.area_m2),0) AS a FROM zones z WHERE z.greenhouse_id=? AND z.id IN (SELECT zone_id FROM irrigation_runs WHERE greenhouse_id=? AND run_date='" + td + "')", [gid, gid]);
+  const plans = await db.query("SELECT p.*, z.code AS zone_code, r.id AS run_id, r.status AS run_status, r.water_l, r.abort_reason, r.decision, r.planned_duration_min AS run_minutes FROM irrigation_plans p JOIN zones z ON z.id=p.zone_id LEFT JOIN irrigation_runs r ON r.plan_id=p.id AND r.run_date='" + td + "' WHERE p.greenhouse_id=? ORDER BY p.start_time", [gid]);
+  const manualRuns = await db.query("SELECT r.*, z.code AS zone_code FROM irrigation_runs r JOIN zones z ON z.id=r.zone_id WHERE r.greenhouse_id=? AND r.run_date='" + td + "' AND r.plan_id IS NULL ORDER BY r.id", [gid]);
   const system = await db.query("SELECT d.id, d.code, d.name, d.subtype, d.status, d.state, z.code AS zone_code FROM devices d LEFT JOIN zones z ON z.id=d.zone_id WHERE d.greenhouse_id=? AND d.subtype IN ('irrigation_pump','valve','fertigation_pump') ORDER BY FIELD(d.subtype,'irrigation_pump','valve','fertigation_pump'), d.code", [gid]);
-  const trend = await db.query("SELECT usage_date AS d, resource, amount, source FROM resource_usage WHERE greenhouse_id=? AND resource IN ('water_l','nutrient_l') AND usage_date >= DATE_SUB(CURDATE(), INTERVAL 6 DAY) ORDER BY usage_date", [gid]);
+  const trend = await db.query("SELECT usage_date AS d, resource, amount, source FROM resource_usage WHERE greenhouse_id=? AND resource IN ('water_l','nutrient_l') AND usage_date >= DATE_SUB('" + td + "', INTERVAL 6 DAY) ORDER BY usage_date", [gid]);
   const env = engine.state.env[gid] || {};
   const zones = await db.query("SELECT id, code, name, area_m2 FROM zones WHERE greenhouse_id=? AND zone_type IN ('production','nursery','irrigation') ORDER BY code", [gid]);
   const map = await irrigationMap(gid);
@@ -242,7 +322,7 @@ r.post('/irrigation/runs', requirePerm('control:operate'), async function (req) 
   if (!zone) throw notFound('Zone not found');
   const busy = await db.one("SELECT id FROM irrigation_runs WHERE zone_id=? AND status='running'", [zoneId]);
   if (busy) throw bad('Zone is already irrigating (run #' + busy.id + ')');
-  const ins = await db.query("INSERT INTO irrigation_runs (greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, started_at, status, source) VALUES (?,?,?,?,?,?,'running','simulated')", [zone.greenhouse_id, zoneId, db.today(), 'manual', dur, db.now()]);
+  const ins = await db.query("INSERT INTO irrigation_runs (greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, started_at, status, source) VALUES (?,?,?,?,?,?,'running','simulated')", [zone.greenhouse_id, zoneId, require('../lib/siteClock').today(zone.greenhouse_id), 'manual', dur, db.now()]);
   const run = { id: ins.insertId, greenhouse_id: zone.greenhouse_id, zone_id: zoneId, planned_duration_min: dur, nutrient_a_l: 0, nutrient_b_l: 0 };
   try { await engine.startRun(run); }
   catch (e) { await engine.stopRun(run, 'aborted', e.message); throw cmdError(Object.assign(e, { status: e.status || 409 })); }
@@ -266,7 +346,7 @@ r.get('/maintenance/stats', requirePerm('maintenance:read'), async function () {
   const done = await db.one("SELECT COUNT(*) AS n, IFNULL(SUM(cost),0) AS cost, IFNULL(SUM(downtime_hours),0) AS downtime FROM maintenance_orders WHERE status='completed' AND completed_at >= ?", [db.today().slice(0, 8) + '01']);
   const schedule = await db.query("SELECT p.id, p.next_due, p.task, d.code AS device_code, d.name AS device_name FROM pm_plans p JOIN devices d ON d.id=p.device_id WHERE p.enabled=1 AND p.next_due <= DATE_ADD(CURDATE(), INTERVAL 7 DAY) ORDER BY p.next_due LIMIT 10");
   const recent = await db.query("SELECT m.*, d.code AS device_code, d.name AS device_name FROM maintenance_orders m JOIN devices d ON d.id=m.device_id ORDER BY m.id DESC LIMIT 6");
-  const byCat = await db.query("SELECT CASE WHEN subtype IN ('ventilation_fan','circulation_fan','heater','cooling_pad','roof_vent','side_window','shade_curtain','dehumidifier','co2_doser') THEN 'climate' WHEN subtype IN ('irrigation_pump','fertigation_pump','dosing_pump_a','dosing_pump_b','acid_pump','ec_supply','ph_supply','ec_drain','ph_drain','valve','flow','pressure','water_level','nutrient_level_a','nutrient_level_b') THEN 'irrigation' WHEN subtype IN ('grow_light') THEN 'lighting' WHEN device_type IN ('sensor','controller') THEN 'sensors' ELSE 'other' END AS cat, COUNT(*) AS n, SUM(status='online') AS ok FROM devices GROUP BY cat");
+  const byCat = await db.query("SELECT CASE WHEN subtype IN ('ventilation_fan','circulation_fan','heater','cooling_pad','roof_vent','side_window','shade_curtain','dehumidifier','co2_doser','mist_system') THEN 'climate' WHEN subtype IN ('irrigation_pump','fertigation_pump','dosing_pump_a','dosing_pump_b','acid_pump','ec_supply','ph_supply','ec_drain','ph_drain','valve','flow','pressure','water_level','nutrient_level_a','nutrient_level_b') THEN 'irrigation' WHEN subtype IN ('grow_light') THEN 'lighting' WHEN device_type IN ('sensor','controller') THEN 'sensors' ELSE 'other' END AS cat, COUNT(*) AS n, SUM(status='online') AS ok FROM devices GROUP BY cat");
   const trend = await db.query("SELECT DATE(created_at) AS d, mtype, COUNT(*) AS n FROM maintenance_orders WHERE created_at >= DATE_SUB(CURDATE(), INTERVAL 29 DAY) GROUP BY d, mtype ORDER BY d");
   const needsService = Number(needs.n);
   return { assets: s.total, running: s.online || 0, needs_service: needsService, out_of_service: (s.fault || 0) + (s.offline || 0), in_maintenance: s.maintenance || 0, open_work_orders: open.n, completed_this_month: done.n, cost_this_month: Number(done.cost), downtime_this_month: Number(done.downtime), schedule: schedule, recent: recent, by_category: byCat.map(function (x) { return { category: x.cat, total: x.n, online: Number(x.ok), rate: x.n ? Math.round(1000 * Number(x.ok) / x.n) / 10 : 0 }; }), trend: trend };
@@ -295,11 +375,13 @@ ingest.post('/ingest', deviceAuth, async function (req) {
   if (!Array.isArray(b.readings)) throw bad('readings[] is required');
   const readings = b.readings.slice(0, 50).map(function (x) { return { metric: String(x.metric || '').slice(0, 30), value: Number(x.value), unit: String(x.unit || '').slice(0, 16) }; }).filter(function (x) { return x.metric && isFinite(x.value); });
   await engine.acceptReadings(req.device, readings, 'measured', true);
+  require('../lib/commLog').record(req.device.id, { dir: 'push', ok: true, protocol: 'http', detail: readings.length ? require('../lib/commLog').summarize(readings) : 'no readings' });
   return { ok: true, accepted: readings.length };
 });
 /** Edge controllers poll for pending commands (pull model keeps field networks outbound-only). */
 ingest.get('/ingest/commands', deviceAuth, async function (req) {
-  return { rows: await db.query("SELECT id, command, value, created_at FROM device_commands WHERE device_id=? AND status='sent' ORDER BY id", [req.device.id]) };
+  // heartbeat: the controller falls back to its local safe program when seq stops changing for timeout_s (cps/heartbeat.js)
+  return { rows: await db.query("SELECT id, command, value, created_at FROM device_commands WHERE device_id=? AND status='sent' ORDER BY id", [req.device.id]), heartbeat: heartbeat.current() };
 });
 
 module.exports = { router: r, ingest: ingest };

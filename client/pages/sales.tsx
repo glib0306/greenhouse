@@ -6,7 +6,7 @@ import { num, d, dt, today, addDays } from '../lib/format';
 import { Panel, Kpi, Async, Pill, Btn, Table, SearchBox, Select, Pager, Tabs, Modal, Confirm } from '../components/ui';
 import { Donut, SERIES, OTHER } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
-import { money, CUR, useAction, LinesEditor, DocLine, newLine, InvoiceList, RankBars } from '../components/erp';
+import { money, CUR, Amt, useAction, LinesEditor, DocLine, newLine, InvoiceList, RankBars, useCurrencies } from '../components/erp';
 import { OrderEditor, OrderDetail } from '../components/salesOrder';
 import Link from 'next/link';
 
@@ -26,7 +26,9 @@ export default function Sales() {
   const changed = () => setTick((t) => t + 1);
   const nm = (r: any) => lang === 'zh' && r.name_zh ? r.name_zh : r.name;
 
+  const curs = useCurrencies();
   const custFields: FieldDef[] = [
+    ...(curs.multi ? [{ name: 'currency', label: L('Default currency', '默认币种'), type: 'select', options: [{ value: '', label: CUR + ' (' + L('base', '本位币') + ')' }].concat(curs.options.filter((o) => o.value !== CUR)), hint: L('New orders and invoices for this customer use it unless changed', '该客户的新订单和发票默认使用此币种') } as FieldDef] : []),
     { name: 'code', label: L('Code', '编码'), required: true }, { name: 'customer_type', label: L('Type', '类型'), type: 'select', options: [['wholesale', L('Wholesale', '批发')], ['retail', L('Retail', '零售')], ['farm', L('Farm / cooperative', '农场/合作社')], ['restaurant', L('Restaurant', '餐饮')], ['export', L('Export', '出口')], ['other', L('Other', '其他')]].map((x) => ({ value: x[0], label: x[1] })) },
     { name: 'name', label: L('Name (EN)', '名称（英文）'), required: true }, { name: 'name_zh', label: L('Name (ZH)', '名称（中文）') },
     { name: 'contact', label: L('Contact', '联系人') }, { name: 'phone', label: L('Phone', '电话') }, { name: 'email', label: L('Email', '邮箱') }, { name: 'country', label: L('Country', '国家') },
@@ -60,7 +62,7 @@ export default function Sales() {
               { key: 'customer', label: L('Customer', '客户'), render: (r: any) => lang === 'zh' && r.customer_name_zh ? r.customer_name_zh : r.customer_name },
               { key: 'order_date', label: L('Date', '日期'), render: (r: any) => d(r.order_date) }, { key: 'delivery_date', label: L('Delivery', '交货'), render: (r: any) => d(r.delivery_date) },
               { key: 'line_count', label: L('Lines', '行数'), num: true },
-              { key: 'total', label: L('Total', '合计') + ' (' + CUR + ')', num: true, render: (r: any) => <b>{money(r.total)}</b> },
+              { key: 'total', label: L('Total', '合计') + ' (' + CUR + ')', num: true, render: (r: any) => <Amt v={r.total} c={r.currency} strong /> },
               { key: 'inv_no', label: L('Invoice', '发票'), render: (r: any) => r.inv_no || '—' },
               { key: 'status', label: L('Status', '状态'), render: (r: any) => <Pill status={r.status} /> }
             ]} />

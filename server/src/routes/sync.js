@@ -48,7 +48,7 @@ r.post('/sync/devices', async function (req) {
   const uid = coerce('device_uid', { type: 'string', required: true, max: 64 }, b.device_uid);
   if (!/^[A-Za-z0-9_.:-]{8,64}$/.test(uid)) throw bad('device_uid: 8-64 characters, letters, digits and _ . : -', { field: 'device_uid' });
   const name = coerce('name', { type: 'string', required: true, max: 120 }, b.name);
-  const platform = coerce('platform', { type: 'enum', values: ['android', 'windows', 'web', 'edge', 'other'] }, b.platform || 'android');
+  const platform = coerce('platform', { type: 'enum', values: ['android', 'windows', 'web', 'edge', 'other'] }, b.platform || 'other');
   const ver = b.app_version ? coerce('app_version', { type: 'string', max: 40 }, b.app_version) : null;
   const ex = await db.one('SELECT * FROM sync_devices WHERE device_uid=?', [uid]);
   if (ex && ex.status !== 'active') throw forbidden('This device has been revoked by an administrator');

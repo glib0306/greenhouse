@@ -130,7 +130,7 @@ function GenerateModal({ plan, lines, onClose, onDone }: { plan: any; lines: any
         <Table rows={open} columns={[
           { key: 's', label: '', width: 30, render: (l: any) => <input type="checkbox" checked={sel.indexOf(l.id) >= 0} onChange={(e) => setSel(e.target.checked ? sel.concat([l.id]) : sel.filter((x) => x !== l.id))} aria-label={'#' + l.line_no} /> },
           { key: 'n', label: '#', render: (l: any) => l.line_no },
-          { key: 'c', label: L('Crop', '作物'), render: (l: any) => l.crop_name + (l.variety_name ? ' / ' + l.variety_name : '') },
+          { key: 'c', conv: true, label: L('Crop', '作物'), render: (l: any) => l.crop_name + (l.variety_name ? ' / ' + l.variety_name : '') },
           { key: 'g', label: L('Greenhouse / Zone', '温室 / 区域'), render: (l: any) => l.greenhouse_code + (l.zone_code ? ' / ' + l.zone_code : '') },
           { key: 'q', label: L('To order', '待下单'), num: true, render: (l: any) => num(l.remaining_qty) + ' ' + l.unit },
           { key: 'w', label: L('Window', '窗口'), render: (l: any) => d(l.start_date) + ' → ' + d(l.end_date) }
@@ -178,13 +178,13 @@ function PlanDetail({ id, onChanged }: { id: number; onChanged: () => void }) {
       <Panel className="mt" title={L('Plan Lines', '计划行')} right={w && !closed && <Btn size="sm" kind="accent" icon={<Plus size={14} />} onClick={() => setLineForm({ unit: 'trays', start_date: p.start_date, end_date: p.end_date })}>{L('Add line', '添加计划行')}</Btn>}>
         <Table rows={x.lines} empty={L('No lines: add what to grow, where and when.', '暂无计划行：请添加种植作物、地点与时间。')} columns={[
           { key: 'n', label: '#', render: (l: any) => l.line_no },
-          { key: 'c', label: L('Crop / Variety', '作物 / 品种'), render: (l: any) => (lang === 'zh' && l.crop_name_zh ? l.crop_name_zh : l.crop_name) + (l.variety_name ? ' / ' + l.variety_name : '') },
+          { key: 'c', conv: true, label: L('Crop / Variety', '作物 / 品种'), render: (l: any) => (lang === 'zh' && l.crop_name_zh ? l.crop_name_zh : l.crop_name) + (l.variety_name ? ' / ' + l.variety_name : '') },
           { key: 'g', label: L('Greenhouse / Zone', '温室 / 区域'), render: (l: any) => l.greenhouse_code + (l.zone_code ? ' / ' + l.zone_code : '') },
           { key: 'q', label: L('Planned', '计划数量'), num: true, render: (l: any) => num(l.quantity) + ' ' + l.unit },
           { key: 'a', label: L('Area m²', '面积 m²'), num: true, render: (l: any) => l.area_m2 === null ? '—' : num(l.area_m2) },
           { key: 'w', label: L('Window', '窗口'), render: (l: any) => <span title={d(l.start_date) + ' → ' + d(l.end_date)}>{d(l.start_date).slice(5)} → {d(l.end_date).slice(5)} <span className="dim">({isoWeek(l.start_date)}–{isoWeek(l.end_date)})</span></span> },
           { key: 'o', label: L('Ordered', '已下单'), render: (l: any) => <div className="row" style={{ minWidth: 140 }}><Bar value={l.ordered_pct} /><span style={{ width: 90, textAlign: 'right' }} title={num(l.ordered_qty) + ' / ' + num(l.quantity)}>{num(l.ordered_qty)} ({num(l.ordered_pct, 0)}%)</span></div> },
-          { key: 'd', label: L('Completed', '已完成'), render: (l: any) => <div className="row" style={{ minWidth: 140 }}><Bar value={l.completed_pct} color="var(--good)" /><span style={{ width: 90, textAlign: 'right' }}>{num(l.completed_qty)} ({num(l.completed_pct, 0)}%)</span></div> },
+          { key: 'd', conv: true, label: L('Completed', '已完成'), render: (l: any) => <div className="row" style={{ minWidth: 140 }}><Bar value={l.completed_pct} color="var(--good)" /><span style={{ width: 90, textAlign: 'right' }}>{num(l.completed_qty)} ({num(l.completed_pct, 0)}%)</span></div> },
           { key: 'y', label: L('Harvested / expected kg', '已收获 / 预期 kg'), num: true, render: (l: any) => (l.harvested_kg === null ? '—' : num(l.harvested_kg)) + ' / ' + (l.expected_yield_kg === null ? '—' : num(l.expected_yield_kg)) },
           { key: 'x', label: '', render: (l: any) => w && !closed && <div className="actions">
             <button className="act" title={L('Edit', '编辑')} onClick={() => setLineForm(l)}><Pencil size={15} /></button>
@@ -295,7 +295,7 @@ function CapacityTab() {
           <div className="list-row"><span style={{ flex: 1 }}>{L('Available per week', '每周可用工时')}</span><b>{lb.active_employees} {L('active employees', '名在职员工')} × {num(lb.std_hours, 1)} h × {lb.days_per_week} = {num(lb.available_h_per_week)} h</b></div>
           <p className="dim" style={{ fontSize: 12.5 }}>{L('Demand = open tasks (recorded or scheduled hours) + per-crop rate × quantity for open orders and unordered plan lines. Order-weeks that already have scheduled tasks are not estimated again. Standard hours: Settings → ERP (erp.std_hours).', '需求 = 未完成任务（记录或排程工时）+ 未完成订单与未下单计划行的作物工时率 × 数量。已有排程任务的订单周不再重复估算。标准工时：设置 → ERP（erp.std_hours）。')}</p>
           <Table rows={lb.rates} rowKey={(r: any) => r.crop_id + r.unit} empty={L('No recorded labour hours yet', '尚无记录工时')} columns={[
-            { key: 'c', label: L('Crop', '作物'), render: (r: any) => (lang === 'zh' && r.crop_name_zh ? r.crop_name_zh : r.crop_name) + ' · ' + r.unit },
+            { key: 'c', conv: true, label: L('Crop', '作物'), render: (r: any) => (lang === 'zh' && r.crop_name_zh ? r.crop_name_zh : r.crop_name) + ' · ' + r.unit },
             { key: 'r', label: L('h / 1000 units / week', '工时 / 千单位 / 周'), num: true, render: (r: any) => r.h_per_unit_week === null ? '—' : num(r.h_per_unit_week * 1000, 2) },
             { key: 'n', label: L('History', '历史'), num: true, render: (r: any) => num(r.hours, 0) + ' h · ' + r.orders + L(' orders', ' 单') }
           ]} />
@@ -307,8 +307,8 @@ function CapacityTab() {
       <Table rows={c.over_allocations} rowKey={(o: any, i: number) => i} empty={L('No over-allocation in this horizon', '该时间范围内无超负荷')} columns={[
         { key: 'w', label: L('Week', '周'), render: (o: any) => isoWeek(o.week) + ' · ' + d(o.week) },
         { key: 't', label: L('Resource', '资源'), render: (o: any) => o.type === 'labour' ? L('Labour', '人工') : (o.type === 'zone' ? L('Zone ', '区域 ') : L('Greenhouse ', '温室 ')) + o.code },
-        { key: 'd', label: L('Demand', '需求'), num: true, render: (o: any) => num(o.demand, 0) + (o.type === 'labour' ? ' h' : ' m²') },
-        { key: 'c', label: L('Capacity', '容量'), num: true, render: (o: any) => num(o.capacity, 0) + (o.type === 'labour' ? ' h' : ' m²') },
+        { key: 'd', conv: true, label: L('Demand', '需求'), num: true, render: (o: any) => num(o.demand, 0) + (o.type === 'labour' ? ' h' : ' m²') },
+        { key: 'c', conv: true, label: L('Capacity', '容量'), num: true, render: (o: any) => num(o.capacity, 0) + (o.type === 'labour' ? ' h' : ' m²') },
         { key: 'p', label: L('Excess', '超出'), num: true, render: (o: any) => <b style={{ color: 'var(--critical)' }}>+{num(o.demand - o.capacity, 0)}{o.type === 'labour' ? ' h' : ' m²'}</b> }
       ]} />
     </Panel>}</Async>

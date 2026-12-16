@@ -94,4 +94,44 @@ r.post('/diagnosis/publishers/:id/revoke', requirePerm('settings:write'), wrap(a
   return { ok: true };
 }));
 
+// ---------- all image tasks (diagnosis, maturity, grade, fruit / flower / plant count, weed, plant id, fruit size, plant height)
+function taskOf(req) { const t = String(req.params.task || ''); if (!dx.TASKS[t]) throw bad('Unknown image task: ' + t); return t; }
+r.get('/image-models/tasks', requirePerm('ai:read'), wrap(async function () {
+  const out = [];
+  for (const t of Object.keys(dx.TASKS)) {
+    const a = await db.one("SELECT COUNT(*) AS n, SUM(status='active') AS active FROM ml_models WHERE kind=?", [t]);
+    out.push({ task: t, type: dx.TASKS[t].type, unit: dx.TASKS[t].unit || null, en: dx.TASKS[t].en, zh: dx.TASKS[t].zh, models: Number(a.n), active: Number(a.active || 0) > 0 });
+  }
+  return { rows: out };
+}));
+r.get('/image-models/:task/overview', requirePerm('ai:read'), wrap(async function (req) {
+  const t = taskOf(req);
+  const models = await db.query("SELECT m.id, m.kind, m.version, m.status, m.reason, m.n_train, m.n_test, m.metrics, m.model, m.demo_data, m.trained_at, m.activated_at, u.username AS imported_by FROM ml_models m LEFT JOIN users u ON u.id=m.trained_by WHERE m.kind=? ORDER BY m.id DESC", [t]);
+  models.forEach(function (m) { const meta = JSON.parse(m.model); m.card = meta.card; m.signature = meta.signature; m.publisher = meta.publisher; m.validated = !!meta.local_ok; m.override = meta.override || null; m.source_file = meta.source_file; m.metrics = m.metrics ? JSON.parse(m.metrics) : {}; delete m.model; });
+  const T = dx.TASKS[t];
+  const lim = T.type === 'measure' ? ((await db.one("SELECT svalue FROM settings WHERE skey='ai.measure_max_mape'")) || { svalue: '0.1' }).svalue : T.type === 'count' ? ((await db.one("SELECT svalue FROM settings WHERE skey='ai.count_max_mape'")) || { svalue: '0.2' }).svalue : null;
+  return { task: t, type: T.type, unit: T.unit || null, range: T.type === 'measure' ? [T.min, T.max] : null, max_error: lim === null ? null : Number(lim), models: models, active: models.filter(function (m) { return m.status === 'active'; })[0] || null, dataset: await dx.dataset(t), labels: await dx.labelCatalog(t) };
+}));
+r.get('/image-models/:task/images', requirePerm('ai:read'), wrap(async function (req) {
+  const t = taskOf(req), col = dx.TASKS[t].truth;
+  const where = req.query.state === 'to_confirm' ? ' WHERE i.' + col + ' IS NULL' : req.query.state === 'confirmed' ? ' WHERE i.' + col + ' IS NOT NULL' : '';
+  const rows = await db.query('SELECT i.id, i.taken_at, i.' + col + ' AS truth, i.diagnosis, i.vision_results, g.code AS greenhouse_code, b.batch_no, c.code AS crop_code, c.name_en AS crop_name, c.name_zh AS crop_name_zh ' +
+    'FROM crop_images i LEFT JOIN greenhouses g ON g.id=i.greenhouse_id LEFT JOIN batches b ON b.id=i.batch_id LEFT JOIN crops c ON c.id=b.crop_id' + where + ' ORDER BY i.taken_at DESC, i.id DESC LIMIT 60');
+  rows.forEach(function (x) { const vr = x.vision_results ? JSON.parse(x.vision_results) : {}; x.result = t === 'diagnosis' ? (x.diagnosis ? JSON.parse(x.diagnosis) : null) : (vr[t] || null); delete x.diagnosis; delete x.vision_results; });
+  return { rows: rows };
+}));
+r.post('/image-models/:task/images/:id/run', requirePerm('ai:write'), wrap(async function (req) { return dx.analyse(taskOf(req), Number(req.params.id)); }));
+r.put('/image-models/:task/images/:id/confirm', requirePerm('ai:write'), wrap(async function (req) {
+  const t = taskOf(req);
+  const out = await dx.confirmTask(t, Number(req.params.id), (req.body || {}).value, (req.body || {}).notes, req.user.id);
+  await audit(req, 'confirm_' + t, 'crop_images', Number(req.params.id), { value: out.value });
+  return out;
+}));
+r.post('/image-models/:task/export', requirePerm('ai:write'), wrap(async function (req) {
+  const t = taskOf(req);
+  const out = await dx.exportDataset(t);
+  await audit(req, 'export_dataset', 'crop_images', null, { task: t, images: out.images, dir: out.dir });
+  return out;
+}));
+
 module.exports = { router: r };

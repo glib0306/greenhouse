@@ -6,6 +6,7 @@ import { num, signed, fmtUnit, today, addDays } from '../lib/format';
 import { Panel, Kpi, Async, Tabs, Table, Select, Src, Bar, Empty } from '../components/ui';
 import { LineChart, BarChart, Donut, Scatter, SERIES, OTHER, Legend } from '../components/charts';
 import { METRIC } from '../components/common';
+import { GreenhousePerformance, LaborProductivity } from '../components/bi';
 
 const pctChange = (a: number | null, b: number | null) => a === null || b === null || !b ? null : 100 * (a - b) / b;
 
@@ -34,7 +35,7 @@ export default function Analytics() {
         {tab !== 'forecast' && <><Select value={days} onChange={setDays} options={[{ value: '7', label: L('Last 7 days', '近7天') }, { value: '30', label: L('Last 30 days', '近30天') }, { value: '90', label: L('Last 90 days', '近90天') }, { value: '365', label: L('Last 12 months', '近12个月') }, { value: 'custom', label: L('Custom range', '自定义') }]} />
           {days === 'custom' && <><input className="input" type="date" value={from} onChange={(e) => setFrom(e.target.value)} aria-label={L('From', '从')} /><span className="dim">→</span><input className="input" type="date" value={to} onChange={(e) => setTo(e.target.value)} aria-label={L('To', '至')} /></>}</>}
       </div>
-      <Tabs value={tab} onChange={setTab} tabs={[{ key: 'overview', label: L('Overview', '概览') }, { key: 'costs', label: L('Batch Costs', '批次成本') }, { key: 'environment', label: L('Environment', '环境统计') }, { key: 'forecast', label: L('Forecast', '预测') }]} />
+      <Tabs value={tab} onChange={setTab} tabs={[{ key: 'overview', label: L('Overview', '概览') }, { key: 'greenhouses', label: L('Greenhouse Performance', '温室绩效') }, { key: 'labor', label: L('Labour Productivity', '劳动生产率') }, { key: 'costs', label: L('Batch Costs', '批次成本') }, { key: 'environment', label: L('Environment', '环境统计') }, { key: 'forecast', label: L('Forecast', '预测') }]} />
 
       {tab === 'overview' && <Async q={ov}>{(o) => {
         const k = o.kpi; const dProd = pctChange(k.production_kg, o.previous.production_kg); const dY = pctChange(k.yield_per_m2, o.previous.yield_per_m2);
@@ -71,6 +72,9 @@ export default function Analytics() {
           </div>
         </>;
       }}</Async>}
+
+      {tab === 'greenhouses' && <GreenhousePerformance qs={qs} />}
+      {tab === 'labor' && <LaborProductivity qs={qs} />}
 
       {tab === 'costs' && <Panel title={L('Cost per Batch', '批次成本')} right={<span className="dim" style={{ fontSize: 12.5 }}>CNY</span>}>
         <Async q={costs}>{(c) => { const top = c.rows.slice(-12); const series = [{ name: L('Materials', '物料'), color: 'var(--s1)', key: 'materials' }, { name: L('Labor', '人工'), color: 'var(--s2)', key: 'labor' }, { name: L('Electricity', '电费'), color: 'var(--s3)', key: 'electricity' }, { name: L('Heating', '供暖'), color: 'var(--s4)', key: 'heating' }, { name: L('Water', '水费'), color: 'var(--s5)', key: 'water' }].map((s) => ({ name: s.name, color: s.color, values: top.map((r: any) => r[s.key]) }));

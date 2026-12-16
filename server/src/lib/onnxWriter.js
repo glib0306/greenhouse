@@ -42,4 +42,15 @@ function meanColourClassifier(weights, bias, size) {
   ], [tensor('W', [K, 3], W), tensor('b', [K], bias)], ['x', [1, 3, size, size]], ['prob', [1, K]], 'ghn_mean_colour_test');
 }
 
-module.exports = { meanColourClassifier: meanColourClassifier };
+/** Mean colour -> linear layer, no softmax: x [1,3,S,S] -> out [1,K] (TEST-ONLY counting model when K = 1). */
+function meanColourLinear(weights, bias, size) {
+  const K = bias.length;
+  const W = []; weights.forEach(function (row) { row.forEach(function (v) { W.push(v); }); });
+  return model([
+    node('GlobalAveragePool', ['x'], ['gap'], 'gap'),
+    node('Flatten', ['gap'], ['flat'], 'flatten', [attrInt('axis', 1)]),
+    node('Gemm', ['flat', 'W', 'b'], ['out'], 'gemm', [attrInt('transB', 1), attrFloat('alpha', 1), attrFloat('beta', 1)])
+  ], [tensor('W', [K, 3], W), tensor('b', [K], bias)], ['x', [1, 3, size, size]], ['out', [1, K]], 'ghn_mean_colour_linear_test');
+}
+
+module.exports = { meanColourClassifier: meanColourClassifier, meanColourLinear: meanColourLinear };

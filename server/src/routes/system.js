@@ -5,200 +5,38 @@ const os = require('os');
 const path = require('path');
 const crypto = require('crypto');
 const { spawn, execFile } = require('child_process');
-const XLSX = require('xlsx');
 const { Router, bad, notFound, conflict } = require('../lib/http');
 const { requirePerm, audit } = require('../lib/auth');
-const { coerce } = require('../lib/resource');
 const config = require('../config');
 const engine = require('../cps/engine');
 const sse = require('../lib/sse');
-const analytics = require('./analytics');
 const db = require('../db');
 
 const r = new Router();
 const startedAt = Date.now();
 [config.backupDir, config.reportDir].forEach(function (d) { fs.mkdirSync(d, { recursive: true }); });
 
-// ---------------- Reports ----------------
-const REPORTS = {
-  production: { en: 'Production Summary Report', zh: '生产汇总报告' },
-  environmental: { en: 'Environmental Monitoring Report', zh: '环境监测报告' },
-  equipment: { en: 'Equipment Operation Report', zh: '设备运行报告' },
-  quality: { en: 'Quality Inspection Report', zh: '质量检验报告' },
-  inventory: { en: 'Inventory Report', zh: '库存报告' },
-  cost: { en: 'Cost & Resource Report', zh: '成本与资源报告' },
-  traceability: { en: 'Batch Traceability Report', zh: '批次追溯报告' }
-};
-/*
- * PDF reports (SRS 10.2). The report is laid out as HTML and printed to PDF by the Edge or Chrome already on the
- * PC (headless, offline; Windows 10/11 ship Edge). GHN_PDF_BROWSER may name another Chromium-based browser.
- * Chinese text prints correctly because the browser's own fonts are used.
- */
-const PDF_MAX_ROWS = 2000;
-function pdfBrowser() {
-  const c = [process.env.GHN_PDF_BROWSER,
-    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
-    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe', 'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
-    '/usr/bin/microsoft-edge', '/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser', '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge', '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'];
-  for (const p of c) if (p && fs.existsSync(p)) return p;
-  return null;
-}
-function esc(v) { return String(v === null || v === undefined ? '' : v).replace(/[&<>"]/g, function (ch) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[ch]; }); }
-function cellText(v) { if (v instanceof Date) return db.formatDate(v); if (typeof v === 'number') return Number.isInteger(v) ? String(v) : String(Math.round(v * 100) / 100); return v === null || v === undefined ? '' : String(v); }
-function reportHtml(title, meta, sheets, lang) {
-  const parts = ['<!DOCTYPE html><html lang="' + (lang === 'zh' ? 'zh-CN' : 'en') + '"><head><meta charset="utf-8"><title>' + esc(title) + '</title><style>',
-    '@page { size: A4 landscape; margin: 14mm 12mm; } body { font-family: "Segoe UI", "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", Arial, sans-serif; color: #14233a; font-size: 9.5pt; }',
-    'h1 { font-size: 17pt; margin: 0 0 4px; } .brand { color: #10994a; font-weight: 600; font-size: 9pt; } table.meta td { padding: 2px 10px 2px 0; vertical-align: top; } table.meta td:first-child { color: #4b5d78; white-space: nowrap; }',
-    'h2 { font-size: 12.5pt; margin: 16px 0 6px; padding-left: 8px; border-left: 4px solid #1f6fe5; } table.data { border-collapse: collapse; width: 100%; } thead { display: table-header-group; } tr { page-break-inside: avoid; }',
-    'table.data th { background: #eef3f9; text-align: left; font-weight: 600; padding: 4px 6px; border-bottom: 1px solid #b9c6d8; white-space: nowrap; } table.data td { padding: 3px 6px; border-bottom: 1px solid #e3e9f1; } td.n { text-align: right; font-variant-numeric: tabular-nums; }',
-    '.note { color: #7a8aa3; font-size: 8.5pt; margin-top: 4px; } .empty { color: #7a8aa3; font-style: italic; }', '</style></head><body>',
-    '<div class="brand">' + esc(lang === 'zh' ? BRAND.full_zh : BRAND.short + ' - ' + BRAND.full_en) + '</div><h1>' + esc(title) + '</h1><table class="meta">'];
-  meta.forEach(function (m) { parts.push('<tr><td>' + esc(m.field) + '</td><td>' + esc(m.value) + '</td></tr>'); });
-  parts.push('</table>');
-  Object.keys(sheets).forEach(function (n) {
-    const rows = sheets[n] || [];
-    parts.push('<h2>' + esc(n) + '</h2>');
-    if (!rows.length) { parts.push('<p class="empty">' + (lang === 'zh' ? '该期间无数据' : 'No data in this period') + '</p>'); return; }
-    const cols = Object.keys(rows[0]);
-    parts.push('<table class="data"><thead><tr>' + cols.map(function (c) { return '<th>' + esc(c) + '</th>'; }).join('') + '</tr></thead><tbody>');
-    rows.slice(0, PDF_MAX_ROWS).forEach(function (row) { parts.push('<tr>' + cols.map(function (c) { const v = row[c]; return '<td' + (typeof v === 'number' ? ' class="n"' : '') + '>' + esc(cellText(v)) + '</td>'; }).join('') + '</tr>'); });
-    parts.push('</tbody></table>');
-    if (rows.length > PDF_MAX_ROWS) parts.push('<p class="note">' + (lang === 'zh' ? '仅显示前 ' + PDF_MAX_ROWS + ' 行，共 ' + rows.length + ' 行；完整数据请导出 XLSX。' : 'First ' + PDF_MAX_ROWS + ' of ' + rows.length + ' rows; export XLSX for the full data.') + '</p>');
-  });
-  parts.push('</body></html>');
-  return parts.join('\n');
-}
-function printPdf(htmlFile, pdfFile) {
-  const exe = pdfBrowser();
-  if (!exe) return Promise.reject(conflict('PDF needs Microsoft Edge or Google Chrome on the server PC (or set GHN_PDF_BROWSER). Export XLSX or CSV instead.'));
-  const prof = fs.mkdtempSync(path.join(os.tmpdir(), 'ghn-pdf-'));
-  return new Promise(function (resolve, reject) {
-    const url = 'file:///' + htmlFile.replace(/\\/g, '/').replace(/^\//, '');
-    execFile(exe, ['--headless', '--disable-gpu', '--no-first-run', '--no-default-browser-check', '--disable-extensions', '--user-data-dir=' + prof, '--no-pdf-header-footer', '--print-to-pdf-no-header', '--print-to-pdf=' + pdfFile, url], { timeout: 120000, windowsHide: true }, function (err) {
-      try { fs.rmSync ? fs.rmSync(prof, { recursive: true, force: true }) : fs.rmdirSync(prof, { recursive: true }); } catch (e) { /* profile folder is temporary */ }
-      if (fs.existsSync(pdfFile) && fs.statSync(pdfFile).size > 500) return resolve();
-      reject(new Error('PDF printing failed' + (err ? ': ' + String(err.message).slice(0, 200) : '')));
-    });
-  });
-}
-async function reportSheets(type, from, to) {
-  const F = from, T = to, FT = [from + ' 00:00:00', to + ' 23:59:59'];
-  switch (type) {
-    case 'production': return {
-      Orders: await db.query("SELECT po.order_no, c.name_en AS crop, v.name AS variety, g.code AS greenhouse, po.quantity, po.unit, po.completed_qty, po.plan_start, po.plan_end, po.status FROM production_orders po JOIN crops c ON c.id=po.crop_id LEFT JOIN varieties v ON v.id=po.variety_id JOIN greenhouses g ON g.id=po.greenhouse_id WHERE po.plan_start <= ? AND po.plan_end >= ? ORDER BY po.plan_start", [T, F]),
-      Batches: await db.query("SELECT b.batch_no, c.name_en AS crop, g.code AS greenhouse, b.start_date, b.harvest_date, b.quantity, b.unit, b.yield_kg, b.quality_grade, b.status FROM batches b JOIN crops c ON c.id=b.crop_id JOIN greenhouses g ON g.id=b.greenhouse_id WHERE b.start_date <= ? AND IFNULL(b.harvest_date, CURDATE()) >= ? ORDER BY b.start_date", [T, F]),
-      Tasks: await db.query("SELECT t.task_no, t.task_type, t.title, g.code AS greenhouse, t.plan_start, t.status, t.labor_hours, e.name AS employee FROM operation_tasks t JOIN greenhouses g ON g.id=t.greenhouse_id LEFT JOIN employees e ON e.id=t.employee_id WHERE t.plan_start BETWEEN ? AND ? ORDER BY t.plan_start", FT) };
-    case 'environmental': return {
-      Summary: await db.query("SELECT g.code AS greenhouse, sr.metric, MAX(sr.unit) AS unit, ROUND(AVG(sr.value),2) AS avg, ROUND(MIN(sr.value),2) AS min, ROUND(MAX(sr.value),2) AS max, COUNT(*) AS samples, GROUP_CONCAT(DISTINCT sr.source) AS data_source FROM sensor_readings sr JOIN greenhouses g ON g.id=sr.greenhouse_id WHERE sr.quality='good' AND sr.recorded_at BETWEEN ? AND ? GROUP BY g.code, sr.metric", FT),
-      Daily: await db.query("SELECT DATE(sr.recorded_at) AS date, g.code AS greenhouse, sr.metric, ROUND(AVG(sr.value),2) AS avg, GROUP_CONCAT(DISTINCT sr.source) AS data_source FROM sensor_readings sr JOIN greenhouses g ON g.id=sr.greenhouse_id WHERE sr.quality='good' AND sr.recorded_at BETWEEN ? AND ? GROUP BY date, g.code, sr.metric ORDER BY date", FT),
-      Alarms: await db.query("SELECT a.raised_at, a.level, g.code AS greenhouse, a.message_en, a.status, a.cleared_at FROM alarms a LEFT JOIN greenhouses g ON g.id=a.greenhouse_id WHERE a.raised_at BETWEEN ? AND ? ORDER BY a.raised_at", FT) };
-    case 'equipment': return {
-      Devices: await db.query("SELECT d.code, d.name, d.device_type, d.subtype, g.code AS greenhouse, d.protocol, d.status, ROUND(d.operating_hours,1) AS operating_hours, d.calibration_due FROM devices d LEFT JOIN greenhouses g ON g.id=d.greenhouse_id ORDER BY d.code"),
-      WorkOrders: await db.query("SELECT m.wo_no, d.code AS device, m.issue, m.mtype, m.priority, m.status, m.downtime_hours, m.cost, m.created_at, m.completed_at FROM maintenance_orders m JOIN devices d ON d.id=m.device_id WHERE m.created_at BETWEEN ? AND ? ORDER BY m.created_at", FT),
-      Commands: await db.query("SELECT dc.created_at, d.code AS device, dc.command, dc.value, dc.origin, dc.status, dc.reason FROM device_commands dc JOIN devices d ON d.id=dc.device_id WHERE dc.created_at BETWEEN ? AND ? ORDER BY dc.id DESC LIMIT 5000", FT) };
-    case 'quality': return {
-      Inspections: await db.query("SELECT qi.inspection_no, qi.inspection_type, b.batch_no, qi.inspected_at, qi.result, e.name AS inspector FROM quality_inspections qi LEFT JOIN batches b ON b.id=qi.batch_id LEFT JOIN employees e ON e.id=qi.inspector_id WHERE qi.inspected_at BETWEEN ? AND ? ORDER BY qi.inspected_at", FT),
-      Results: await db.query("SELECT qi.inspection_no, qr.parameter, qr.value, qr.unit, qr.spec_min, qr.spec_max, IF(qr.passed,'PASS','FAIL') AS result FROM quality_results qr JOIN quality_inspections qi ON qi.id=qr.inspection_id WHERE qi.inspected_at BETWEEN ? AND ?", FT),
-      NCR: await db.query('SELECT n.ncr_no, b.batch_no, n.description, n.severity, n.status, n.created_at FROM ncrs n LEFT JOIN batches b ON b.id=n.batch_id ORDER BY n.id'),
-      CAPA: await db.query('SELECT capa_no, action_type, description, due_date, status FROM capas ORDER BY id') };
-    case 'inventory': return {
-      Stock: await db.query("SELECT m.code, m.name, c.name AS category, m.unit, m.current_stock, m.min_stock, m.unit_cost, ROUND(m.current_stock*m.unit_cost,2) AS value, m.expiry_date FROM materials m JOIN material_categories c ON c.id=m.category_id ORDER BY m.code"),
-      Transactions: await db.query("SELECT mt.created_at, m.code, m.name, mt.txn_type, mt.quantity, m.unit, mt.lot_no, po.order_no, b.batch_no FROM material_transactions mt JOIN materials m ON m.id=mt.material_id LEFT JOIN production_orders po ON po.id=mt.production_order_id LEFT JOIN batches b ON b.id=mt.batch_id WHERE mt.created_at BETWEEN ? AND ? ORDER BY mt.created_at", FT) };
-    case 'cost': return {
-      BatchCosts: await analytics.batchCosts(F, T),
-      Resources: await db.query("SELECT ru.usage_date, g.code AS greenhouse, ru.resource, ROUND(ru.amount,2) AS amount, ru.unit, ru.source FROM resource_usage ru JOIN greenhouses g ON g.id=ru.greenhouse_id WHERE ru.usage_date BETWEEN ? AND ? ORDER BY ru.usage_date", [F, T]) };
-    case 'traceability': return {
-      Batches: await db.query("SELECT b.batch_no, po.order_no, c.name_en AS crop, v.name AS variety, s.name AS seed_supplier, b.seed_lot, g.code AS greenhouse, z.code AS zone, b.start_date, b.harvest_date, b.yield_kg, b.dispatch_destination FROM batches b JOIN crops c ON c.id=b.crop_id LEFT JOIN varieties v ON v.id=b.variety_id LEFT JOIN suppliers s ON s.id=b.supplier_id LEFT JOIN production_orders po ON po.id=b.production_order_id JOIN greenhouses g ON g.id=b.greenhouse_id LEFT JOIN zones z ON z.id=b.zone_id WHERE b.start_date BETWEEN ? AND ?", [F, T]),
-      Events: await db.query("SELECT b.batch_no, be.stage, be.description, be.occurred_at FROM batch_events be JOIN batches b ON b.id=be.batch_id WHERE b.start_date BETWEEN ? AND ? ORDER BY b.batch_no, be.occurred_at", [F, T]) };
-    default: throw bad('Unknown report type');
-  }
-}
-
-r.get('/reports', requirePerm('reports:read'), async function (req) {
-  const where = []; const p = [];
-  if (req.query.report_type && req.query.report_type !== 'all') { where.push('r.report_type=?'); p.push(req.query.report_type); }
-  if (req.query.search) { where.push('r.name LIKE ?'); p.push('%' + String(req.query.search).slice(0, 60) + '%'); }
-  return { rows: await db.query('SELECT r.*, u.username FROM reports r LEFT JOIN users u ON u.id=r.generated_by' + (where.length ? ' WHERE ' + where.join(' AND ') : '') + ' ORDER BY r.id DESC LIMIT 200', p), types: Object.keys(REPORTS).map(function (k) { return { key: k, en: REPORTS[k].en, zh: REPORTS[k].zh }; }) };
-});
-
-r.post('/reports', requirePerm('reports:write'), async function (req) {
-  const b = req.body || {};
-  const type = coerce('report_type', { type: 'enum', required: true, values: Object.keys(REPORTS) }, b.report_type);
-  const from = coerce('period_start', { type: 'date', required: true }, b.period_start), to = coerce('period_end', { type: 'date', required: true }, b.period_end);
-  if (from > to) throw bad('period_end must be after period_start');
-  const format = coerce('format', { type: 'enum', values: ['xlsx', 'csv', 'pdf'] }, b.format || 'xlsx');
-  const lang = b.language === 'zh' ? 'zh' : 'en';
-  const sheets = await reportSheets(type, from, to);
-  const wb = XLSX.utils.book_new();
-  const meta = [{ field: lang === 'zh' ? '报告' : 'Report', value: REPORTS[type][lang] }, { field: lang === 'zh' ? '期间' : 'Period', value: from + ' ~ ' + to }, { field: lang === 'zh' ? '生成时间' : 'Generated', value: db.now() }, { field: lang === 'zh' ? '生成人' : 'Generated by', value: req.user.display_name }, { field: lang === 'zh' ? '系统' : 'System', value: lang === 'zh' ? BRAND.full_zh + '（' + BRAND.short + '）' : BRAND.short + ' - ' + BRAND.full_en }, { field: lang === 'zh' ? '数据来源说明' : 'Data source note', value: lang === 'zh' ? 'source=simulated 表示模拟数据，measured 表示实测数据' : 'source=simulated marks simulator data; measured marks field measurements' }];
-  XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(meta), 'Info');
-  Object.keys(sheets).forEach(function (n) { XLSX.utils.book_append_sheet(wb, sheets[n].length ? XLSX.utils.json_to_sheet(sheets[n].map(function (row) { const o = {}; Object.keys(row).forEach(function (k) { o[k] = row[k]; }); return o; })) : XLSX.utils.aoa_to_sheet([[lang === 'zh' ? '无数据' : 'No data in period']]), n.slice(0, 31)); });
-  const base = type + '_' + from + '_' + to + '_' + Date.now();
-  let fileName;
-  if (format === 'xlsx') { fileName = base + '.xlsx'; XLSX.writeFile(wb, path.join(config.reportDir, fileName)); }
-  else if (format === 'pdf') {
-    fileName = base + '.pdf';
-    const html = path.join(config.reportDir, base + '.html');
-    fs.writeFileSync(html, reportHtml(REPORTS[type][lang], meta, sheets, lang));
-    try { await printPdf(html, path.join(config.reportDir, fileName)); } finally { try { fs.unlinkSync(html); } catch (e) { /* ignore */ } }
-    // preview data (the PDF itself is not parsed back)
-    const prev = { Info: [['field', 'value']].concat(meta.map(function (m) { return [m.field, m.value]; })) };
-    Object.keys(sheets).forEach(function (n) { const rows = sheets[n]; const cols = rows.length ? Object.keys(rows[0]) : ['(no data)']; prev[n] = [cols].concat(rows.slice(0, 100).map(function (row) { return cols.map(function (c) { return cellText(row[c]); }); })); });
-    fs.writeFileSync(path.join(config.reportDir, base + '.preview.json'), JSON.stringify(prev));
-  }
-  else { fileName = base + '.csv'; const first = Object.keys(sheets)[0]; fs.writeFileSync(path.join(config.reportDir, fileName), '﻿' + XLSX.utils.sheet_to_csv(wb.Sheets[first.slice(0, 31)])); }
-  const name = b.name ? coerce('name', { type: 'string' }, b.name) : REPORTS[type][lang];
-  const ins = await db.query('INSERT INTO reports (name, report_type, period_start, period_end, format, file_name, language, generated_by) VALUES (?,?,?,?,?,?,?,?)', [name, type, from, to, format.toUpperCase(), fileName, lang, req.user.id]);
-  await audit(req, 'generate', 'reports', ins.insertId, { type: type });
-  return { id: ins.insertId, file_name: fileName };
-});
-
-r.get('/reports/:id/download', requirePerm('reports:read'), async function (req, res) {
-  const rep = await db.one('SELECT * FROM reports WHERE id=?', [req.params.id]);
-  if (!rep) throw notFound();
-  const f = path.join(config.reportDir, path.basename(rep.file_name));
-  if (!fs.existsSync(f)) throw notFound('Report file missing');
-  res.writeHead(200, { 'Content-Type': rep.format === 'CSV' ? 'text/csv; charset=utf-8' : rep.format === 'PDF' ? 'application/pdf' : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'Content-Disposition': 'attachment; filename="' + path.basename(rep.file_name) + '"' });
-  fs.createReadStream(f).pipe(res);
-});
-r.get('/reports/:id/preview', requirePerm('reports:read'), async function (req) {
-  const rep = await db.one('SELECT * FROM reports WHERE id=?', [req.params.id]);
-  if (!rep) throw notFound();
-  const f = path.join(config.reportDir, path.basename(rep.file_name));
-  if (!fs.existsSync(f)) throw notFound('Report file missing');
-  if (rep.format === 'PDF') {
-    const pj = f.replace(/\.pdf$/, '.preview.json');
-    return { report: rep, sheets: fs.existsSync(pj) ? JSON.parse(fs.readFileSync(pj, 'utf8')) : {} };
-  }
-  const wb = XLSX.readFile(f);
-  const out = {}; wb.SheetNames.forEach(function (n) { out[n] = XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1 }).slice(0, 101); });
-  return { report: rep, sheets: out };
-});
-r.del('/reports/:id', requirePerm('reports:write'), async function (req) {
-  const rep = await db.one('SELECT * FROM reports WHERE id=?', [req.params.id]);
-  if (!rep) throw notFound();
-  const f = path.join(config.reportDir, path.basename(rep.file_name));
-  if (fs.existsSync(f)) fs.unlinkSync(f);
-  const pj = f.replace(/\.pdf$/, '.preview.json');
-  if (pj !== f && fs.existsSync(pj)) fs.unlinkSync(pj);
-  await db.query('DELETE FROM reports WHERE id=?', [rep.id]);
-  await audit(req, 'delete', 'reports', rep.id);
-  return { ok: true };
-});
-
 // ---------------- Settings & system ----------------
-const SETTING_KEYS = /^(system\.name|system\.timezone|system\.date_format|backup\.auto|backup\.time|backup\.encrypt|retention\.days|notify\.alarm|notify\.email|notify\.system_log|auth\.face_login|cost\.[a-z_]+|budget\.[a-z_]+|carbon\.[a-z_]+|erp\.[a-z_]+|cps\.climate_tolerance_(?:temp|hum)|cps\.climate_(?:good|watch)_pct|cps\.valid_ranges|ai\.(?:allow_unsigned_models|diagnosis_min_validation|diagnosis_min_accuracy|diagnosis_uncertain_p|auto_retrain|min_new_batches|min_new_scouting|promote_margin|drift_factor|action_risk_pct|disease_hum_delta)|irrigation\.(?:moisture_min|moisture_max|skip_empty|stage_scaling)|control\.(?:min_dwell_s|lux_to_ppfd|lights_start|photoperiod_h|co2_min_lux|co2_vent_inhibit)|energy\.(?:tariff|co2_price_kg|co2_kg_h|produce_value_kg|auto_apply|max_dli_cut_pct|optimise_hour)|vision\.alert_pct|sim\.outdoor)$/;
+const SETTING_KEYS = /^(system\.name|system\.timezone|system\.date_format|backup\.auto|backup\.time|backup\.encrypt|retention\.days|notify\.alarm|notify\.email|notify\.system_log|auth\.face_login|cost\.[a-z_]+|budget\.[a-z_]+|carbon\.[a-z_]+|erp\.[a-z_]+|cps\.climate_tolerance_(?:temp|hum)|cps\.climate_(?:good|watch)_pct|cps\.valid_ranges|ai\.(?:allow_unsigned_models|count_max_mape|measure_max_mape|diagnosis_min_validation|diagnosis_min_accuracy|diagnosis_uncertain_p|auto_retrain|min_new_batches|min_new_scouting|promote_margin|drift_factor|action_risk_pct|disease_hum_delta|risk_auto_adjust)|fert\.(?:section_area_m2|raw_water_ec|raw_water_alk|fert_acidity|alarm_delay_s|settle_s|mpc|ec_cutoff_margin|ph_low_margin|ph_low_delay_s|max_stock_l_run|max_acid_l_run|max_dose_factor|max_dosing_min|max_resumes)|irrigation\.(?:moisture_min|moisture_max|skip_empty|stage_scaling|deviation_pct)|control\.(?:clock|heartbeat_s|min_dwell_s|lux_to_ppfd|lights_start|photoperiod_h|co2_min_lux|co2_vent_inhibit)|energy\.(?:tariff|co2_price_kg|co2_kg_h|produce_value_kg|auto_apply|max_dli_cut_pct|optimise_hour|export_price|peak_limit_kw|demand_charge_per_kw|battery_grid_charge|hdd_base_c)|substrate\.(?:drain_min_pct|drain_max_pct|drain_ec_rise|drain_ph_drift)|vision\.alert_pct|inventory\.costing|sim\.outdoor)$/;
 /** On/off settings (stored as 'true' / 'false'). */
-const BOOL_KEYS = ['backup.encrypt', 'ai.allow_unsigned_models', 'energy.auto_apply', 'ai.auto_retrain', 'auth.face_login', 'erp.auto_plan_production', 'erp.auto_purchase_drafts', 'irrigation.skip_empty', 'irrigation.stage_scaling'];
+const BOOL_KEYS = ['backup.encrypt', 'ai.allow_unsigned_models', 'energy.auto_apply', 'energy.battery_grid_charge', 'ai.auto_retrain', 'auth.face_login', 'erp.auto_plan_production', 'erp.auto_purchase_drafts', 'irrigation.skip_empty', 'irrigation.stage_scaling', 'ai.risk_auto_adjust', 'fert.mpc'];
 
 r.get('/settings', requirePerm('settings:read'), async function () {
   const rows = await db.query('SELECT skey, svalue FROM settings ORDER BY skey');
   const o = {}; rows.forEach(function (x) { o[x.skey] = x.svalue; }); return o;
 });
-r.put('/settings', requirePerm('settings:write'), async function (req) {
-  const b = req.body || {};
+/**
+ * Validate and save settings. Every save is a numbered change set with the old and new value of each
+ * key (settings_changes, settings_history), so it can be undone later. Values that did not change are not recorded.
+ */
+async function applySettings(req, b, meta) {
+  meta = meta || {};
+  // a rollback may remove a key the undone change had added, so its built-in default applies again
+  const removals = meta.action === 'rollback' ? Object.keys(b).filter(function (k) { return b[k] === null; }) : [];
+  removals.forEach(function (k) { delete b[k]; });
   const keys = Object.keys(b);
-  keys.forEach(function (k) { if (!SETTING_KEYS.test(k)) throw bad('Setting not allowed: ' + k); if (String(b[k]).length > 4000) throw bad('Value too long: ' + k); });
+  if (!keys.length && !removals.length) throw bad('No settings to save');
+  keys.forEach(function (k) { if (!SETTING_KEYS.test(k) && !(meta.action === 'rollback' && /^plan\.[a-z_]+$/.test(k))) throw bad('Setting not allowed: ' + k); if (String(b[k]).length > 4000) throw bad('Value too long: ' + k); });
   if (b['sim.outdoor'] !== undefined) { try { b['sim.outdoor'] = JSON.stringify(require('../cps/simModel').normalizeOutdoor(b['sim.outdoor'], true)); } catch (e) { throw bad(e.message); } }
   if (b['retention.days'] !== undefined && !(Number(b['retention.days']) >= 30)) throw bad('retention.days must be >= 30');
   if (b['cps.valid_ranges'] !== undefined) { try { b['cps.valid_ranges'] = JSON.stringify(require('../catalogs').parseRanges(String(b['cps.valid_ranges']), 'cps.valid_ranges')); } catch (e) { throw bad(e.message); } }
@@ -210,22 +48,89 @@ r.put('/settings', requirePerm('settings:write'), async function (req) {
   }
   keys.forEach(function (k) { if (BOOL_KEYS.indexOf(k) < 0 && k !== 'cps.valid_ranges' && (/^(erp|cps|irrigation)\./.test(k) || /^ai\./.test(k)) &&(String(b[k]).trim() === '' || !(Number(b[k]) >= 0))) throw bad(k + ' must be a number >= 0'); });
   if (b['energy.tariff'] !== undefined) { try { require('../cps/scenario').hourlyPrices(String(b['energy.tariff'])); b['energy.tariff'] = JSON.stringify(JSON.parse(String(b['energy.tariff']))); } catch (e) { throw bad(e.message); } }
-  const RANGES = { 'control.lux_to_ppfd': [0.005, 0.05], 'control.lights_start': [0, 23], 'control.photoperiod_h': [1, 24], 'control.co2_min_lux': [0, 100000], 'control.co2_vent_inhibit': [0, 1], 'energy.co2_price_kg': [0, 1000], 'energy.co2_kg_h': [0, 100], 'energy.produce_value_kg': [0, 100000], 'energy.max_dli_cut_pct': [0, 50], 'energy.optimise_hour': [0, 23], 'vision.alert_pct': [0, 100] };
+  const RANGES = { 'energy.export_price': [0, 100], 'energy.peak_limit_kw': [0, 100000], 'energy.demand_charge_per_kw': [0, 10000], 'energy.hdd_base_c': [0, 30], 'substrate.drain_min_pct': [0, 100], 'substrate.drain_max_pct': [0, 100], 'substrate.drain_ec_rise': [0, 10], 'substrate.drain_ph_drift': [0, 5], 'irrigation.deviation_pct': [1, 200], 'control.lux_to_ppfd': [0.005, 0.05], 'control.lights_start': [0, 23], 'control.photoperiod_h': [1, 24], 'control.co2_min_lux': [0, 100000], 'control.co2_vent_inhibit': [0, 1], 'energy.co2_price_kg': [0, 1000], 'energy.co2_kg_h': [0, 100], 'energy.produce_value_kg': [0, 100000], 'energy.max_dli_cut_pct': [0, 50], 'energy.optimise_hour': [0, 23], 'vision.alert_pct': [0, 100] };
+  const FR = require('../cps/fertigation').SETTING_RANGES; Object.keys(FR).forEach(function (k) { RANGES['fert.' + k] = FR[k]; });
   Object.keys(RANGES).forEach(function (k) { if (b[k] === undefined) return; const v = Number(b[k]); if (String(b[k]).trim() === '' || !(v >= RANGES[k][0] && v <= RANGES[k][1])) throw bad(k + ' must be a number from ' + RANGES[k][0] + ' to ' + RANGES[k][1]); });
+  if (b['control.heartbeat_s'] !== undefined && !(String(b['control.heartbeat_s']).trim() !== '' && Number(b['control.heartbeat_s']) >= 0 && Number(b['control.heartbeat_s']) <= 300)) throw bad('control.heartbeat_s must be a number of seconds from 0 to 300');
   if (b['control.min_dwell_s'] !== undefined && !(String(b['control.min_dwell_s']).trim() !== '' && Number(b['control.min_dwell_s']) >= 0 && Number(b['control.min_dwell_s']) <= 3600)) throw bad('control.min_dwell_s must be a number of seconds from 0 to 3600');
   if (b['cps.climate_good_pct'] !== undefined || b['cps.climate_watch_pct'] !== undefined) {
     const cut = await require('../lib/chain').climateThresholds(db.query);
     const good = b['cps.climate_good_pct'] !== undefined ? Number(b['cps.climate_good_pct']) : cut.good, watch = b['cps.climate_watch_pct'] !== undefined ? Number(b['cps.climate_watch_pct']) : cut.watch;
     if (good > 100 || watch >= good) throw bad('Climate compliance cut-offs need 0 <= watch < good <= 100 %');
   }
+  if (b['inventory.costing'] !== undefined && ['average', 'last'].indexOf(String(b['inventory.costing'])) < 0) throw bad('inventory.costing must be average or last');
+  if (b['control.clock'] !== undefined && ['server', 'site'].indexOf(String(b['control.clock'])) < 0) throw bad('control.clock must be server or site');
+  if (b['system.timezone'] !== undefined && !require('../lib/siteClock').valid(String(b['system.timezone']))) throw bad('system.timezone must be an IANA time zone such as Asia/Shanghai');
   if (b['ai.auto_retrain'] !== undefined && ['true', 'false'].indexOf(String(b['ai.auto_retrain'])) < 0) throw bad('ai.auto_retrain must be true or false');
   if (b['auth.face_login'] !== undefined && ['true', 'false'].indexOf(String(b['auth.face_login'])) < 0) throw bad('auth.face_login must be true or false');
-  for (const k of keys) await db.query('INSERT INTO settings (skey, svalue, updated_at) VALUES (?,?,NOW()) ON DUPLICATE KEY UPDATE svalue=VALUES(svalue), updated_at=NOW()', [k, String(b[k])]);
-  if (b['sim.outdoor'] !== undefined || keys.some(function (k) { return k.indexOf('control.') === 0; })) await engine.loadSettings();
+  const toSave = Object.assign({}, b); removals.forEach(function (k) { toSave[k] = null; });
+  const saved = await require('../lib/settingsHistory').save(req, toSave, meta);
+  const changeId = saved.change_id, changed = saved.changed;
+  if (b['sim.outdoor'] !== undefined || keys.concat(removals).some(function (k) { return k.indexOf('control.') === 0; })) await engine.loadSettings();
   if (b['cps.valid_ranges'] !== undefined) engine.invalidateRanges();
-  if (keys.some(function (k) { return k.indexOf('irrigation.') === 0 || k.indexOf('control.') === 0 || k === 'ai.disease_hum_delta'; })) engine.requestTargets();
-  await audit(req, 'update', 'settings', null, b);
-  return { ok: true };
+  if (keys.concat(removals).some(function (k) { return k.indexOf('fert.') === 0; })) await require('../cps/fertigation').loadSettings();
+  if (keys.concat(removals).indexOf('control.heartbeat_s') >= 0) await require('../cps/heartbeat').loadSetting();
+  if (keys.concat(removals).some(function (k) { return k.indexOf('irrigation.') === 0 || k.indexOf('control.') === 0 || k === 'ai.disease_hum_delta' || k === 'ai.risk_auto_adjust'; })) engine.requestTargets();
+  await audit(req, meta.action === 'save' || !meta.action ? 'update' : meta.action, 'settings', changeId, b);
+  return { ok: true, change_id: changeId, changed: changed };
+}
+r.put('/settings', requirePerm('settings:write'), async function (req) {
+  const b = Object.assign({}, req.body || {});
+  const note = b._note; delete b._note;
+  return applySettings(req, b, { action: 'save', note: note });
+});
+
+// ---------------- Settings history and rollback ----------------
+r.get('/settings/changes', requirePerm('settings:read'), async function (req) {
+  const q = req.query || {};
+  const size = Math.min(200, Math.max(1, Number(q.pageSize) || 25)), page = Math.max(1, Number(q.page) || 1);
+  const where = [], args = [];
+  if (q.key) { where.push('EXISTS (SELECT 1 FROM settings_history h WHERE h.change_id=sc.id AND h.skey LIKE ?)'); args.push('%' + String(q.key).slice(0, 100) + '%'); }
+  const w = where.length ? ' WHERE ' + where.join(' AND ') : '';
+  const total = (await db.one('SELECT COUNT(*) AS n FROM settings_changes sc' + w, args)).n;
+  const rows = await db.query('SELECT sc.* FROM settings_changes sc' + w + ' ORDER BY sc.id DESC LIMIT ? OFFSET ?', args.concat([size, (page - 1) * size]));
+  if (rows.length) {
+    const items = await db.query('SELECT change_id, skey, old_value, new_value FROM settings_history WHERE change_id IN (?) ORDER BY skey', [rows.map(function (x) { return x.id; })]);
+    const cur = {}; (await db.query('SELECT skey, svalue FROM settings WHERE skey IN (?)', [items.length ? items.map(function (x) { return x.skey; }) : ['-']])).forEach(function (x) { cur[x.skey] = x.svalue; });
+    rows.forEach(function (x) { x.items = items.filter(function (i) { return i.change_id === x.id; }).map(function (i) { return { key: i.skey, old_value: i.old_value, new_value: i.new_value, current: cur[i.skey] === undefined ? null : cur[i.skey], is_current: cur[i.skey] === i.new_value }; }); });
+  }
+  return { rows: rows, total: Number(total), page: page, pageSize: size };
+});
+/** Values the settings would get: mode 'change' undoes one change (each key back to its old value);
+ *  mode 'before' restores every key changed since then to how it was just before that change. */
+async function rollbackPlan(id, mode) {
+  const ch = await db.one('SELECT * FROM settings_changes WHERE id=?', [id]);
+  if (!ch) throw notFound('Settings change not found');
+  const rows = mode === 'before'
+    ? await db.query('SELECT h.skey, h.old_value, h.change_id FROM settings_history h WHERE h.change_id >= ? ORDER BY h.change_id ASC, h.id ASC', [id])
+    : await db.query('SELECT h.skey, h.old_value, h.change_id FROM settings_history h WHERE h.change_id = ?', [id]);
+  const target = {}; rows.forEach(function (x) { if (target[x.skey] === undefined) target[x.skey] = x.old_value; });
+  const cur = {}; const ks = Object.keys(target);
+  if (ks.length) (await db.query('SELECT skey, svalue FROM settings WHERE skey IN (?)', [ks])).forEach(function (x) { cur[x.skey] = x.svalue; });
+  const set = {}, skipped = [];
+  ks.forEach(function (k) {
+    if (!SETTING_KEYS.test(k) && !/^plan.[a-z_]+$/.test(k)) { skipped.push({ key: k, reason: 'not_editable' }); return; }
+    if (target[k] === null ? cur[k] !== undefined : cur[k] !== target[k]) set[k] = target[k]; // null: the key did not exist before, remove it (default applies)
+  });
+  return { change: ch, set: set, skipped: skipped, current: cur };
+}
+r.get('/settings/changes/:id/rollback', requirePerm('settings:read'), async function (req) {
+  const mode = req.query.mode === 'before' ? 'before' : 'change';
+  const p = await rollbackPlan(Number(req.params.id), mode);
+  return { change_id: p.change.id, mode: mode, set: Object.keys(p.set).map(function (k) { return { key: k, from: p.current[k] === undefined ? null : p.current[k], to: p.set[k] }; }), skipped: p.skipped };
+});
+r.post('/settings/changes/:id/rollback', requirePerm('settings:write'), async function (req) {
+  const b = req.body || {};
+  const mode = b.mode === 'before' ? 'before' : 'change';
+  const p = await rollbackPlan(Number(req.params.id), mode);
+  if (!Object.keys(p.set).length) return { ok: true, change_id: null, changed: [], skipped: p.skipped, message: 'Settings already have these values' };
+  const meta = { action: 'rollback', reverts_id: p.change.id, note: (mode === 'before' ? 'Restore settings to before change #' : 'Undo change #') + p.change.id + (b.note ? ': ' + String(b.note) : '') };
+  // planning keys (plan.*) were validated when first saved by PUT /planning/settings; they go back as they were
+  const plan = {}, rest = {};
+  Object.keys(p.set).forEach(function (k) { if (/^plan./.test(k)) plan[k] = p.set[k]; else rest[k] = p.set[k]; });
+  const res = Object.keys(rest).length ? await applySettings(req, Object.assign(rest, plan), meta) : await require('../lib/settingsHistory').save(req, plan, meta);
+  if (!Object.keys(rest).length) await audit(req, 'rollback', 'settings', res.change_id, plan);
+  res.ok = true; res.skipped = p.skipped; return res;
 });
 
 // Slow facts for /system/info are cached: spawning Python costs ~100 ms and an exact
@@ -243,6 +148,8 @@ async function readingsCount() {
   }
   return infoCache.readings;
 }
+/** Database schema: this program's version and schema id, and the migration history (migrate.js). */
+r.get('/system/schema', requirePerm('settings:read'), async function () { return require('../migrate').history(db.query); });
 r.get('/system/info', requirePerm('settings:read'), async function () {
   let dbv = null, dbOk = true;
   try { dbv = (await db.one('SELECT VERSION() AS v')).v; } catch (e) { dbOk = false; }
@@ -426,8 +333,9 @@ r.post('/system/clean-data', requirePerm('system:backup'), async function (req) 
   const a = await db.query('DELETE FROM sensor_readings WHERE recorded_at < DATE_SUB(NOW(), INTERVAL ? DAY)', [days]);
   const b = await db.query('DELETE FROM events WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY)', [days]);
   const c = await db.query("DELETE FROM device_commands WHERE created_at < DATE_SUB(NOW(), INTERVAL ? DAY)", [days]);
+  const cl = await require('../lib/commLog').purge(true);
   await audit(req, 'clean_data', 'system', null, { days: days });
-  return { retention_days: days, readings_deleted: a.affectedRows, events_deleted: b.affectedRows, commands_deleted: c.affectedRows };
+  return { retention_days: days, readings_deleted: a.affectedRows, events_deleted: b.affectedRows, commands_deleted: c.affectedRows, comm_events_deleted: cl.events_deleted, comm_hours_deleted: cl.hours_deleted };
 });
 
 module.exports = { router: r, runBackup: runBackup, listBackupFiles: listBackupFiles };
