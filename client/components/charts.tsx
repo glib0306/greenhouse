@@ -71,10 +71,10 @@ export function Donut(p: { data: { label: string; value: number; color: string; 
 }
 
 // ---------------- Line / area (single y-axis) ----------------
-export type LineSeries = { name: string; color: string; values: (number | null)[]; area?: boolean; dash?: boolean; band?: { low: (number | null)[]; high: (number | null)[] } };
+export type LineSeries = { name: string; color: string; values: (number | null)[]; area?: boolean; dash?: boolean; markers?: boolean; band?: { low: (number | null)[]; high: (number | null)[] } };
 export function LineChart(p: { x: string[]; series: LineSeries[]; height?: number; unit?: string; yMin?: number; yMax?: number; xFormat?: (s: string) => string; digits?: number; markers?: boolean }) {
   const [ref, w] = useWidth(); const h = useFullHeight(p.height || 220); const [hi, setHi] = useState<number | null>(null);
-  const pad = { l: 44, r: 12, t: 10, b: 26 };
+  const pad = { l: 44, r: 12, t: p.unit ? 20 : 10, b: 26 };
   const vals: number[] = []; p.series.forEach((s) => { s.values.forEach((v) => { if (v !== null && isFinite(v)) vals.push(v); }); if (s.band) { s.band.low.concat(s.band.high).forEach((v) => { if (v !== null) vals.push(v); }); } });
   if (!p.x.length || !vals.length) return <div ref={ref}><Empty /></div>;
   const ticks = niceTicks(p.yMin !== undefined ? Math.min(p.yMin, Math.min.apply(null, vals)) : Math.min.apply(null, vals), p.yMax !== undefined ? Math.max(p.yMax, Math.max.apply(null, vals)) : Math.max.apply(null, vals));
@@ -89,12 +89,12 @@ export function LineChart(p: { x: string[]; series: LineSeries[]; height?: numbe
     <div className="chart" ref={ref} style={{ height: h }} onMouseLeave={() => setHi(null)}>
       {w > 0 && <svg width={w} height={h} onMouseMove={(e) => { const r = (e.currentTarget as any).getBoundingClientRect(); const i = Math.round(((e.clientX - r.left - pad.l) / iw) * (p.x.length - 1)); setHi(Math.max(0, Math.min(p.x.length - 1, i))); }}>
         {ticks.map((t) => <g key={t}><line x1={pad.l} x2={w - pad.r} y1={Y(t)} y2={Y(t)} stroke="var(--grid)" /><text x={pad.l - 6} y={Y(t) + 4} textAnchor="end" fontSize={11} fill="var(--axis)">{num(t, Math.abs(y1 - y0) < 10 ? 1 : 0)}</text></g>)}
-        {p.unit && <text x={4} y={pad.t + 2} fontSize={10.5} fill="var(--axis)">{p.unit}</text>}
+        {p.unit && <text x={4} y={10} fontSize={10.5} fill="var(--axis)">{p.unit}</text>}
         {p.x.map((x, i) => i % step === 0 && <text key={i} x={X(i)} y={h - 6} textAnchor="middle" fontSize={11} fill="var(--axis)">{fmt(x)}</text>)}
         {p.series.map((s) => s.band && <path key={s.name + 'b'} d={(() => { let d = ''; s.band!.high.forEach((v, i) => { if (v !== null) d += (d ? 'L' : 'M') + X(i) + ',' + Y(v); }); for (let i = s.band!.low.length - 1; i >= 0; i--) { const v = s.band!.low[i]; if (v !== null) d += 'L' + X(i) + ',' + Y(v); } return d + 'Z'; })()} fill={s.color} opacity={0.14} />)}
         {p.series.map((s) => s.area && <path key={s.name + 'a'} d={path(s.values) + `L${X(s.values.length - 1)},${Y(y0)}L${X(s.values.findIndex((v) => v !== null))},${Y(y0)}Z`} fill={s.color} opacity={0.14} />)}
         {p.series.map((s) => <path key={s.name} d={path(s.values)} fill="none" stroke={s.color} strokeWidth={2} strokeDasharray={s.dash ? '5 4' : undefined} strokeLinejoin="round" />)}
-        {p.markers !== false && p.x.length <= 40 && p.series.map((s) => s.values.map((v, i) => v !== null && <circle key={s.name + i} cx={X(i)} cy={Y(v)} r={4} fill={s.color} stroke="var(--panel)" strokeWidth={2} />))}
+        {p.markers !== false && p.x.length <= 40 && p.series.map((s) => s.markers !== false && s.values.map((v, i) => v !== null && <circle key={s.name + i} cx={X(i)} cy={Y(v)} r={4} fill={s.color} stroke="var(--panel)" strokeWidth={2} />))}
         {hi !== null && <g><line x1={X(hi)} x2={X(hi)} y1={pad.t} y2={pad.t + ih} stroke="var(--text-3)" strokeDasharray="3 3" />{p.series.map((s) => s.values[hi] !== null && s.values[hi] !== undefined && <circle key={s.name} cx={X(hi)} cy={Y(s.values[hi] as number)} r={5} fill={s.color} stroke="var(--panel)" strokeWidth={2} />)}</g>}
       </svg>}
       {hi !== null && w > 0 && <Tip x={X(hi)} y={pad.t} w={w}><div className="t">{fmt(p.x[hi])}</div>{p.series.map((s) => <div className="r" key={s.name}><i style={{ background: s.color }} />{s.name}: <b>{s.values[hi] === null || s.values[hi] === undefined ? '—' : num(s.values[hi], p.digits === undefined ? 1 : p.digits)}</b>{s.band && s.band.low[hi] !== null && <span className="muted"> ({num(s.band.low[hi], p.digits || 1)}–{num(s.band.high[hi], p.digits || 1)})</span>}</div>)}</Tip>}
@@ -105,7 +105,7 @@ export function LineChart(p: { x: string[]; series: LineSeries[]; height?: numbe
 // ---------------- Bars (grouped or stacked, single y-axis) ----------------
 export function BarChart(p: { x: string[]; series: { name: string; color: string; values: (number | null)[] }[]; height?: number; stacked?: boolean; unit?: string; xFormat?: (s: string) => string; digits?: number }) {
   const [ref, w] = useWidth(); const h = useFullHeight(p.height || 220); const [hi, setHi] = useState<number | null>(null);
-  const pad = { l: 44, r: 10, t: 10, b: 26 };
+  const pad = { l: 44, r: 10, t: p.unit ? 20 : 10, b: 26 };
   const totals = p.x.map((_, i) => p.stacked ? p.series.reduce((a, s) => a + (s.values[i] || 0), 0) : Math.max.apply(null, p.series.map((s) => s.values[i] || 0)));
   if (!p.x.length || !p.series.length) return <div ref={ref}><Empty /></div>;
   const top = Math.max.apply(null, totals);
@@ -124,7 +124,7 @@ export function BarChart(p: { x: string[]; series: { name: string; color: string
     <div className="chart" ref={ref} style={{ height: h }} onMouseLeave={() => setHi(null)}>
       {w > 0 && <svg width={w} height={h}>
         {ticks.map((t) => <g key={t}><line x1={pad.l} x2={w - pad.r} y1={Y(t)} y2={Y(t)} stroke="var(--grid)" /><text x={pad.l - 6} y={Y(t) + 4} textAnchor="end" fontSize={11} fill="var(--axis)">{num(t, tDigits)}</text></g>)}
-        {p.unit && <text x={4} y={pad.t + 2} fontSize={10.5} fill="var(--axis)">{p.unit}</text>}
+        {p.unit && <text x={4} y={10} fontSize={10.5} fill="var(--axis)">{p.unit}</text>}
         {p.x.map((x, i) => {
           const cx = pad.l + slot * i + slot / 2; let acc = 0;
           const bars = p.series.map((s, k) => {

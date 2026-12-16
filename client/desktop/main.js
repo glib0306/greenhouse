@@ -31,7 +31,7 @@ const LOGS = path.join(USER, 'logs');
 const API_LOG = path.join(LOGS, 'api.log');
 const ICON = path.join(__dirname, 'assets', 'icon.png');
 
-let startupWin = null, mainWin = null, api = null, quitting = false, apiPort = DEFAULT_PORT;
+let startupWin = null, mainWin = null, api = null, quitting = false, apiPort = DEFAULT_PORT, restarts = [];
 let lastExitTail = null; // log tail of a server process that exited during startup
 
 // ---------------------------------------------------------------- configuration
@@ -159,8 +159,16 @@ function startApi(cfg) {
     lastExitTail = tail.slice(-6);
     api = null;
     if (quitting) return;
+    // Automatic recovery: restart the server after an unexpected stop, at most 5 times in 10 minutes (2, 4, 8 ... 30 s apart)
     if (mainWin) {
-      dialog.showMessageBox(mainWin, { type: 'error', title: PRODUCT, message: 'The Greenhouse IIMS server stopped unexpectedly (exit code ' + code + ').', detail: tail.slice(-8).join('\n') + '\n\nField controllers keep running independently. Restart the application to reconnect.', buttons: ['Open log', 'Close'] })
+      const now = Date.now(); restarts = restarts.filter(function (t) { return now - t < 10 * 60000; });
+      if (restarts.length < 5) {
+        const wait = Math.min(30000, 2000 * Math.pow(2, restarts.length)); restarts.push(now);
+        fs.appendFileSync(API_LOG, '==== restarting the API in ' + wait / 1000 + ' s (automatic recovery ' + restarts.length + '/5) ====\n');
+        setTimeout(function () { if (!quitting && !api) api = startApi(cfg); }, wait);
+        return;
+      }
+      dialog.showMessageBox(mainWin, { type: 'error', title: PRODUCT, message: 'The Greenhouse IIMS server stopped unexpectedly (exit code ' + code + ') and was restarted 5 times in 10 minutes without staying up.', detail: tail.slice(-8).join('\n') + '\n\nField controllers keep running independently. Restart the application to reconnect.', buttons: ['Open log', 'Close'] })
         .then(function (r) { if (r.response === 0) shell.openPath(API_LOG); });
     }
   });

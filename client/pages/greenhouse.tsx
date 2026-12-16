@@ -4,10 +4,11 @@ import { Warehouse, Ruler, Sprout, Gauge, AlertOctagon, Droplets, Settings2, Cpu
 import { useApp } from '../lib/app';
 import { api, useApi, useLive } from '../lib/api';
 import { num, dt, fmtUnit } from '../lib/format';
-import { Panel, Kpi, Async, Pill, Btn, Table, Select, Confirm, Src, DemoBanner, Empty } from '../components/ui';
+import { Panel, Kpi, Async, Pill, Btn, Table, Select, Confirm, Src, DemoBanner, Empty, Tabs } from '../components/ui';
 import { useGreenhouses, GhSelect, EnvVal, METRIC } from '../components/common';
 import Twin3D, { TwinDevice } from '../components/Twin3D';
 import { DeviceControl, subtypeLabel, stateText } from '../components/DeviceControl';
+import { LayoutTab, HistoryTab, StructureTab } from '../components/cultivation';
 
 const MODE: Record<string, [string, string]> = { auto: ['Automatic', '自动'], manual: ['Manual', '手动'], maintenance: ['Maintenance', '维护'], schedule: ['Schedule', '定时'] };
 
@@ -21,6 +22,7 @@ export default function Greenhouse() {
   const [env, setEnv] = useState<any>(null);
   useLive((type, d) => { if (type === 'tick' && d) setEnv(d.env); if (type === 'device') devices.reload(true); });
   const [sel, setSel] = useState<TwinDevice | null>(null);
+  const [tab, setTab] = useState('overview');
   const [confirm, setConfirm] = useState<any>(null); const [leak, setLeak] = useState(false);
   const allEnv = env || (live.data && live.data.env) || {}; const genv = gid ? allEnv[gid] || {} : {};
   const firstDev = devices.data ? (devices.data.rows.filter((x: any) => x.device_type === 'actuator')[0] || devices.data.rows[0] || null) : null;
@@ -33,7 +35,11 @@ export default function Greenhouse() {
     <>
       <div className="page-head"><h1 className="page-title">{L('Greenhouse', '温室')}{gh ? ' — ' + gh.code + ' · ' + (lang === 'zh' && gh.name_zh ? gh.name_zh : gh.name) : ''}</h1><div className="spacer" /><GhSelect list={ghs.list} value={gid} onChange={(v) => { ghs.setSel(v); setSel(null); }} /></div>
       <DemoBanner />
-      {!gh ? <Empty /> : <>
+      {gh && <Tabs value={tab} onChange={setTab} tabs={[{ key: 'overview', label: L('Overview & Control', '概览与控制') }, { key: 'layout', label: L('Layout & Beds', '布局与种植畦') }, { key: 'history', label: L('History', '运行历史') }, { key: 'structure', label: L('Structure', '结构') }]} />}
+      {gh && tab === 'layout' && <LayoutTab key={gh.id} gh={gh} />}
+      {gh && tab === 'history' && <HistoryTab key={gh.id} gh={gh} />}
+      {gh && tab === 'structure' && <StructureTab key={gh.id} gh={gh} onSaved={() => ghs.reload()} />}
+      {!gh ? <Empty /> : tab === 'overview' && <>
         <div className="kpis">
           <Kpi icon={<Ruler size={24} />} color="var(--s2)" label={L('Floor Area', '面积')} value={fmtUnit(gh.area_m2, 'm²', units, 0)} sub={<span className="dim">{num(gh.length_m)} × {num(gh.width_m)} × {num(gh.height_m)} m</span>} />
           <Kpi icon={<Gauge size={24} />} color="var(--good)" label={L('Status', '状态')} value={<Pill status={gh.status} />} />

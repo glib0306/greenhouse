@@ -145,7 +145,7 @@ pub.get('/health', async function () {
 
 priv.get('/auth/me', async function (req) {
   const u = req.user;
-  return { id: u.id, username: u.username, display_name: u.display_name, role: u.role, site_id: u.site_id, language: u.language, theme: u.theme, unit_system: u.unit_system, permissions: u.permissions };
+  return { id: u.id, username: u.username, display_name: u.display_name, role: u.role, site_id: u.site_id, language: u.language, theme: u.theme, unit_system: u.unit_system, permissions: u.permissions, base_currency: await require('../lib/fx').base(db.query.bind(db)) };
 });
 
 priv.put('/auth/me/preferences', async function (req) {
@@ -231,7 +231,7 @@ priv.post('/auth/logout', async function (req) {
 
 // ---------------- Users & roles (admin) ----------------
 priv.get('/users', auth.requirePerm('users:read'), async function () {
-  return { rows: await db.query('SELECT u.id, u.username, u.display_name, u.email, u.role_id, r.code AS role, r.name AS role_name, u.site_id, u.language, u.is_active, u.last_login_at, u.locked_until, u.created_at, (SELECT COUNT(*) FROM user_faces f WHERE f.user_id=u.id) > 0 AS face_enrolled, (SELECT COUNT(*) FROM user_recovery_codes rc WHERE rc.user_id=u.id AND rc.used_at IS NULL) AS recovery_left FROM users u JOIN roles r ON r.id=u.role_id ORDER BY u.id') };
+  return { rows: await db.query('SELECT u.id, u.username, u.display_name, u.email, u.role_id, r.code AS role, r.name AS role_name, u.site_id, u.access_scope, (SELECT s.code FROM sites s WHERE s.id=u.site_id) AS site_code, u.language, u.is_active, u.last_login_at, u.locked_until, u.created_at, (SELECT COUNT(*) FROM user_faces f WHERE f.user_id=u.id) > 0 AS face_enrolled, (SELECT COUNT(*) FROM user_recovery_codes rc WHERE rc.user_id=u.id AND rc.used_at IS NULL) AS recovery_left FROM users u JOIN roles r ON r.id=u.role_id ORDER BY u.id') };
 });
 priv.del('/users/:id/face', auth.requirePerm('users:write'), async function (req) {
   await db.query('DELETE FROM user_faces WHERE user_id=?', [req.params.id]);
@@ -243,9 +243,9 @@ priv.post('/users', auth.requirePerm('users:write'), async function (req) {
   const username = coerce('username', { type: 'string', required: true, max: 60 }, b.username);
   if (!/^[A-Za-z0-9_.-]{3,60}$/.test(username)) throw bad('Username may contain letters, digits, _ . - (3-60 chars)');
   auth.checkPasswordPolicy(b.password);
-  const r = await db.query('INSERT INTO users (username, password_hash, display_name, email, role_id, site_id, language) VALUES (?,?,?,?,?,?,?)', [
+  const r = await db.query('INSERT INTO users (username, password_hash, display_name, email, role_id, site_id, language, access_scope) VALUES (?,?,?,?,?,?,?,?)', [
     username, await auth.hashPassword(b.password), coerce('display_name', { type: 'string', required: true }, b.display_name), coerce('email', { type: 'string' }, b.email),
-    coerce('role_id', { type: 'int', required: true }, b.role_id), coerce('site_id', { type: 'int' }, b.site_id), coerce('language', { type: 'enum', values: ['en', 'zh'] }, b.language || 'en')]);
+    coerce('role_id', { type: 'int', required: true }, b.role_id), coerce('site_id', { type: 'int' }, b.site_id), coerce('language', { type: 'enum', values: ['en', 'zh'] }, b.language || 'en'), coerce('access_scope', { type: 'enum', values: ['site', 'farm', 'all'] }, b.access_scope || 'site')]);
   await auth.audit(req, 'create', 'users', r.insertId, { username: username, role_id: b.role_id });
   return { id: r.insertId };
 });
@@ -255,12 +255,14 @@ priv.put('/users/:id', auth.requirePerm('users:write'), async function (req) {
   if (b.email !== undefined) sets.email = coerce('email', { type: 'string' }, b.email);
   if (b.role_id !== undefined) sets.role_id = coerce('role_id', { type: 'int', required: true }, b.role_id);
   if (b.site_id !== undefined) sets.site_id = coerce('site_id', { type: 'int' }, b.site_id);
+  if (b.access_scope !== undefined) sets.access_scope = coerce('access_scope', { type: 'enum', required: true, values: ['site', 'farm', 'all'] }, b.access_scope);
   if (b.is_active !== undefined) { sets.is_active = coerce('is_active', { type: 'bool' }, b.is_active); if (Number(req.params.id) === req.user.id && !sets.is_active) throw bad('You cannot deactivate your own account'); }
   if (b.password) { auth.checkPasswordPolicy(b.password); sets.password_hash = await auth.hashPassword(b.password); sets.password_changed_at = null; }
   if (b.unlock) { sets.locked_until = null; sets.failed_logins = 0; }
   const keys = Object.keys(sets);
   if (!keys.length) throw bad('Nothing to update');
   const revoke = sets.password_hash || sets.role_id !== undefined || sets.is_active === 0;
+  require('../lib/scope').invalidate(req.params.id);
   const r = await db.query('UPDATE users SET ' + keys.map(function (k) { return k + '=?'; }).join(', ') + (revoke ? ', token_version=token_version+1' : '') + ' WHERE id=?', keys.map(function (k) { return sets[k]; }).concat([req.params.id]));
   if (!r.affectedRows) throw notFound();
   await auth.audit(req, 'update', 'users', req.params.id, Object.assign({}, sets, { password_hash: sets.password_hash ? '***' : undefined }));

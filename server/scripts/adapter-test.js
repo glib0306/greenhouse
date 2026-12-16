@@ -5,6 +5,7 @@
  *   Modbus RTU     RTU frames over TCP (as an RS485-to-Ethernet gateway would pass them), small CRC16 slave
  *   MQTT           minimal broker built on mqtt-packet (QoS 0/1, exact topics, no persistence)
  *   OPC UA         node-opcua server
+ *   Serial lines   serialport SerialPortMock (USB / RS232 text-line instruments)
  * Each test also checks the failure path (peer stopped -> read rejects). Nothing touches the database.
  *
  *   node server/scripts/adapter-test.js
@@ -224,6 +225,50 @@ async function testOpcUa() {
 }
 
 // ---------------------------------------------------------------- validation
+/** USB / RS232 text-line adapter against serialport's in-memory mock port (no hardware). */
+async function testSerial() {
+  console.log('Serial text lines (USB / RS232)');
+  const { SerialPortMock } = require('serialport');
+  const { SerialLineAdapter } = require('../src/cps/serialAdapter');
+  SerialPortMock.binding.reset();
+  SerialPortMock.binding.createPort('/dev/ttyMOCK0', { echo: false, record: true });
+  SerialPortMock.binding.createPort('/dev/ttyMOCK1', { echo: false, record: true });
+  const opened = [];
+  const open = function (p, map) { return new Promise(function (resolve, reject) { const sp = new SerialPortMock({ path: p, baudRate: Number(map.baud || 9600), autoOpen: false }); sp.open(function (e) { if (e) reject(e); else { opened.push(sp); resolve(sp); } }); }); };
+  const a = new SerialLineAdapter(open);
+  // polled instrument: answers READ with a key=value line
+  const polled = { id: 1, address: '/dev/ttyMOCK0', register_map: JSON.stringify({ poll: 'READ\r\n', timeout_ms: 500, format: 'kv', fields: [{ metric: 'temperature', key: 'T', unit: '°C' }, { metric: 'humidity', key: 'H', unit: '%' }, { metric: 'co2', key: 'C', unit: 'ppm', scale: 10 }], write: { on: 'RELAY ON\r\n', off: 'RELAY OFF\r\n', set: 'SET {value}\r\n' } }) };
+  const reading = a.read(polled);
+  await sleep(30);
+  const port0 = opened[0];
+  ok(port0 && port0.port.recording.toString() === 'READ\r\n', 'poll command sent');
+  port0.port.emitData(Buffer.from('T=21.5;H=63.2;C=48\r\n'));
+  const r = byMetric(await reading);
+  ok(near(r.temperature, 21.5) && near(r.humidity, 63.2) && near(r.co2, 480), 'kv line decoded with scale: ' + JSON.stringify(r));
+  await a.write(polled, 'on'); await a.write(polled, 'set', '42');
+  ok(port0.port.recording.toString().slice(-('RELAY ON\r\nSET 42\r\n').length) === 'RELAY ON\r\nSET 42\r\n', 'commands written as text');
+  await rejects(a.write(polled, 'set', 'abc'), /number/, 'non-numeric set value refused');
+  const shared = byMetric(await a.read(Object.assign({}, polled, { id: 4 })));
+  ok(near(shared.temperature, 21.5), 'a second device on the same port within 0.5 s reuses the answer');
+  await sleep(600);
+  await rejects(a.read(polled), /No answer/, 'silent device times out');
+  // streaming device: sends JSON lines on its own, newest line is used
+  const stream = { id: 2, address: '/dev/ttyMOCK1', register_map: JSON.stringify({ format: 'json', max_age_ms: 2000, fields: [{ metric: 'soil_moisture', key: 'sm', unit: '%' }, { metric: 'root_temperature', key: 'rt', unit: '°C' }] }) };
+  await rejects(a.read(stream), /No line/, 'no line yet -> read rejects');
+  const port1 = opened[1];
+  port1.port.emitData(Buffer.from('{"sm": 31.0, "rt": 19.0}\n{"sm": 32.5'));
+  await sleep(20);
+  port1.port.emitData(Buffer.from(', "rt": 19.4}\n'));
+  await sleep(20);
+  const s = byMetric(await a.read(stream));
+  ok(near(s.soil_moisture, 32.5) && near(s.root_temperature, 19.4), 'JSON line split across chunks, newest used: ' + JSON.stringify(s));
+  const codec = require('../src/cps/serialAdapter');
+  const csv = byMetric(codec.parseLine({ format: 'csv', fields: [{ metric: 'temperature' }, { metric: 'humidity' }] }, '20.1, 55'));
+  ok(near(csv.temperature, 20.1) && near(csv.humidity, 55), 'CSV line by field order');
+  await a.close();
+  await rejects(a.read({ id: 3, address: '', register_map: '{"fields":[{"metric":"temperature"}]}' }), /port missing/, 'missing port refused');
+}
+
 function testValidation() {
   console.log('register_map validation');
   const { validateDevice } = require('../src/cps/adapters');
@@ -237,11 +282,15 @@ function testValidation() {
   bad('opcua', { endpoint: 'http://x' }, /opc\.tcp/, 'OPC UA endpoint scheme');
   bad('opcua', { endpoint: 'opc.tcp://x:4840', write: { node_id: 'ns=1;s=a', data_type: 'Text' } }, /data_type/, 'OPC UA data_type');
   bad('opcua', '[1]', /object/, 'non-object map');
+  good('serial', { poll: 'READ\r\n', format: 'kv', fields: [{ metric: 'temperature', key: 'T' }] }, 'valid serial map accepted');
+  bad('serial', { format: 'xml', fields: [{ metric: 'temperature' }] }, /kv, json or csv/, 'serial format');
+  bad('serial', { fields: [] }, /at least one/, 'serial fields required');
+  bad('serial', { baud: 1234, fields: [{ metric: 'temperature' }] }, /standard rate/, 'serial baud rate');
 }
 
 (async function main() {
   const only = process.argv[2];
-  const tests = { validation: testValidation, tcp: testModbusTcp, rtu: testModbusRtu, mqtt: testMqtt, opcua: testOpcUa };
+  const tests = { validation: testValidation, tcp: testModbusTcp, rtu: testModbusRtu, mqtt: testMqtt, opcua: testOpcUa, serial: testSerial };
   for (const k of Object.keys(tests)) {
     if (only && only !== k) continue;
     try { await tests[k](); } catch (e) { ok(false, k + ' crashed: ' + (e.stack || JSON.stringify(e))); }

@@ -4,7 +4,8 @@ import { useApp } from '../lib/app';
 import { api, useApi } from '../lib/api';
 import { num, d, dt, today, addDays } from '../lib/format';
 import { Panel, Kpi, Async, Pill, Btn, Table, SearchBox, Select, Pager, Tabs, Modal, Confirm, Bar } from '../components/ui';
-import { money, CUR, useAction, LinesEditor, DocLine, newLine, InvoiceList, RankBars } from '../components/erp';
+import { RequisitionsTab } from '../components/requisitions';
+import { money, CUR, Amt, useAction, LinesEditor, DocLine, newLine, InvoiceList, RankBars, useCurrencies, DocCurrency } from '../components/erp';
 
 const STATUSES = ['draft', 'ordered', 'partial', 'received', 'closed', 'cancelled'];
 
@@ -14,7 +15,12 @@ function PoEditor({ order, onClose, onSaved }: { order: any; onClose: () => void
   const sups = useApi<any>('/suppliers?pageSize=200&status=active');
   const mats = useApi<any>('/materials?pageSize=500&status=active');
   const settings = useApi<any>('/settings');
-  const [h, setH] = useState<any>({ supplier_id: order.supplier_id || '', order_date: d(order.order_date || today()), expected_date: order.expected_date ? d(order.expected_date) : addDays(today(), 7), tax_rate: order.tax_rate === undefined ? '' : order.tax_rate, notes: order.notes || '' });
+  const [h, setH] = useState<any>({ supplier_id: order.supplier_id || '', order_date: d(order.order_date || today()), expected_date: order.expected_date ? d(order.expected_date) : addDays(today(), 7), tax_rate: order.tax_rate === undefined ? '' : order.tax_rate, notes: order.notes || '', currency: order.currency && order.currency !== CUR ? order.currency : '' });
+  const curs = useCurrencies();
+  const party = sups.data && sups.data.rows.find((s: any) => String(s.id) === String(h.supplier_id));
+  const cur = h.currency || (party && party.currency) || CUR;
+  const rq = useApi<any>(cur !== CUR ? '/finance/rate?currency=' + cur + '&date=' + h.order_date : null, { deps: [cur, h.order_date] });
+  const rate = cur === CUR ? 1 : rq.data ? rq.data.rate : null;
   const [lines, setLines] = useState<DocLine[]>(order.prefill && order.prefill.length ? order.prefill.map((p: any) => newLine({ material_id: p.id, unit: p.unit, quantity: p.suggested_qty, unit_price: Number(p.unit_cost) })) : [newLine({ unit: '' })]);
   const [busy, setBusy] = useState(false); const [err, setErr] = useState('');
   useEffect(() => { if (h.tax_rate === '' && settings.data) setH((x: any) => Object.assign({}, x, { tax_rate: settings.data['erp.tax_rate'] || 0 })); }, [settings.data]);
@@ -36,11 +42,12 @@ function PoEditor({ order, onClose, onSaved }: { order: any; onClose: () => void
       <div className="field"><label>{L('Supplier', '供应商')}<span style={{ color: 'var(--critical)' }}> *</span></label><select className="input" value={h.supplier_id} onChange={set('supplier_id')}><option value="">{L('— select —', '— 请选择 —')}</option>{sups.data && sups.data.rows.map((s: any) => <option key={s.id} value={s.id}>{s.code} · {s.name}</option>)}</select></div>
       <div className="field"><label>{L('VAT rate (%)', '增值税率 (%)')}</label><input className="input" type="number" step="any" min="0" value={h.tax_rate} onChange={set('tax_rate')} /></div>
       <div className="field"><label>{L('Order date', '订单日期')}</label><input className="input" type="date" value={h.order_date} onChange={set('order_date')} /></div>
+      {curs.multi && <DocCurrency value={h.currency} onChange={(v) => setH(Object.assign({}, h, { currency: v }))} partyCurrency={party && party.currency} options={curs.options} effective={cur} rate={rate} message={rq.data && rq.data.message} />}
       <div className="field"><label>{L('Expected delivery', '预计到货')}</label><input className="input" type="date" value={h.expected_date} onChange={set('expected_date')} /></div>
       <div className="field full"><label>{L('Notes', '备注')}</label><input className="input" value={h.notes} onChange={set('notes')} /></div>
     </div>
     <h4 style={{ margin: '16px 0 8px' }}>{L('Lines', '明细')}</h4>
-    <LinesEditor kind="po" lines={lines} setLines={setLines} taxRate={Number(h.tax_rate) || 0} options={{ materials: mats.data ? mats.data.rows : [] }} />
+    <LinesEditor kind="po" currency={cur} lines={lines} setLines={setLines} taxRate={Number(h.tax_rate) || 0} options={{ materials: mats.data ? mats.data.rows : [] }} />
     {err && <p className="err-text" role="alert">{err}</p>}
   </Modal>;
 }
@@ -49,26 +56,30 @@ function PoEditor({ order, onClose, onSaved }: { order: any; onClose: () => void
 function ReceiveForm({ po, onClose, onSaved }: { po: any; onClose: () => void; onSaved: () => void }) {
   const { L, lang, toast } = useApp();
   const q = useApi<any>('/purchase-orders/' + po.id + '/lines');
-  const [v, setV] = useState<Record<number, { quantity: any; lot_no: string }>>({});
+  const locs = useApi<any>('/stock-locations?pageSize=200&status=active');
+  const [v, setV] = useState<Record<number, { quantity: any; lot_no: string; expiry_date: string; location_id: string }>>({});
   const [busy, setBusy] = useState(false); const [err, setErr] = useState('');
-  useEffect(() => { if (q.data) { const o: any = {}; q.data.rows.forEach((l: any) => { o[l.id] = { quantity: Number(l.open_qty) || '', lot_no: '' }; }); setV(o); } }, [q.data]);
+  useEffect(() => { if (q.data) { const o: any = {}; q.data.rows.forEach((l: any) => { o[l.id] = { quantity: Number(l.open_qty) || '', lot_no: '', expiry_date: '', location_id: '' }; }); setV(o); } }, [q.data]);
+  const setF = (id: number, k: string, x: any) => setV(Object.assign({}, v, { [id]: Object.assign({}, v[id], { [k]: x }) }));
   const save = async () => {
     setBusy(true); setErr('');
     try {
-      const lines = Object.keys(v).map((k) => ({ line_id: Number(k), quantity: Number(v[Number(k)].quantity) || 0, lot_no: v[Number(k)].lot_no || null })).filter((l) => l.quantity > 0);
+      const lines = Object.keys(v).map((k) => { const x = v[Number(k)]; return { line_id: Number(k), quantity: Number(x.quantity) || 0, lot_no: x.lot_no || null, expiry_date: x.expiry_date || null, location_id: x.location_id ? Number(x.location_id) : null }; }).filter((l) => l.quantity > 0);
       const r = await api<any>('/purchase-orders/' + po.id + '/receive', { method: 'POST', body: { lines } });
       toast(L(r.lines_posted + ' line(s) received into stock', '已入库 ' + r.lines_posted + ' 行'), 'success'); onSaved(); onClose();
     } catch (e) { setErr((e as Error).message); } finally { setBusy(false); }
   };
   return <Modal wide title={L('Receive Goods — ', '收货 — ') + po.po_no} onClose={onClose} footer={<><Btn onClick={onClose}>{L('Cancel', '取消')}</Btn><Btn kind="primary" busy={busy} icon={<PackageCheck size={15} />} onClick={save}>{L('Post receipt', '过账入库')}</Btn></>}>
-    <p className="dim" style={{ marginTop: 0, fontSize: 13 }}>{L('Each received line is booked as a stock receipt at the order price, with the supplier and lot for traceability. Up to 10% over-delivery is accepted.', '每行收货将按订单单价记为入库，并记录供应商和批号以便追溯。允许最多 10% 的超量交货。')}</p>
+    <p className="dim" style={{ marginTop: 0, fontSize: 13 }}>{L('Each received line is booked as a stock receipt at the order price, with the supplier and lot for traceability, into the chosen location (or the home location of the material) with the expiry date of the lot. Up to 10% over-delivery is accepted.', '每行收货将按订单单价记为入库，并记录供应商和批号以便追溯，存入所选库位（或物料默认库位），并记录批号有效期。允许最多 10% 的超量交货。')}</p>
     <Async q={q}>{(l) => <Table rows={l.rows} columns={[
       { key: 'material', label: L('Material', '物料'), render: (r: any) => <b>{r.material_code} · {lang === 'zh' && r.material_name_zh ? r.material_name_zh : r.material_name}</b> },
       { key: 'quantity', label: L('Ordered', '订购'), num: true, render: (r: any) => num(r.quantity, 2) + ' ' + r.unit },
       { key: 'received_qty', label: L('Received', '已收'), num: true, render: (r: any) => num(r.received_qty, 2) },
       { key: 'open_qty', label: L('Open', '未收'), num: true, render: (r: any) => <b>{num(r.open_qty, 2)}</b> },
       { key: 'rcv', label: L('Receive now', '本次收货'), render: (r: any) => <input className="input" type="number" min="0" step="any" style={{ width: 110, textAlign: 'right' }} value={v[r.id] ? v[r.id].quantity : ''} onChange={(e) => setV(Object.assign({}, v, { [r.id]: Object.assign({}, v[r.id], { quantity: e.target.value }) }))} aria-label={L('Receive now', '本次收货')} /> },
-      { key: 'lot', label: L('Lot no.', '批号'), render: (r: any) => <input className="input" style={{ width: 140 }} value={v[r.id] ? v[r.id].lot_no : ''} onChange={(e) => setV(Object.assign({}, v, { [r.id]: Object.assign({}, v[r.id], { lot_no: e.target.value }) }))} aria-label={L('Lot no.', '批号')} /> }
+      { key: 'lot', label: L('Lot no.', '批号'), render: (r: any) => <input className="input" style={{ width: 120 }} value={v[r.id] ? v[r.id].lot_no : ''} onChange={(e) => setF(r.id, 'lot_no', e.target.value)} aria-label={L('Lot no.', '批号')} /> },
+      { key: 'exp', label: L('Expiry', '有效期'), render: (r: any) => <input className="input" type="date" style={{ width: 150 }} value={v[r.id] ? v[r.id].expiry_date : ''} onChange={(e) => setF(r.id, 'expiry_date', e.target.value)} aria-label={L('Expiry', '有效期')} /> },
+      { key: 'loc', label: L('Into', '入库位'), render: (r: any) => <Select value={v[r.id] ? v[r.id].location_id : ''} onChange={(x) => setF(r.id, 'location_id', x)} ariaLabel={L('Into', '入库位')} options={[{ value: '', label: L('Home location', '默认库位') }].concat((locs.data ? locs.data.rows : []).map((l: any) => ({ value: String(l.id), label: l.code })))} /> }
     ]} />}</Async>
     {err && <p className="err-text" role="alert">{err}</p>}
   </Modal>;
@@ -107,7 +118,7 @@ function PoDetail({ id, onClose, onChanged, onEdit }: { id: number; onClose: () 
       { key: 'unit_price', label: L('Unit price', '单价'), num: true, render: (r: any) => money(r.unit_price) },
       { key: 'amount', label: L('Amount', '金额'), num: true, render: (r: any) => <b>{money(r.amount)}</b> }
     ]} />}</Async>
-    <div className="row mt" style={{ justifyContent: 'flex-end', gap: 16 }}><span className="dim">{L('Subtotal', '小计')} <b>{money(o.subtotal)}</b></span><span className="dim">{L('Tax', '税额')} <b>{money(o.tax_amount)}</b></span><span>{L('Total', '合计')} <b style={{ fontSize: 17 }}>{money(o.total)} {CUR}</b></span></div>
+    <div className="row mt" style={{ justifyContent: 'flex-end', gap: 16 }}><span className="dim">{L('Subtotal', '小计')} <b>{money(o.subtotal)}</b></span><span className="dim">{L('Tax', '税额')} <b>{money(o.tax_amount)}</b></span><span>{L('Total', '合计')} <b style={{ fontSize: 17 }}>{money(o.total)} {o.currency || CUR}</b>{o.currency && o.currency !== CUR && <span className="dim" style={{ fontSize: 12 }}> · {L('rate', '汇率')} {Number(o.fx_rate)} ≈ {money(Number(o.total) * Number(o.fx_rate))} {CUR}</span>}</span></div>
     <Async q={grs}>{(g) => g.rows.length > 0 && <><h4 style={{ margin: '16px 0 8px' }}>{L('Goods receipts', '收货记录')}</h4><Table rows={g.rows} columns={[
       { key: 'gr_no', label: L('Receipt', '收货单'), render: (r: any) => <b>{r.gr_no}</b> }, { key: 'received_at', label: L('Time', '时间'), render: (r: any) => dt(r.received_at) },
       { key: 'material', label: L('Material', '物料'), render: (r: any) => r.material_code + ' · ' + (lang === 'zh' && r.material_name_zh ? r.material_name_zh : r.material_name) },
@@ -156,7 +167,7 @@ export default function Purchasing() {
         <Kpi icon={<AlertTriangle size={24} />} color="var(--critical)" label={L('Below Minimum Stock', '低于最低库存')} value={s.low_stock} />
         <Kpi icon={<Receipt size={24} />} color="var(--s5)" label={L('Received, Not Billed', '已收货未开账单')} value={s.to_bill} />
       </div>}</Async>
-      <Tabs value={tab} onChange={(k) => { setTab(k); setSearch(''); setPage(1); }} tabs={[{ key: 'orders', label: L('Purchase Orders', '采购订单') }, { key: 'reorder', label: L('Reorder Suggestions', '补货建议') }, { key: 'receipts', label: L('Goods Receipts', '收货记录') }].concat(can('finance:read') ? [{ key: 'ap', label: L('Payables', '应付账款') }] : [])} />
+      <Tabs value={tab} onChange={(k) => { setTab(k); setSearch(''); setPage(1); }} tabs={[{ key: 'orders', label: L('Purchase Orders', '采购订单') }, { key: 'reorder', label: L('Reorder Suggestions', '补货建议') }, { key: 'requisitions', label: L('Requisitions', '采购申请') }, { key: 'receipts', label: L('Goods Receipts', '收货记录') }].concat(can('finance:read') ? [{ key: 'ap', label: L('Payables', '应付账款') }] : [])} />
 
       {tab === 'orders' && <div className="grid" style={{ gridTemplateColumns: 'minmax(0,2.3fr) minmax(0,1fr)', alignItems: 'start' }}>
         <Panel title={L('Purchase Orders', '采购订单')} right={<><Select value={status} onChange={(v) => { setStatus(v); setPage(1); }} options={[{ value: 'all', label: L('All Statuses', '全部状态') }].concat(STATUSES.map((x) => ({ value: x, label: x })))} /><SearchBox value={search} onChange={(v) => { setSearch(v); setPage(1); }} placeholder={L('Search order or supplier…', '搜索订单或供应商…')} /></>}>
@@ -166,7 +177,7 @@ export default function Purchasing() {
               { key: 'order_date', label: L('Date', '日期'), render: (r: any) => d(r.order_date) },
               { key: 'expected_date', label: L('Expected', '预计到货'), render: (r: any) => <span className={r.status === 'ordered' && r.expected_date && d(r.expected_date) < today() ? 'down' : ''}>{d(r.expected_date)}</span> },
               { key: 'received_pct', label: L('Received', '收货'), render: (r: any) => <div className="row" style={{ gap: 6, minWidth: 90 }}><div style={{ flex: 1 }}><Bar value={Number(r.received_pct) || 0} /></div><span className="dim" style={{ fontSize: 12 }}>{num(r.received_pct)}%</span></div> },
-              { key: 'total', label: L('Total', '合计') + ' (' + CUR + ')', num: true, render: (r: any) => <b>{money(r.total)}</b> },
+              { key: 'total', label: L('Total', '合计') + ' (' + CUR + ')', num: true, render: (r: any) => <Amt v={r.total} c={r.currency} strong /> },
               { key: 'inv_no', label: L('Bill', '账单'), render: (r: any) => r.inv_no || '—' },
               { key: 'status', label: L('Status', '状态'), render: (r: any) => <Pill status={r.status} /> }
             ]} />
@@ -206,6 +217,7 @@ export default function Purchasing() {
         </>}</Async>
       </Panel>}
 
+      {tab === 'requisitions' && <RequisitionsTab />}
       {tab === 'ap' && <Panel title={L('Supplier Bills', '供应商账单')}><InvoiceList kind="ap" canWrite={can('finance:write')} onChanged={changed} refreshKey={tick} /></Panel>}
 
       {detail !== null && <PoDetail id={detail} onClose={() => setDetail(null)} onChanged={changed} onEdit={(o) => { setDetail(null); setEdit(o); }} />}

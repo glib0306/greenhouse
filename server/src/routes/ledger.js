@@ -6,6 +6,8 @@
  *   AR invoice   Dr 1100 receivable (total)        Cr 4000 sales (subtotal), Cr 2100 output VAT (tax)
  *   AP invoice   Dr 1200 inventory (subtotal), Dr 1300 input VAT (tax)   Cr 2000 payable (total)
  *   payment      AR: Dr 1000 bank / Cr 1100      AP: Dr 2000 / Cr 1000 bank
+ *                foreign currency: bank at the payment-day rate, 1100 / 2000 at the invoice rate, the difference to
+ *                4950 exchange gains and losses (lines are in the base currency; documents keep their own)
  *   expense      Dr 6xxx by category / Cr 1000 bank
  *   payroll run  approved: Dr 6000 wages (gross) / Cr 2200 wages payable (net), Cr 2210 deductions
  *                paid:     Dr 2200 / Cr 1000 bank (net)
@@ -57,20 +59,27 @@ async function pendingDocs(q, A, upTo) {
   const p = upTo ? [upTo] : [];
   const inv = await q("SELECT * FROM (SELECT i.*, i.issue_date AS d FROM invoices i WHERE i.status NOT IN ('cancelled','void','draft')) x WHERE NOT EXISTS (SELECT 1 FROM gl_journals j WHERE j.source_type='invoice' AND j.source_id=x.id)" + lim + ' ORDER BY d, id', p);
   inv.forEach(function (i) {
-    const tax = round2(i.tax_amount), tot = round2(i.total);
+    // Base currency at the invoice's rate (1 for base-currency invoices)
+    const r = Number(i.fx_rate || 1);
+    const tax = round2(i.tax_amount * r), tot = round2(i.total * r);
     if (i.kind === 'ar') out.push({ h: { entry_date: d10(i.issue_date), memo: 'AR invoice ' + i.inv_no, source_type: 'invoice', source_id: i.id }, lines: [{ account_id: A['1100'], debit: tot }, { account_id: A['4000'], credit: round2(tot - tax) }, { account_id: A['2100'], credit: tax }] });
     else out.push({ h: { entry_date: d10(i.issue_date), memo: 'AP invoice ' + i.inv_no, source_type: 'invoice', source_id: i.id }, lines: [{ account_id: A['1200'], debit: round2(tot - tax) }, { account_id: A['1300'], debit: tax }, { account_id: A['2000'], credit: tot }] });
   });
-  const pay = await q("SELECT * FROM (SELECT p.*, p.pay_date AS d, i.kind, i.inv_no FROM payments p JOIN invoices i ON i.id=p.invoice_id) x WHERE NOT EXISTS (SELECT 1 FROM gl_journals j WHERE j.source_type='payment' AND j.source_id=x.id)" + lim + ' ORDER BY d, id', p);
+  const pay = await q("SELECT * FROM (SELECT p.*, p.pay_date AS d, i.kind, i.inv_no, i.fx_rate AS inv_rate FROM payments p JOIN invoices i ON i.id=p.invoice_id) x WHERE NOT EXISTS (SELECT 1 FROM gl_journals j WHERE j.source_type='payment' AND j.source_id=x.id)" + lim + ' ORDER BY d, id', p);
   pay.forEach(function (x) {
-    const amt = round2(x.amount);
-    out.push({ h: { entry_date: d10(x.pay_date), memo: (x.kind === 'ar' ? 'Receipt ' : 'Payment ') + x.pay_no + ' for ' + x.inv_no, source_type: 'payment', source_id: x.id },
-      lines: x.kind === 'ar' ? [{ account_id: A['1000'], debit: amt }, { account_id: A['1100'], credit: amt }] : [{ account_id: A['2000'], debit: amt }, { account_id: A['1000'], credit: amt }] });
+    // Bank moves at the payment-day rate; the receivable / payable is cleared at the invoice rate; the difference is
+    // a realised exchange gain (credit 4950) or loss (debit 4950).
+    const bank = round2(x.amount * Number(x.fx_rate || 1)), book = round2(x.amount * Number(x.inv_rate || 1));
+    const diff = round2(x.kind === 'ar' ? bank - book : book - bank);
+    const fxLine = diff > 0 ? { account_id: A['4950'], credit: diff, memo: 'Exchange gain' } : diff < 0 ? { account_id: A['4950'], debit: -diff, memo: 'Exchange loss' } : null;
+    const lines = x.kind === 'ar' ? [{ account_id: A['1000'], debit: bank }, { account_id: A['1100'], credit: book }] : [{ account_id: A['2000'], debit: book }, { account_id: A['1000'], credit: bank }];
+    if (fxLine) lines.push(fxLine);
+    out.push({ h: { entry_date: d10(x.pay_date), memo: (x.kind === 'ar' ? 'Receipt ' : 'Payment ') + x.pay_no + ' for ' + x.inv_no, source_type: 'payment', source_id: x.id }, lines: lines });
   });
   const exp = await q("SELECT * FROM (SELECT e.*, e.exp_date AS d FROM expenses e) x WHERE NOT EXISTS (SELECT 1 FROM gl_journals j WHERE j.source_type='expense' AND j.source_id=x.id)" + lim + ' ORDER BY d, id', p);
   exp.forEach(function (e) {
     const code = srs.EXPENSE_ACCOUNT[String(e.category || '').toLowerCase()] || '6900';
-    const amt = round2(e.amount);
+    const amt = round2(e.amount * Number(e.fx_rate || 1));
     out.push({ h: { entry_date: d10(e.exp_date), memo: 'Expense ' + e.exp_no + ' - ' + e.description, source_type: 'expense', source_id: e.id }, lines: [{ account_id: A[code], debit: amt, greenhouse_id: e.greenhouse_id }, { account_id: A['1000'], credit: amt }] });
   });
   const pr = await q("SELECT * FROM (SELECT r.*, DATE(COALESCE(r.approved_at, r.period_end)) AS d FROM payroll_runs r WHERE r.status IN ('approved','paid')) x WHERE NOT EXISTS (SELECT 1 FROM gl_journals j WHERE j.source_type='payroll' AND j.source_id=x.id)" + lim + ' ORDER BY d, id', p);
@@ -224,4 +233,4 @@ r.get('/gl/accounts/:id/ledger', requirePerm('finance:read'), async function (re
   return { account: a, from: p.from, to: p.to, opening: opening, closing: bal, rows: rows };
 });
 
-module.exports = { router: r, pendingDocs: pendingDocs, trialBalance: trialBalance };
+module.exports = { router: r, pendingDocs: pendingDocs, trialBalance: trialBalance, accountIds: accountIds };

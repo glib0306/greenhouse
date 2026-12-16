@@ -6,6 +6,7 @@
 const db = require('../db');
 const { bad, notFound } = require('./http');
 const { requirePerm, audit } = require('./auth');
+const scope = require('./scope');
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const DT_RE = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(:\d{2})?$/;
@@ -15,7 +16,7 @@ function coerce(name, spec, v) {
   if (v === '' || v === undefined) v = null;
   if (v === null) { if (spec.required) throw bad(name + ' is required', { field: name }); return null; }
   switch (spec.type) {
-    case 'int': { const n = Number(v); if (!Number.isInteger(n)) throw bad(name + ' must be an integer', { field: name }); if (spec.min !== undefined && n < spec.min) throw bad(name + ' must be >= ' + spec.min, { field: name }); return n; }
+    case 'int': { const n = Number(v); if (!Number.isInteger(n)) throw bad(name + ' must be an integer', { field: name }); if (spec.min !== undefined && n < spec.min) throw bad(name + ' must be >= ' + spec.min, { field: name }); if (spec.max !== undefined && n > spec.max) throw bad(name + ' must be <= ' + spec.max, { field: name }); return n; }
     case 'number': { const n = Number(v); if (!isFinite(n)) throw bad(name + ' must be a number', { field: name }); if (spec.min !== undefined && n < spec.min) throw bad(name + ' must be >= ' + spec.min, { field: name }); if (spec.max !== undefined && n > spec.max) throw bad(name + ' must be <= ' + spec.max, { field: name }); return n; }
     case 'bool': return v === true || v === 1 || v === '1' || v === 'true' ? 1 : 0;
     case 'date': if (!DATE_RE.test(String(v))) throw bad(name + ' must be YYYY-MM-DD', { field: name }); return String(v);
@@ -91,6 +92,7 @@ function mount(router, path, def) {
   router.put(path + '/:id', requirePerm(perm + ':write'), async function (req) {
     const existing = await db.one('SELECT * FROM ' + def.table + ' WHERE id = ?', [req.params.id]);
     if (!existing) throw notFound();
+    scope.checkRow(req, existing);
     const data = pick(def, req.body || {}, false);
     if (def.beforeSave) await def.beforeSave(data, req, existing);
     const cols = Object.keys(data);
@@ -102,6 +104,7 @@ function mount(router, path, def) {
   });
 
   router.del(path + '/:id', requirePerm(perm + ':delete'), async function (req) {
+    if (req.scope) scope.checkRow(req, await db.one('SELECT * FROM ' + def.table + ' WHERE id = ?', [req.params.id]));
     const r = await db.query('DELETE FROM ' + def.table + ' WHERE id = ?', [req.params.id]);
     if (!r.affectedRows) throw notFound();
     await audit(req, 'delete', def.table, req.params.id);

@@ -7,7 +7,10 @@ import { Panel, Kpi, Async, Btn, Table, Select, Pager, Tabs, Confirm } from '../
 import { BarChart, LineChart, Legend, SERIES } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { useLookup } from '../lib/catalogs';
-import { money, CUR, PeriodBar, InvoiceList, PaymentForm, RankBars } from '../components/erp';
+import { money, CUR, Amt, useCurrencies, PeriodBar, InvoiceList, PaymentForm, RankBars } from '../components/erp';
+import { CurrenciesTab } from '../components/currencies';
+import { BudgetsTab } from '../components/budgets';
+import { CashFlowTab, GreenhouseProfit } from '../components/cashflow';
 import { LedgerTab } from '../components/ledger';
 
 
@@ -16,19 +19,23 @@ export default function Finance() {
   const t = today();
   const [from, setFrom] = useState(t.slice(0, 8) + '01'); const [to, setTo] = useState(t);
   const [tab, setTab] = useState('overview'); const [page, setPage] = useState(1); const [cat, setCat] = useState('all');
-  const [tick, setTick] = useState(0);
+  const [tick, setTick] = useState(0); const [prof, setProf] = useState('greenhouses');
   const [exp, setExp] = useState<any>(null); const [delExp, setDelExp] = useState<any>(null); const [inv, setInv] = useState<any>(null); const [pay, setPay] = useState<any>(null);
   const sum = useApi<any>('/finance/summary?from=' + from + '&to=' + to, { deps: [tick] });
   const pays = useApi<any>(tab === 'payments' ? '/payments?pageSize=20&page=' + page : null, { deps: [tick] });
   const exps = useApi<any>(tab === 'expenses' ? '/expenses?pageSize=20&page=' + page + '&category=' + cat : null, { deps: [tick] });
-  const bc = useApi<any>(tab === 'batches' ? '/finance/batch-costs' : null);
+  const bc = useApi<any>(tab === 'batches' && prof === 'batches' ? '/finance/batch-costs' : null);
   const w = can('finance:write');
   const changed = () => setTick((x) => x + 1);
   const cats = useLookup('expense_category'); const catLabel = cats.label;
+  const curs = useCurrencies();
+  // Currency of a new document: empty = the party's default currency, else the base
+  const curField: FieldDef[] = curs.multi ? [{ name: 'currency', label: L('Currency', '币种'), type: 'select', options: [{ value: '', label: L('Party default', '往来方默认') + ' / ' + CUR }].concat(curs.options), hint: L('Converted at the rate of the document date (Finance → Currencies).', '按单据日期的汇率折算（财务 → 币种）。') }] : [];
 
   const expFields: FieldDef[] = [
     { name: 'exp_date', label: L('Date', '日期'), type: 'date', required: true }, { name: 'category', label: L('Category', '类别'), type: 'select', required: true, options: cats.options },
-    { name: 'description', label: L('Description', '说明'), required: true, full: true }, { name: 'amount', label: L('Amount', '金额') + ' (' + CUR + ')', type: 'number', required: true },
+    { name: 'description', label: L('Description', '说明'), required: true, full: true }, { name: 'amount', label: L('Amount', '金额'), type: 'number', required: true },
+    ...curField,
     { name: 'greenhouse_id', label: L('Greenhouse (optional)', '温室（可选）'), type: 'select', optionsFrom: { path: '/greenhouses?pageSize=100', label: (r) => r.code + ' · ' + r.name } },
     { name: 'supplier_id', label: L('Supplier (optional)', '供应商（可选）'), type: 'select', optionsFrom: { path: '/suppliers?pageSize=200', label: (r) => r.code + ' · ' + r.name } }
   ];
@@ -37,7 +44,8 @@ export default function Finance() {
     { name: 'customer_id', label: L('Customer', '客户'), type: 'select', required: true, showIf: (v) => v.kind === 'ar', optionsFrom: { path: '/customers?pageSize=500&status=active', label: (r) => r.code + ' · ' + r.name } },
     { name: 'supplier_id', label: L('Supplier', '供应商'), type: 'select', required: true, showIf: (v) => v.kind === 'ap', optionsFrom: { path: '/suppliers?pageSize=200', label: (r) => r.code + ' · ' + r.name } },
     { name: 'issue_date', label: L('Issue date', '开票日期'), type: 'date', required: true }, { name: 'due_date', label: L('Due date', '到期日'), type: 'date', hint: L('Empty = default payment terms', '留空 = 默认账期') },
-    { name: 'subtotal', label: L('Amount excl. tax', '不含税金额') + ' (' + CUR + ')', type: 'number', required: true }, { name: 'tax_amount', label: L('Tax amount', '税额'), type: 'number', hint: L('Empty = default VAT rate', '留空 = 默认税率') },
+    ...curField,
+    { name: 'subtotal', label: L('Amount excl. tax', '不含税金额'), type: 'number', required: true }, { name: 'tax_amount', label: L('Tax amount', '税额'), type: 'number', hint: L('Empty = default VAT rate', '留空 = 默认税率') },
     { name: 'notes', label: L('Notes', '备注'), type: 'textarea' }
   ];
 
@@ -56,7 +64,7 @@ export default function Finance() {
         <Kpi icon={<ArrowUpFromLine size={24} />} color="var(--warning)" label={L('Cash Out (bills)', '现金流出（账单）')} value={num(s.cash_out)} unit={CUR} title={L('Supplier bills paid in the period. Payroll and expenses are not included.', '期间支付的供应商账单，不含工资和费用。')} />
         <Kpi icon={<Landmark size={24} />} color="var(--serious)" label={L('Open Receivables', '未收应收款')} value={num(s.ar_aging.total)} unit={CUR} sub={<span className="muted">{L('Payables', '应付')} {num(s.ap_aging.total)}</span>} title={L('Balances today, independent of the period', '当前余额，与所选期间无关')} />
       </div>; }}</Async>
-      <Tabs value={tab} onChange={(k) => { setTab(k); setPage(1); }} tabs={[{ key: 'overview', label: L('Profit & Loss', '损益') }, { key: 'invoices', label: L('Invoices', '发票') }, { key: 'payments', label: L('Payments', '收付款') }, { key: 'expenses', label: L('Expenses', '费用') }, { key: 'batches', label: L('Batch Profitability', '批次盈利') }, { key: 'ledger', label: L('General Ledger', '总账') }]} />
+      <Tabs value={tab} onChange={(k) => { setTab(k); setPage(1); }} tabs={[{ key: 'overview', label: L('Profit & Loss', '损益') }, { key: 'invoices', label: L('Invoices', '发票') }, { key: 'payments', label: L('Payments', '收付款') }, { key: 'expenses', label: L('Expenses', '费用') }, { key: 'cashflow', label: L('Cash Flow', '现金流量') }, { key: 'budgets', label: L('Budgets', '预算') }, { key: 'batches', label: L('Profitability', '盈利分析') }, { key: 'ledger', label: L('General Ledger', '总账') }, { key: 'currencies', label: L('Currencies', '币种') }]} />
 
       {tab === 'overview' && <Async q={sum}>{(s) => { const pl = s.pl; const line = (label: string, v: number, o?: { strong?: boolean; indent?: boolean; neg?: boolean }) => <tr><td style={{ paddingLeft: o && o.indent ? 26 : undefined }}>{o && o.strong ? <b>{label}</b> : label}</td><td className="num">{o && o.strong ? <b className={v < 0 ? 'down' : ''}>{money(v)}</b> : <span className={o && o.neg ? 'dim' : ''}>{o && o.neg && v ? '(' + money(v) + ')' : money(v)}</span>}</td><td className="num dim">{pl.revenue ? num(100 * v / pl.revenue, 1) + '%' : ''}</td></tr>;
         return <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.1fr) minmax(0,1.4fr)', alignItems: 'start' }}>
@@ -70,6 +78,7 @@ export default function Finance() {
               {line(L('Gross profit', '毛利'), pl.gross_profit, { strong: true })}
               {line(L('Payroll (approved runs ending in period)', '工资（期间结束的已审批薪资）'), pl.payroll, { indent: true, neg: true })}
               {pl.expenses.map((e: any) => <React.Fragment key={e.category}>{line(catLabel(e.category), e.amount, { indent: true, neg: true })}</React.Fragment>)}
+              {Number(pl.fx_difference) !== 0 && line(L('Exchange gains and losses (payments)', '汇兑损益（收付款）'), pl.fx_difference, { indent: true })}
               {line(L('Net profit', '净利润'), pl.net_profit, { strong: true })}
             </tbody></table>
             <p className="dim" style={{ fontSize: 12, marginBottom: 0 }}>{L('Management accounts on an accrual basis. Utility costs use metered (or simulated) consumption × the rates in Settings → Costs.', '权责发生制管理报表。公用事业成本 = 计量（或模拟）用量 × 设置 → 成本中的单价。')}</p>
@@ -91,7 +100,7 @@ export default function Finance() {
               <Table rows={s.due_soon} empty={L('Nothing due', '无到期款项')} columns={[
                 { key: 'inv_no', label: L('No.', '单号'), render: (r: any) => <b>{r.inv_no}</b> }, { key: 'kind', label: L('Type', '类型'), render: (r: any) => r.kind === 'ar' ? L('To collect', '待收') : L('To pay', '待付') },
                 { key: 'party_name', label: L('Party', '往来方') }, { key: 'due_date', label: L('Due', '到期'), render: (r: any) => <span className={r.days < 0 ? 'down' : ''}>{d(r.due_date)} ({r.days < 0 ? -r.days + ' ' + L('d late', '天逾期') : r.days + ' ' + L('d', '天')})</span> },
-                { key: 'balance', label: L('Balance', '余额'), num: true, render: (r: any) => <b>{money(r.balance)}</b> },
+                { key: 'balance', label: L('Balance', '余额'), num: true, render: (r: any) => <Amt v={r.balance} c={r.currency} strong /> },
                 { key: 'a', label: '', render: (r: any) => w && <Btn size="sm" icon={<Banknote size={14} />} onClick={async () => setPay(await api('/invoices/' + r.id))}>{r.kind === 'ar' ? L('Receive', '收款') : L('Pay', '付款')}</Btn> }
               ]} />
             </Panel>
@@ -106,7 +115,7 @@ export default function Finance() {
             { key: 'pay_no', label: L('No.', '单号'), render: (r: any) => <b>{r.pay_no}</b> }, { key: 'pay_date', label: L('Date', '日期'), render: (r: any) => d(r.pay_date) },
             { key: 'dir', label: L('Direction', '方向'), render: (r: any) => r.kind === 'ar' ? <span className="up">{L('In', '收入')}</span> : <span className="down">{L('Out', '支出')}</span> },
             { key: 'inv_no', label: L('Invoice', '发票') }, { key: 'party_name', label: L('Party', '往来方') }, { key: 'method', label: L('Method', '方式') }, { key: 'reference', label: L('Reference', '参考号') },
-            { key: 'amount', label: L('Amount', '金额') + ' (' + CUR + ')', num: true, render: (r: any) => <b>{money(r.amount)}</b> }, { key: 'username', label: L('User', '用户') }
+            { key: 'amount', label: L('Amount', '金额') + ' (' + CUR + ')', num: true, render: (r: any) => <Amt v={r.amount} c={r.currency} strong /> }, { key: 'username', label: L('User', '用户') }
           ]} />
           <Pager page={p.page} pageSize={p.pageSize} total={p.total} onPage={setPage} />
         </>}</Async>
@@ -119,7 +128,7 @@ export default function Finance() {
             { key: 'exp_no', label: L('No.', '单号'), render: (r: any) => <b>{r.exp_no}</b> }, { key: 'exp_date', label: L('Date', '日期'), render: (r: any) => d(r.exp_date) },
             { key: 'category', label: L('Category', '类别'), render: (r: any) => catLabel(r.category) }, { key: 'description', label: L('Description', '说明') },
             { key: 'greenhouse_code', label: L('Greenhouse', '温室'), render: (r: any) => r.greenhouse_code || '—' }, { key: 'supplier_name', label: L('Supplier', '供应商'), render: (r: any) => r.supplier_name || '—' },
-            { key: 'amount', label: L('Amount', '金额') + ' (' + CUR + ')', num: true, render: (r: any) => <b>{money(r.amount)}</b> },
+            { key: 'amount', label: L('Amount', '金额') + ' (' + CUR + ')', num: true, render: (r: any) => <Amt v={r.amount} c={r.currency} strong /> },
             { key: 'a', label: '', render: (r: any) => w && <span className="actions"><button className="act" title={L('Edit', '编辑')} aria-label={L('Edit', '编辑')} onClick={() => setExp(r)}><Pencil size={15} /></button>{can('finance:delete') && <button className="act" title={L('Delete', '删除')} aria-label={L('Delete', '删除')} onClick={() => setDelExp(r)}><Trash2 size={15} /></button>}</span> }
           ]} />
           <Pager page={x.page} pageSize={x.pageSize} total={x.total} onPage={setPage} />
@@ -127,11 +136,16 @@ export default function Finance() {
       </Panel>}
 
       {tab === 'ledger' && <LedgerTab from={from} to={to} />}
-      {tab === 'batches' && <Panel title={L('Batch Profitability (last 180 days)', '批次盈利（近180天）')}>
+      {tab === 'currencies' && <CurrenciesTab />}
+      {tab === 'cashflow' && <CashFlowTab from={from} to={to} />}
+      {tab === 'budgets' && <BudgetsTab />}
+      {tab === 'batches' && <div className="row" style={{ marginBottom: 10 }}><Select value={prof} ariaLabel={L('Profitability by', '盈利维度')} onChange={setProf} options={[{ value: 'greenhouses', label: L('By greenhouse (selected period)', '按温室（所选期间）') }, { value: 'batches', label: L('By batch (last 180 days)', '按批次（近180天）') }]} /></div>}
+      {tab === 'batches' && prof === 'greenhouses' && <GreenhouseProfit from={from} to={to} />}
+      {tab === 'batches' && prof === 'batches' && <Panel title={L('Batch Profitability (last 180 days)', '批次盈利（近180天）')}>
         <p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Cost = materials issued + labour hours × rate + the batch’s area share of its greenhouse’s energy and water. Revenue = sales order lines that reference the batch.', '成本 = 领用物料 + 工时 × 工资率 + 按面积分摊的温室能耗和用水。收入 = 引用该批次的销售订单行。')}</p>
         <Async q={bc}>{(b) => <Table rows={b.rows} rowKey={(r: any) => r.batch_no} empty={L('No batches in the period', '期间无批次')} columns={[
           { key: 'batch_no', label: L('Batch', '批次'), render: (r: any) => <b>{r.batch_no}</b> }, { key: 'crop', label: L('Crop', '作物') },
-          { key: 'yield_kg', label: L('Yield', '产量'), num: true, render: (r: any) => r.yield_kg === null ? '—' : num(r.yield_kg) + ' kg' },
+          { key: 'yield_kg', conv: true, label: L('Yield', '产量'), num: true, render: (r: any) => r.yield_kg === null ? '—' : num(r.yield_kg) + ' kg' },
           { key: 'materials', label: L('Materials', '物料'), num: true, render: (r: any) => money(r.materials) }, { key: 'labor', label: L('Labour', '人工'), num: true, render: (r: any) => money(r.labor) },
           { key: 'energy', label: L('Energy & water', '能源与水'), num: true, render: (r: any) => money(r.electricity + r.heating + r.water) },
           { key: 'total', label: L('Total cost', '总成本'), num: true, render: (r: any) => <b>{money(r.total)}</b> },

@@ -121,7 +121,7 @@ r.get('/chain/orders', requirePerm('sales:read'), async function (req) {
   else if (st && st !== 'all') { where.push('so.status=?'); p.push(st); }
   if (req.query.search) { const s = '%' + String(req.query.search).slice(0, 60) + '%'; where.push('(so.so_no LIKE ? OR c.name LIKE ? OR c.name_zh LIKE ?)'); p.push(s, s, s); }
   const limit = Math.min(parseInt(req.query.limit, 10) || 40, 200);
-  const rows = await db.query('SELECT so.id, so.so_no, so.order_date, so.delivery_date, so.status, so.total, so.delivered_at, c.name AS customer_name, c.name_zh AS customer_name_zh, ' +
+  const rows = await db.query('SELECT so.id, so.so_no, so.order_date, so.delivery_date, so.status, so.total, so.currency, so.delivered_at, c.name AS customer_name, c.name_zh AS customer_name_zh, ' +
     'i.inv_no, i.status AS inv_status, i.due_date AS inv_due, i.paid_amount, i.total AS inv_total FROM sales_orders so JOIN customers c ON c.id=so.customer_id ' +
     "LEFT JOIN invoices i ON i.sales_order_id=so.id AND i.status<>'cancelled'" + (where.length ? ' WHERE ' + where.join(' AND ') : '') + ' ORDER BY so.order_date DESC, so.id DESC LIMIT ' + limit, p);
   const ids = rows.map(function (x) { return x.id; });
@@ -149,6 +149,8 @@ r.get('/chain/orders/:id', requirePerm('sales:read'), async function (req) {
     po.materials = { status: m.status, planned_cost: m.planned_cost, short: m.rows.filter(function (x) { return x.short > 0; }).map(function (x) { return x.code + ' ' + x.short + ' ' + x.unit; }) };
   }
   const batchRows = (await batchesFor([so.id]))[so.id] || [];
+  // Order amounts are in the order's currency; costs are in the base currency: compare in the base currency
+  const rate = Number(so.fx_rate || 1);
   const ids = batchRows.map(function (b) { return b.id; });
   const costs = ids.length ? await require('./analytics').batchCosts(null, null, ids) : [];
   const lines = await db.query('SELECT batch_id, SUM(quantity) AS qty, SUM(amount) AS amount FROM sales_order_lines WHERE sales_order_id=? AND batch_id IS NOT NULL GROUP BY batch_id', [so.id]);
@@ -164,23 +166,23 @@ r.get('/chain/orders/:id', requirePerm('sales:read'), async function (req) {
     // Cost attributed to this order: the share of the harvest sold on it, or the whole batch when it was produced for it
     const sold = lines.filter(function (x) { return x.batch_id === b.id; })[0];
     const share = b.production_order_id && f.production_orders.some(function (p) { return p.id === b.production_order_id; }) ? 1 : sold && b.yield_kg ? Math.min(1, Number(sold.qty) / Number(b.yield_kg)) : 0;
-    b.sold = sold ? { quantity: Number(sold.qty), amount: money(sold.amount) } : null;
+    b.sold = sold ? { quantity: Number(sold.qty), amount: money(Number(sold.amount) * rate) } : null;
     b.attributed_cost = cost ? money(cost.total * share) : null;
     b.cost_share = Math.round(share * 1000) / 10;
     batches.push(b);
   }
-  const inv = await db.one("SELECT id, inv_no, issue_date, due_date, total, paid_amount, status FROM invoices WHERE sales_order_id=? AND status<>'cancelled' LIMIT 1", [so.id]);
+  const inv = await db.one("SELECT id, inv_no, issue_date, due_date, total, paid_amount, status, currency FROM invoices WHERE sales_order_id=? AND status<>'cancelled' LIMIT 1", [so.id]);
   if (inv) inv.payments = await db.query('SELECT pay_no, pay_date, amount, method FROM payments WHERE invoice_id=? ORDER BY pay_date', [inv.id]);
   const attributed = batches.filter(function (b) { return b.attributed_cost !== null; });
   const cost = attributed.length ? money(attributed.reduce(function (t, b) { return t + b.attributed_cost; }, 0)) : null;
   // Margin over the revenue whose cost is traced: lines selling an attributed batch, or lines of a crop produced for this order
   const madeFor = f.production_orders.filter(function (p) { return batches.some(function (b) { return b.production_order_id === p.id; }); }).map(function (p) { return p.crop_id; });
-  const revenue = money(f.lines.filter(function (l) { return l.batch_id ? batches.some(function (b) { return b.id === l.batch_id; }) : madeFor.indexOf(l.crop_id) >= 0; }).reduce(function (t, l) { return t + l.amount; }, 0));
+  const revenue = money(f.lines.filter(function (l) { return l.batch_id ? batches.some(function (b) { return b.id === l.batch_id; }) : madeFor.indexOf(l.crop_id) >= 0; }).reduce(function (t, l) { return t + l.amount; }, 0) * rate);
   const growing = batches.some(function (b) { return b.status !== 'completed'; });
   return {
     sales_order: so, supply: { status: f.status, lines: f.lines, short_lines: f.short_lines, late_orders: f.late_orders, can_plan: open && f.short_lines > 0 },
     production_orders: f.production_orders, batches: batches, invoice: inv || null,
-    economics: { order_value: money(so.subtotal), revenue: revenue, cost: cost, cost_to_date: growing, margin: cost === null || !revenue ? null : money(revenue - cost), margin_pct: cost === null || !revenue ? null : Math.round(1000 * (revenue - cost) / revenue) / 10 },
+    economics: { order_value: money(so.subtotal * rate), currency: so.currency || null, fx_rate: rate, revenue: revenue, cost: cost, cost_to_date: growing, margin: cost === null || !revenue ? null : money(revenue - cost), margin_pct: cost === null || !revenue ? null : Math.round(1000 * (revenue - cost) / revenue) / 10 },
     stages: stagesOf(so, open ? f.status : null, f.production_orders, batches, inv), stage_keys: STAGES, thresholds: await chain.climateThresholds(db.query)
   };
 });
@@ -206,8 +208,8 @@ r.get('/chain/health', requirePerm('sales:read'), async function () {
     const c = await chain.climateComplianceCached(b.id);
     if (c && (c.status === 'at_risk' || c.status === 'watch')) climate.push(Object.assign(b, { score: c.score, status: c.status, alarms: c.alarms.total }));
   }
-  const unbilled = await db.query("SELECT so.id, so.so_no, c.name AS customer_name, so.delivered_at, so.total FROM sales_orders so JOIN customers c ON c.id=so.customer_id WHERE so.status='delivered' AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.sales_order_id=so.id AND i.status<>'cancelled') ORDER BY so.delivered_at");
-  const overdue = await db.query("SELECT i.id, i.inv_no, i.sales_order_id, so.so_no, c.name AS customer_name, i.due_date, ROUND(i.total-i.paid_amount,2) AS balance FROM invoices i JOIN customers c ON c.id=i.customer_id LEFT JOIN sales_orders so ON so.id=i.sales_order_id WHERE i.kind='ar' AND i.status IN ('open','partial') AND i.due_date < CURDATE() ORDER BY i.due_date");
+  const unbilled = await db.query("SELECT so.id, so.so_no, c.name AS customer_name, so.delivered_at, so.total, so.currency FROM sales_orders so JOIN customers c ON c.id=so.customer_id WHERE so.status='delivered' AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.sales_order_id=so.id AND i.status<>'cancelled') ORDER BY so.delivered_at");
+  const overdue = await db.query("SELECT i.id, i.inv_no, i.sales_order_id, so.so_no, c.name AS customer_name, i.due_date, ROUND(i.total-i.paid_amount,2) AS balance, i.currency FROM invoices i JOIN customers c ON c.id=i.customer_id LEFT JOIN sales_orders so ON so.id=i.sales_order_id WHERE i.kind='ar' AND i.status IN ('open','partial') AND i.due_date < CURDATE() ORDER BY i.due_date");
   return { short_orders: short, late_orders: late, material_shortages: materials, climate_risks: climate, unbilled: unbilled, overdue: overdue, thresholds: await chain.climateThresholds(db.query) };
 });
 

@@ -6,9 +6,57 @@ import { api, useApi, ApiError } from '../lib/api';
 import { num, d, today, addDays } from '../lib/format';
 import { Panel, Kpi, Async, Pill, Btn, Table, Tabs, Modal, Select, Toggle, Empty, Confirm } from '../components/ui';
 import { BarChart, LineChart, Donut, SERIES } from '../components/charts';
+import { CrudPanel } from '../components/crud';
 
 const GRADES = ['A', 'B', 'C', 'Rejected'];
 const GRADE_COLOR: Record<string, string> = { A: SERIES[0], B: SERIES[1], C: SERIES[2], Rejected: SERIES[3], ungraded: 'var(--s-other)' };
+
+/* ---------------- Rejected products (PRM-008): reason codes, disposition, rejection rate ---------------- */
+function RejectionsTab({ from, to }: { from: string; to: string }) {
+  const { L, lang, can } = useApp();
+  const [n, setN] = useState(0); const [reason, setReason] = useState('all');
+  const REASONS: [string, string][] = [['pest_damage', L('Pest damage', '虫害')], ['disease', L('Disease', '病害')], ['mechanical_damage', L('Mechanical damage', '机械损伤')], ['size_out_of_spec', L('Size out of spec', '规格不符')], ['shape_defect', L('Misshapen', '畸形')], ['colour_defect', L('Colour defect', '着色不良')], ['overripe', L('Overripe', '过熟')], ['underripe', L('Underripe', '未熟')], ['cracking', L('Cracking', '裂果')], ['sunscald', L('Sunscald', '日灼')], ['residue_over_mrl', L('Residue over MRL', '农残超标')], ['contamination', L('Contamination', '污染')], ['decay', L('Decay / rot', '腐烂')], ['other', L('Other', '其他')]];
+  const DISP: [string, string][] = [['discard', L('Discard', '销毁')], ['compost', L('Compost', '堆肥')], ['animal_feed', L('Animal feed', '饲料')], ['downgrade', L('Downgrade', '降级销售')], ['rework', L('Rework / re-sort', '返工分拣')], ['returned', L('Returned by customer', '客户退回')]];
+  const lab = (list: [string, string][], k: string) => (list.find((x) => x[0] === k) || [k, k])[1];
+  const sm = useApi<any>('/harvest/rejections/summary?from=' + from + '&to=' + to, { deps: [from, to, n] });
+  const s = sm.data;
+  return <>
+    {s && <div className="kpis">
+      <Kpi icon={<AlertTriangle size={24} />} color="var(--serious)" label={L('Rejected', '剔除量')} value={num(s.rejected_kg, 1)} unit="kg" sub={s.count + L(' records', ' 条记录')} />
+      <Kpi icon={<Scale size={24} />} color="var(--warning)" label={L('Rejection rate', '剔除率')} value={s.rejection_pct !== null ? num(s.rejection_pct, 2) : '—'} unit="%" sub={L('of ', '占采收 ') + num(s.harvested_kg, 0) + ' kg'} />
+      <Kpi icon={<CheckCircle2 size={24} />} color="var(--good)" label={L('Recovered (downgrade / rework)', '回收（降级/返工）')} value={num(s.recovered_kg, 1)} unit="kg" />
+      <Kpi icon={<Trash2 size={24} />} color="var(--critical)" label={L('Lost', '损失')} value={num(s.lost_kg, 1)} unit="kg" />
+    </div>}
+    {s && s.count > 0 && <div className="grid2">
+      <Panel title={L('Rejected kg by reason', '按原因剔除量')}><BarChart x={s.by_reason.map((r: any) => lab(REASONS, r.key))} series={[{ name: 'kg', color: SERIES[3], values: s.by_reason.map((r: any) => r.kg) }]} unit=" kg" digits={1} /></Panel>
+      <Panel title={L('Disposition', '处置方式')}><Donut data={s.by_disposition.map((r: any, i: number) => ({ label: lab(DISP, r.key), value: r.kg, color: SERIES[i % SERIES.length] }))} center={num(s.rejected_kg, 0)} sub="kg" unit=" kg" /></Panel>
+    </div>}
+    <CrudPanel title={L('Rejected products', '剔除产品记录')} path="/product-rejections" noun={L('rejection', '剔除记录')} canWrite={can('production:write')} canDelete={can('production:write')}
+      query={'reason_code=' + reason} refreshKey={n} onChanged={() => setN((x) => x + 1)} initial={{ rejected_on: today(), disposition: 'discard' }}
+      right={<Select value={reason} onChange={setReason} options={[{ value: 'all', label: L('All reasons', '全部原因') }].concat(REASONS.map((r) => ({ value: r[0], label: r[1] })))} />}
+      empty={L('No rejected products recorded', '暂无剔除记录')}
+      columns={[
+        { key: 'rejection_no', label: L('No.', '编号'), render: (r: any) => <b>{r.rejection_no}</b> },
+        { key: 'rejected_on', label: L('Date', '日期'), render: (r: any) => d(r.rejected_on) },
+        { key: 'batch_no', label: L('Batch', '批次'), render: (r: any) => <>{r.batch_no} <span className="dim">{r.greenhouse_code} · {lang === 'zh' && r.crop_name_zh ? r.crop_name_zh : r.crop_name}</span></> },
+        { key: 'quantity_kg', conv: true, label: L('kg', '千克'), render: (r: any) => num(r.quantity_kg, 1) },
+        { key: 'reason_code', label: L('Reason', '原因'), render: (r: any) => <span className="tag">{lab(REASONS, r.reason_code)}</span> },
+        { key: 'disposition', label: L('Disposition', '处置'), render: (r: any) => lab(DISP, r.disposition) + (Number(r.recovered_kg) > 0 ? ' (' + num(r.recovered_kg, 1) + ' kg ' + L('recovered', '回收') + ')' : '') },
+        { key: 'harvest_no', label: L('Harvest', '采收单'), render: (r: any) => r.harvest_no || '—' },
+        { key: 'notes', label: L('Notes', '备注'), render: (r: any) => r.notes || '' }
+      ]}
+      fields={[
+        { name: 'batch_id', label: L('Batch', '批次'), type: 'select', required: true, optionsFrom: { path: '/batches?pageSize=300', label: (r) => r.batch_no + ' · ' + (lang === 'zh' && r.crop_name_zh ? r.crop_name_zh : r.crop_name || '') } },
+        { name: 'harvest_id', label: L('Harvest record (optional)', '采收单（可选）'), type: 'select', optionsFrom: { path: '/harvest/records?pageSize=200', label: (r) => r.harvest_no + ' · ' + r.batch_no + ' · ' + num(r.quantity_kg, 1) + ' kg' } },
+        { name: 'rejected_on', label: L('Date', '日期'), type: 'date', required: true },
+        { name: 'quantity_kg', label: L('Quantity (kg)', '数量 (kg)'), type: 'number', required: true, step: '0.01' },
+        { name: 'reason_code', label: L('Reason', '原因'), type: 'select', required: true, options: REASONS.map((r) => ({ value: r[0], label: r[1] })) },
+        { name: 'disposition', label: L('Disposition', '处置方式'), type: 'select', required: true, options: DISP.map((r) => ({ value: r[0], label: r[1] })) },
+        { name: 'recovered_kg', label: L('Recovered kg', '回收量 (kg)'), type: 'number', step: '0.01', showIf: (v: any) => v.disposition === 'downgrade' || v.disposition === 'rework', hint: L('Sold as a lower grade or re-sorted into saleable product', '降级销售或重新分拣为可售产品') },
+        { name: 'notes', label: L('Notes', '备注'), full: true }
+      ]} />
+  </>;
+}
 
 /* ---------------- Record a harvest (with the pre-harvest interval check) ---------------- */
 function HarvestForm({ batchId, onClose, onSaved }: { batchId: number | null; onClose: () => void; onSaved: () => void }) {
@@ -99,7 +147,7 @@ function LogTab({ reload }: { reload: number }) {
     <Async q={q}>{(x) => <Table rows={x.rows} columns={[
       { key: 'harvested_on', label: L('Date', '日期'), render: (r: any) => d(r.harvested_on) }, { key: 'harvest_no', label: L('Harvest no.', '采收单号') },
       { key: 'batch_no', label: L('Batch', '批次'), render: (r: any) => <span>{r.batch_no} <span className="dim">{lang === 'zh' && r.crop_name_zh ? r.crop_name_zh : r.crop_name} · {r.greenhouse_code}</span></span> },
-      { key: 'quantity_kg', label: L('Quantity', '数量'), num: true, render: (r: any) => num(r.quantity_kg, 1) + ' kg' },
+      { key: 'quantity_kg', conv: true, label: L('Quantity', '数量'), num: true, render: (r: any) => num(r.quantity_kg, 1) + ' kg' },
       { key: 'grade', label: L('Grade', '等级'), render: (r: any) => r.grade || '—' },
       { key: 'employee_name', label: L('Crew', '采收人员'), render: (r: any) => (r.employee_name || '—') + (r.crew_size ? ' ×' + r.crew_size : '') },
       { key: 'labour_hours', label: L('Labour h', '工时'), num: true, render: (r: any) => r.labour_hours === null ? '—' : num(r.labour_hours, 1) },
@@ -194,10 +242,11 @@ export default function HarvestPage() {
       <Kpi icon={<Users size={24} />} color="var(--s5)" label={L('kg per labour hour', '每工时采收量')} value={k && k.kg_per_labour_hour !== null ? num(k.kg_per_labour_hour, 1) : '—'} title={L('Harvests with labour hours recorded', '已记录工时的采收')} />
       <Kpi icon={<Timer size={24} />} color="var(--serious)" label={L('Planned in 7 days', '7 天内计划采收')} value={k ? k.ready_7d : '—'} />
     </div>
-    <div className="mb-tabs"><Tabs value={tab} onChange={setTab} tabs={[{ key: 'board', label: L('Harvest-ready', '待采收') }, { key: 'log', label: L('Harvest log', '采收记录') }, { key: 'analytics', label: L('Yield & grades', '产量与等级') }, { key: 'forecast', label: L('Forecast (model)', '预测（模型）') }]} /></div>
+    <div className="mb-tabs"><Tabs value={tab} onChange={setTab} tabs={[{ key: 'board', label: L('Harvest-ready', '待采收') }, { key: 'log', label: L('Harvest log', '采收记录') }, { key: 'analytics', label: L('Yield & grades', '产量与等级') }, { key: 'rejections', label: L('Rejected products', '剔除产品') }, { key: 'forecast', label: L('Forecast (model)', '预测（模型）') }]} /></div>
     {tab === 'board' && <BoardTab reload={n} onRecord={(id) => setForm({ id })} />}
     {tab === 'log' && <LogTab reload={n} />}
     {tab === 'analytics' && <AnalyticsTab ov={ov.data} />}
+    {tab === 'rejections' && <RejectionsTab from={from} to={to} />}
     {tab === 'forecast' && <ForecastTab />}
     {form && <HarvestForm batchId={form.id} onClose={() => setForm(null)} onSaved={() => setN((x) => x + 1)} />}
   </>;

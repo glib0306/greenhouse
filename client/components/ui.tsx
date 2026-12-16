@@ -4,6 +4,7 @@ import { useRouter } from 'next/router';
 import ReactDOM from 'react-dom';
 import { useApp } from '../lib/app';
 import { ApiError } from '../lib/api';
+import { imperialUnit, labelUnit, convertCell, convertible } from '../lib/format';
 import * as layout from '../lib/layout';
 
 /**
@@ -157,7 +158,7 @@ export function Tabs(p: { tabs: { key: string; label: string }[]; value: string;
 const STATUS: Record<string, [string, string, string]> = {
   online: ['good', 'Online', '在线'], offline: ['neutral', 'Offline', '离线'], fault: ['critical', 'Fault', '故障'], maintenance: ['warning', 'Maintenance', '维护中'],
   normal: ['good', 'Normal', '正常'], warning: ['warning', 'Warning', '警告'], alarm: ['critical', 'Alarm', '报警'],
-  active: ['good', 'Active', '启用'], inactive: ['neutral', 'Inactive', '停用'],
+  active: ['good', 'Active', '启用'], inactive: ['neutral', 'Inactive', '停用'], submitted: ['warning', 'Submitted', '待审批'],
   planned: ['warning', 'Planned', '已计划'], in_progress: ['good', 'In Progress', '进行中'], completed: ['info', 'Completed', '已完成'], delayed: ['critical', 'Delayed', '延误'], cancelled: ['neutral', 'Cancelled', '已取消'],
   pending: ['warning', 'Pending', '待开始'], on_hold: ['serious', 'On Hold', '暂停'],
   passed: ['good', 'Passed', '合格'], failed: ['critical', 'Failed', '不合格'],
@@ -178,7 +179,10 @@ const STATUS: Record<string, [string, string, string]> = {
   covered: ['good', 'Covered', '已覆盖'], in_stock: ['good', 'From Stock', '库存供货'], short: ['critical', 'Short', '缺口'], growing: ['info', 'From Growing Crop', '在种作物供货'], late: ['serious', 'Late', '将延误'], fulfilled: ['neutral', 'Fulfilled', '已履行'], batch: ['info', 'Traced Batch', '追溯批次'],
   info: ['info', 'Info', '信息'], investigating: ['warning', 'Investigating', '调查中'], notified: ['info', 'Notified', '已通知'], recovered: ['good', 'Recovered', '已召回'], posted: ['good', 'Posted', '已过账'], void: ['neutral', 'Void', '已作废'],
   good: ['good', 'Good', '良好'], watch: ['warning', 'Watch', '需关注'], at_risk: ['critical', 'At Risk', '有风险'],
-  available: ['good', 'Available', '可发料'], issued: ['info', 'Issued', '已发料'], no_bom: ['neutral', 'No BOM', '无物料清单'], production: ['info', 'Production', '生产需求'], min_stock: ['warning', 'Min. Stock', '最低库存']
+  available: ['good', 'Available', '可发料'], issued: ['info', 'Issued', '已发料'], no_bom: ['neutral', 'No BOM', '无物料清单'], production: ['info', 'Production', '生产需求'], min_stock: ['warning', 'Min. Stock', '最低库存'],
+  packed: ['info', 'Packed', '已包装'], stored: ['good', 'In Store', '在库'], dispatched: ['neutral', 'Dispatched', '已发运'], discarded: ['critical', 'Discarded', '已报废'],
+  loaded: ['info', 'Loaded', '已装车'], in_transit: ['warning', 'In Transit', '运输中'],
+  occupied: ['info', 'Occupied', '已占用'], free: ['good', 'Free', '空闲'], out_of_service: ['critical', 'Out of Service', '停用检修']
 };
 export function Pill({ status, label }: { status: string; label?: string }) {
   const { lang } = useApp();
@@ -252,14 +256,30 @@ export function Async<T>({ q, children }: { q: { data: T | null; error: any; loa
   return <>{children(q.data)}</>;
 }
 
-export type Column<T> = { key: string; label: React.ReactNode; render?: (r: T) => React.ReactNode; num?: boolean; width?: number | string };
+/** unit: the metric unit of the values, shown in the header and converted for imperial display; delta: the values are differences (°C converts without +32);
+ *  conv: cells carry their own metric unit as text ("1,234 kg") and convert; raw: never convert. Other columns are left alone:
+ *  ERP quantities stay in the material's unit of measure, next to prices per that unit. */
+export type Column<T> = { key: string; label: React.ReactNode; render?: (r: T) => React.ReactNode; num?: boolean; width?: number | string; unit?: string; delta?: boolean; conv?: boolean; raw?: boolean };
 export function Table<T extends { id?: any }>(p: { columns: Column<T>[]; rows: T[]; onRowClick?: (r: T) => void; selectedId?: any; empty?: React.ReactNode; rowKey?: (r: T, i: number) => any }) {
+  const { units } = useApp();
   if (!p.rows.length) return <Empty>{p.empty}</Empty>;
+  // Imperial display: a column converts when it names its unit (unit) or its header carries one, as in "Yield (kg/m²)";
+  // cells such as "1,234 kg" convert in columns marked conv. Stored values stay metric.
+  // A column's header switches unit only when every one of its cells converts, so a header never says °F over a °C value.
+  const vals = p.rows.map((r) => p.columns.map((c) => c.render ? c.render(r) : (r as any)[c.key] === null || (r as any)[c.key] === undefined ? '—' : String((r as any)[c.key])));
+  const cu = p.columns.map((c, k) => {
+    const named: string | null = c.unit || (typeof c.label === 'string' && labelUnit(c.label) ? labelUnit(c.label as string)![0] : null);
+    const plain = { unit: null as string | null, label: c.unit && typeof c.label === 'string' ? c.label + ' (' + c.unit + ')' : c.label };
+    if (units !== 'imperial' || c.raw || !named || !imperialUnit(named)) return plain;
+    if (!vals.every((row) => convertible(row[k], named))) return plain;
+    return { unit: named, label: typeof c.label !== 'string' ? c.label : c.unit ? c.label + ' (' + imperialUnit(named) + ')' : labelUnit(c.label)![1] };
+  });
+  const cell = (c: Column<T>, k: number, v: any) => units === 'imperial' && !c.raw && (cu[k].unit || c.conv) ? convertCell(v, cu[k].unit, units, c.delta) : v;
   return (
     <div className="table-wrap">
       <table className="tbl">
-        <thead><tr>{p.columns.map((c) => <th key={c.key} className={c.num ? 'num' : ''} style={{ width: c.width }}>{c.label}</th>)}</tr></thead>
-        <tbody>{p.rows.map((r, i) => <tr key={p.rowKey ? p.rowKey(r, i) : (r.id !== undefined ? r.id : i)} className={p.selectedId !== undefined && r.id === p.selectedId ? 'sel' : ''} onClick={p.onRowClick ? () => p.onRowClick!(r) : undefined} style={p.onRowClick ? { cursor: 'pointer' } : undefined}>{p.columns.map((c) => <td key={c.key} className={c.num ? 'num' : ''}>{c.render ? c.render(r) : (r as any)[c.key] === null || (r as any)[c.key] === undefined ? '—' : String((r as any)[c.key])}</td>)}</tr>)}</tbody>
+        <thead><tr>{p.columns.map((c, k) => <th key={c.key} className={c.num ? 'num' : ''} style={{ width: c.width }}>{cu[k].label}</th>)}</tr></thead>
+        <tbody>{p.rows.map((r, i) => <tr key={p.rowKey ? p.rowKey(r, i) : (r.id !== undefined ? r.id : i)} className={p.selectedId !== undefined && r.id === p.selectedId ? 'sel' : ''} onClick={p.onRowClick ? () => p.onRowClick!(r) : undefined} style={p.onRowClick ? { cursor: 'pointer' } : undefined}>{p.columns.map((c, k) => <td key={c.key} className={c.num ? 'num' : ''}>{cell(c, k, vals[i][k])}</td>)}</tr>)}</tbody>
       </table>
     </div>
   );

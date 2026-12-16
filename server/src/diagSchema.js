@@ -19,6 +19,17 @@ const COLUMNS = [
   { table: 'crop_images', column: 'confirmed_by', ddl: 'INT UNSIGNED NULL' },
   { table: 'crop_images', column: 'confirmed_at', ddl: 'DATETIME NULL' },
   { table: 'crop_images', column: 'confirm_notes', ddl: 'VARCHAR(255) NULL' },
+  // ground truth and results of the other image tasks (lib/diagnosis.js TASKS)
+  { table: 'crop_images', column: 'confirmed_maturity', ddl: 'VARCHAR(20) NULL' },
+  { table: 'crop_images', column: 'confirmed_grade', ddl: 'VARCHAR(20) NULL' },
+  { table: 'crop_images', column: 'fruit_count', ddl: 'INT NULL' },
+  { table: 'crop_images', column: 'flower_count', ddl: 'INT NULL' },
+  { table: 'crop_images', column: 'plant_count', ddl: 'INT NULL' },
+  { table: 'crop_images', column: 'vision_results', ddl: 'MEDIUMTEXT NULL' },
+  { table: 'crop_images', column: 'confirmed_weed', ddl: 'VARCHAR(20) NULL' },
+  { table: 'crop_images', column: 'confirmed_plant', ddl: 'VARCHAR(40) NULL' },
+  { table: 'crop_images', column: 'fruit_size_mm', ddl: 'DECIMAL(6,1) NULL' },
+  { table: 'crop_images', column: 'plant_height_cm', ddl: 'DECIMAL(7,1) NULL' },
   // what a publisher key may sign: diagnosis model packages or software releases (lib/updates.js)
   { table: 'model_publishers', column: 'purpose', ddl: "VARCHAR(10) NOT NULL DEFAULT 'model'" }
 ];

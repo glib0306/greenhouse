@@ -5,7 +5,7 @@
  * On first start a private certificate authority is created in <data>/tls (10 years), then a server certificate
  * signed by it for every name and address this PC answers on: localhost, the host name, <host>.local, 127.0.0.1,
  * each LAN IPv4 address and anything listed in GHN_TLS_HOSTS. Install the CA certificate once on each client
- * (Settings -> System Info -> Download CA certificate); after that browsers and the Android app trust this server
+ * (Settings -> System Info -> Download CA certificate); after that browsers and field devices trust this server
  * without warnings, also after the server certificate is renewed.
  *
  * The server certificate is reissued (same CA) when an address is missing from it or it expires within 30 days.

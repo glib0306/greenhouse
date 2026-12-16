@@ -1,18 +1,19 @@
 import React, { useState } from 'react';
-import { Plus, Pencil, Cpu, Wifi, WifiOff, AlertOctagon, Wrench, KeyRound, Unplug, PlugZap, Eye, Layers, Activity } from 'lucide-react';
+import { Plus, Pencil, Cpu, Camera, Wifi, WifiOff, AlertOctagon, Wrench, KeyRound, Unplug, PlugZap, Eye, Layers, Activity } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { api, useApi } from '../lib/api';
 import { num, dt, d } from '../lib/format';
 import { Panel, Kpi, Async, Pill, Btn, Table, SearchBox, Select, Pager, Modal, Tabs, Src, Confirm } from '../components/ui';
+import { SensorHealthPanel } from '../components/platform';
 import { Donut, LineChart, SERIES, OTHER } from '../components/charts';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { useGreenhouses, GhSelect, METRIC } from '../components/common';
 import { DeviceControl, subtypeLabel, stateText, SUBTYPE } from '../components/DeviceControl';
 
 const TYPES = ['sensor', 'actuator', 'controller', 'pump', 'camera', 'meter', 'robot', 'other'];
-const PROTOCOLS = ['simulated', 'modbus_tcp', 'modbus_rtu', 'mqtt', 'http', 'opcua', 'serial'];
-const PROTO_NOTE: Record<string, [string, string]> = { serial: ['Adapter not implemented — use modbus_rtu for RS485 Modbus devices', '适配器未实现 — RS485 Modbus 设备请使用 modbus_rtu'] };
-const FIELD_PROTOCOLS = ['modbus_tcp', 'modbus_rtu', 'mqtt', 'opcua'];
+const PROTOCOLS = ['simulated', 'modbus_tcp', 'modbus_rtu', 'mqtt', 'http', 'opcua', 'serial', 'camera'];
+const PROTO_NOTE: Record<string, [string, string]> = { serial: ['text lines over USB / RS232', 'USB / RS232 文本行'], camera: ['IP camera still images', 'IP 摄像头抓图'] };
+const FIELD_PROTOCOLS = ['modbus_tcp', 'modbus_rtu', 'mqtt', 'opcua', 'serial', 'camera'];
 
 /** Address format and a register_map example for each protocol (shown under the form fields). */
 const PROTO_HELP: Record<string, { address: [string, string]; map?: string }> = {
@@ -26,7 +27,10 @@ const PROTO_HELP: Record<string, { address: [string, string]; map?: string }> = 
     map: '{"broker":"mqtt://192.168.1.10:1883","max_age_s":60,"read":[{"metric":"temperature","topic":"gh01/z1/th1","json_path":"temp","unit":"°C"}],"write":{"topic":"gh01/fan1/set","values":{"on":"ON","off":"OFF"}}}' },
   opcua: { address: ['Not used — endpoint is register_map.endpoint', '不使用 — 端点取自 register_map.endpoint'],
     map: '{"endpoint":"opc.tcp://192.168.1.20:4840","read":[{"metric":"temperature","node_id":"ns=2;s=GH01.Z1.Temp","unit":"°C"}],"write":{"node_id":"ns=2;s=GH01.Fan1.Cmd","data_type":"Boolean"}}' },
-  serial: { address: ['—', '—'] }
+  serial: { address: ['Serial port, e.g. COM5 or /dev/ttyUSB0 (USB-serial instrument, Arduino, ESP32). RS485 Modbus devices: use modbus_rtu', '串口，如 COM5 或 /dev/ttyUSB0（USB 串口仪表、Arduino、ESP32）。RS485 Modbus 设备请用 modbus_rtu'],
+    map: '{"baud":9600,"poll":"READ\\r\\n","format":"kv","fields":[{"metric":"temperature","key":"T","unit":"°C"},{"metric":"humidity","key":"H","unit":"%"}],"write":{"on":"RELAY ON\\r\\n","off":"RELAY OFF\\r\\n"}}' },
+  camera: { address: ['Snapshot URL of the IP camera (one JPEG/PNG still image, max 1 MB), e.g. http://192.168.1.64/ISAPI/Streaming/channels/102/picture. RTSP video streams are not supported. Login: GHN_CAMERA_USERNAME / GHN_CAMERA_PASSWORD on the server (HTTP Basic).', 'IP 摄像头的抓图 URL（单张 JPEG/PNG，最大 1 MB），如 http://192.168.1.64/ISAPI/Streaming/channels/102/picture。不支持 RTSP 视频流。登录：在服务器上设置 GHN_CAMERA_USERNAME / GHN_CAMERA_PASSWORD（HTTP Basic）。'],
+    map: '{"interval_min":60,"hours":[6,20],"analyse":true}' }
 };
 
 function TestConnection({ id }: { id: number }) {
@@ -38,12 +42,88 @@ function TestConnection({ id }: { id: number }) {
     {res && <div className="tile mt" style={{ flexBasis: '100%', borderColor: res.ok ? 'var(--good)' : 'var(--critical)' }}>
       <b>{res.ok ? L('Device answered', '设备已响应') : L('No valid answer', '无有效响应')}</b>{res.ms !== undefined && <span className="dim"> · {res.ms} ms</span>}
       {res.ok && res.readings && res.readings.length > 0 && <div style={{ marginTop: 4 }}>{res.readings.map((r: any) => <span key={r.metric} style={{ marginRight: 14 }}>{r.metric} = <b>{r.value}</b> {r.unit}</span>)}</div>}
-      {res.ok && res.readings && res.readings.length === 0 && <div className="dim" style={{ marginTop: 4 }}>{L('Connected; no read entries configured (actuator).', '已连接；未配置读取项（执行器）。')}</div>}
+      {res.ok && res.readings && res.readings.length === 0 && res.protocol !== 'camera' && <div className="dim" style={{ marginTop: 4 }}>{L('Connected; no read entries configured (actuator).', '已连接；未配置读取项（执行器）。')}</div>}
       {res.note && <div className="dim" style={{ marginTop: 4 }}>{res.note}</div>}
+      {res.ok && res.image && <img src={res.image} alt="" style={{ display: 'block', maxWidth: 360, maxHeight: 240, marginTop: 6, borderRadius: 6 }} />}
       {!res.ok && <div className="down" style={{ marginTop: 4, whiteSpace: 'normal' }}>{res.error}</div>}
-      <div className="dim" style={{ fontSize: 12, marginTop: 4 }}>{L('One read only; nothing is stored. The engine polls the device every tick.', '仅读取一次，不保存数据。引擎每个周期轮询该设备。')}</div>
+      {res.protocol !== 'camera' && <div className="dim" style={{ fontSize: 12, marginTop: 4 }}>{L('One read only; nothing is stored. The engine polls the device every tick.', '仅读取一次，不保存数据。引擎每个周期轮询该设备。')}</div>}
     </div>}
   </>;
+}
+
+/** Last exchanges with the device (reads, writes, pushes) with timing and errors; kept in server memory. */
+function CommLog({ id }: { id: number }) {
+  const { L, can, toast } = useApp();
+  const [errors, setErrors] = useState(false); const [dir, setDir] = useState('');
+  const q = useApi<any>('/devices/' + id + '/comm-log?limit=100' + (errors ? '&errors=1' : '') + (dir ? '&dir=' + dir : ''), { refreshMs: 5000 });
+  const DIR: Record<string, [string, string]> = { read: ['Read', '读取'], write: ['Write', '写入'], push: ['Push', '推送'] };
+  const lt = (s: string | null) => s ? new Date(s).toLocaleTimeString() : '—';
+  const clear = async () => { try { await api('/devices/' + id + '/comm-log', { method: 'DELETE' }); q.reload(true); toast(L('Log cleared', '日志已清空'), 'success'); } catch (e) { toast((e as Error).message, 'error'); } };
+  return <Async q={q}>{(c: any) => <>
+    <div className="row wrap" style={{ gap: 14, marginBottom: 8, fontSize: 13 }}>
+      <span>{L('OK', '成功')}: <b>{c.stats.ok}</b></span><span>{L('Failed', '失败')}: <b className={c.stats.fail ? 'down' : ''}>{c.stats.fail}</b></span>
+      <span>{L('Average', '平均')}: <b>{c.stats.avg_ms === null ? '—' : num(c.stats.avg_ms, 1) + ' ms'}</b></span>
+      <span className="dim">{L('Last OK', '最近成功')} {lt(c.stats.last_ok)} · {L('last failure', '最近失败')} {lt(c.stats.last_fail)}</span>
+      <div className="spacer" />
+      <Select value={dir} onChange={setDir} options={[{ value: '', label: L('All directions', '全部方向') }, { value: 'read', label: L('Reads', '读取') }, { value: 'write', label: L('Writes', '写入') }, { value: 'push', label: L('Pushes', '推送') }]} />
+      <label className="row" style={{ gap: 4 }}><input type="checkbox" checked={errors} onChange={(e) => setErrors(e.target.checked)} />{L('Errors only', '仅错误')}</label>
+      {can('devices:write') && <Btn size="sm" onClick={clear}>{L('Clear', '清空')}</Btn>}
+    </div>
+    <Table rows={c.entries} rowKey={(r: any, i: number) => r.at + i} empty={L('No exchanges recorded since the server started.', '自服务器启动以来无通信记录。')} columns={[
+      { key: 'at', label: L('Time', '时间'), render: (r: any) => new Date(r.at).toLocaleTimeString() },
+      { key: 'dir', label: L('Direction', '方向'), render: (r: any) => DIR[r.dir] ? L(DIR[r.dir][0], DIR[r.dir][1]) : r.dir },
+      { key: 'ok', label: L('Result', '结果'), render: (r: any) => <Pill status={r.ok ? 'good' : 'at_risk'} label={r.ok ? L('OK', '成功') : L('Failed', '失败')} /> },
+      { key: 'ms', label: 'ms', render: (r: any) => r.ms === null ? '—' : num(r.ms, 1) },
+      { key: 'detail', label: L('Data / error', '数据 / 错误'), render: (r: any) => <span style={{ whiteSpace: 'normal', fontSize: 12.5 }}>{r.detail}{r.error && <span className="down">{r.detail ? ' — ' : ''}{r.error}</span>}</span> }]} />
+    <div className="dim" style={{ fontSize: 12, marginTop: 6 }}>{L('The last ' + c.kept + ' exchanges per device, kept in memory since ' + lt(c.stats.since) + '; cleared when the server restarts.', '每台设备保留最近 ' + c.kept + ' 次通信，自 ' + lt(c.stats.since) + ' 起保存在内存中；服务器重启后清空。')}</div>
+  </>}</Async>;
+}
+
+/** Stored communication history (IOT-010): failures, recoveries and hourly counters, kept for retention.days. */
+function CommHistory({ id }: { id: number }) {
+  const { L } = useApp();
+  const [days, setDays] = useState('7');
+  const q = useApi<any>('/devices/' + id + '/comm-history?days=' + days, { deps: [days] });
+  return <div className="mt">
+    <div className="row" style={{ marginBottom: 8, gap: 8 }}><b>{L('Stored history', '历史记录')}</b><div className="spacer" />
+      <Select value={days} onChange={setDays} options={[['1', L('24 hours', '24 小时')], ['7', L('7 days', '7 天')], ['30', L('30 days', '30 天')], ['90', L('90 days', '90 天')]].map((o) => ({ value: o[0], label: o[1] }))} /></div>
+    <Async q={q}>{(h: any) => <>
+      <div className="row wrap" style={{ gap: 14, marginBottom: 8, fontSize: 13 }}>
+        <span>{L('OK', '成功')}: <b>{num(h.totals.ok, 0)}</b></span><span>{L('Failed', '失败')}: <b className={h.totals.fail ? 'down' : ''}>{num(h.totals.fail, 0)}</b>{h.totals.fail_pct !== null && <span className="dim"> ({num(h.totals.fail_pct, 1)} %)</span>}</span>
+        <span>{L('Average', '平均')}: <b>{h.totals.avg_ms === null ? '—' : num(h.totals.avg_ms, 1) + ' ms'}</b></span><span>{L('Outages recovered', '已恢复中断')}: <b>{h.totals.outages}</b></span>
+      </div>
+      {h.hourly.length > 1 && <LineChart x={h.hourly.map((r: any) => String(r.hour).slice(5, 13).replace('T', ' ') + 'h')} series={[{ name: L('Failures', '失败'), color: 'var(--critical)', values: h.hourly.map((r: any) => r.fail) }, { name: L('OK', '成功'), color: SERIES[0], values: h.hourly.map((r: any) => r.ok) }]} height={160} />}
+      <Table rows={h.events} rowKey={(r: any, i: number) => r.at + r.kind + i} empty={L('No failures stored in this period.', '此期间无失败记录。')} columns={[
+        { key: 'at', label: L('Time', '时间'), render: (r: any) => dt(r.at) },
+        { key: 'kind', label: L('Event', '事件'), render: (r: any) => <Pill status={r.kind === 'error' ? 'at_risk' : 'good'} label={r.kind === 'error' ? L('Failure', '失败') : L('Recovered', '恢复')} /> },
+        { key: 'repeats', label: L('Count', '次数'), render: (r: any) => r.repeats },
+        { key: 'dir', label: L('Direction', '方向'), render: (r: any) => r.dir || '—' },
+        { key: 'error', label: L('Error / detail', '错误 / 详情'), render: (r: any) => <span style={{ whiteSpace: 'normal', fontSize: 12.5 }}>{r.error ? <span className="down">{r.error}</span> : r.detail}</span> }]} />
+      <div className="dim" style={{ fontSize: 12, marginTop: 6 }}>{L('Stored in the database: at most one failure row per minute (Count = failures it stands for), a row when the device answers again, and hourly totals. Kept for the data retention period.', '保存在数据库中：每分钟最多一条失败记录（次数 = 其代表的失败次数），设备恢复应答时记一条，并按小时汇总。保留期同数据保留设置。')}</div>
+    </>}</Async>
+  </div>;
+}
+
+/** IP camera: capture a photo now and show the latest photos it stored in Crop Vision. */
+function CameraPhotos({ id, canWrite }: { id: number; canWrite: boolean }) {
+  const { L, toast } = useApp();
+  const q = useApi<any>('/vision/images?device_id=' + id);
+  const [busy, setBusy] = useState(false);
+  const shoot = async () => {
+    setBusy(true);
+    try { const r = await api<any>('/devices/' + id + '/capture', { method: 'POST' }); toast(L('Photo #' + r.id + ' stored', '照片 #' + r.id + ' 已保存') + (r.analysis ? ' · ' + L('canopy', '冠层') + ' ' + num(r.analysis.canopy_pct, 1) + ' %' : r.analysis_error ? ' · ' + r.analysis_error : ''), 'success'); q.reload(true); }
+    catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
+  };
+  return <div className="mt">
+    <div className="row" style={{ marginBottom: 8 }}><b>{L('Photos from this camera', '此摄像头的照片')}</b><div className="spacer" />{canWrite && <Btn size="sm" kind="accent" icon={<Camera size={14} />} busy={busy} onClick={shoot}>{L('Capture now', '立即抓拍')}</Btn>}</div>
+    <Async q={q}>{(c: any) => c.rows.length ? <Table rows={c.rows.slice(0, 10)} columns={[
+      { key: 'taken_at', label: L('Taken', '拍摄时间'), render: (r: any) => dt(r.taken_at) },
+      { key: 'size', label: L('Size', '尺寸'), render: (r: any) => r.width ? r.width + '×' + r.height : '—' },
+      { key: 'canopy_pct', label: L('Canopy', '冠层'), render: (r: any) => r.canopy_pct === null ? '—' : num(r.canopy_pct, 1) + ' %' },
+      { key: 'symptom_pct', label: L('Symptoms', '症状'), render: (r: any) => r.symptom_pct === null ? '—' : num(r.symptom_pct, 1) + ' %' + (r.top_class ? ' · ' + r.top_class : '') },
+      { key: 'id', label: '', render: (r: any) => <a href={'/vision?image=' + r.id}>{L('Open in Crop Vision', '在作物视觉中打开')}</a> }]} />
+      : <div className="dim">{L('No photos yet. Set interval_min in the options to capture on a schedule, or use Capture now.', '暂无照片。在选项中设置 interval_min 可定时抓拍，或点击立即抓拍。')}</div>}</Async>
+  </div>;
 }
 
 function DeviceDetail({ id, onClose, onChanged }: { id: number; onClose: () => void; onChanged: () => void }) {
@@ -85,8 +165,13 @@ function DeviceDetail({ id, onClose, onChanged }: { id: number; onClose: () => v
             {can('devices:write') && x.protocol === 'http' && <Btn size="sm" icon={<KeyRound size={14} />} onClick={() => setConfirmKey(true)}>{x.has_api_key ? L('Rotate API key', '更换 API 密钥') : L('Generate API key', '生成 API 密钥')}</Btn>}
           </div>
           {key && <div className="tile mt" style={{ borderColor: 'var(--warning)' }}><b>{L('Device API key (shown once):', '设备 API 密钥（仅显示一次）：')}</b><code style={{ display: 'block', marginTop: 6, wordBreak: 'break-all', userSelect: 'all' }}>{key}</code><span className="dim" style={{ fontSize: 12.5 }}>{L('Send it in the X-Device-Key header to POST /api/ingest.', '设备在 X-Device-Key 请求头中携带该密钥调用 POST /api/ingest。')}</span></div>}
-          <div className="mt"><Tabs value={tab} onChange={setTab} tabs={[{ key: 'readings', label: L('Readings', '读数') }, { key: 'commands', label: L('Command Log', '命令记录') }]} /></div>
-          {tab === 'readings' && <>
+          {x.protocol === 'camera' && <CameraPhotos id={id} canWrite={can('devices:write')} />}
+          {x.subtype === 'watchdog' && <HeartbeatInfo id={id} />}
+          <div className="mt"><Tabs value={x.protocol === 'camera' ? 'comm' : tab} onChange={setTab} tabs={(x.protocol === 'camera' ? [] : [{ key: 'readings', label: L('Readings', '读数') }, { key: 'commands', label: L('Command Log', '命令记录') }]).concat([{ key: 'comm', label: L('Communication', '通信记录') }, { key: 'service', label: L('Service History', '维修记录') }])} /></div>
+          {(tab === 'comm' || (x.protocol === 'camera' && tab !== 'service')) && <CommLog id={id} />}
+          {tab === 'comm' && <CommHistory id={id} />}
+          {tab === 'service' && <ServiceHistory id={id} />}
+          {tab === 'readings' && x.protocol !== 'camera' && <>
             <div className="row" style={{ marginBottom: 8 }}><Select value={hours} onChange={setHours} options={[{ value: '6', label: L('Last 6 h', '近6小时') }, { value: '24', label: L('Last 24 h', '近24小时') }, { value: '168', label: L('Last 7 days', '近7天') }]} /><span className="dim" style={{ fontSize: 12.5 }}>{L('Only readings that passed range validation are plotted.', '仅绘制通过范围校验的读数。')}</span></div>
             <Async q={rd}>{() => Object.keys(series).length ? <div className="grid" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))' }}>{Object.keys(series).map((m) => { const def = METRIC[m]; const rows = series[m]; return <div key={m} className="tile"><div className="row" style={{ marginBottom: 6 }}><b>{def ? (lang === 'zh' ? def.zh : def.en) : m}</b><div className="spacer" /><Src source={rows[rows.length - 1].source} /></div><LineChart height={170} x={rows.map((r: any) => r.recorded_at)} xFormat={(s) => String(s).slice(11, 16)} series={[{ name: def ? (lang === 'zh' ? def.zh : def.en) : m, color: 'var(--s1)', values: rows.map((r: any) => Number(r.value)) }]} unit={rows[0].unit} markers={false} digits={def ? def.digits : 1} /></div>; })}</div> : <div className="empty">{L('No readings in this period (actuators report state, not readings).', '该期间无读数（执行器仅上报状态）。')}</div>}</Async>
           </>}
@@ -96,6 +181,34 @@ function DeviceDetail({ id, onClose, onChanged }: { id: number; onClose: () => v
       }}</Async>
     </Modal>
   );
+}
+
+/** Work orders, parts, preventive plans and lifecycle of one device (GET /devices/:id/service-history). */
+function ServiceHistory({ id }: { id: number }) {
+  const { L } = useApp();
+  const q = useApi<any>('/devices/' + id + '/service-history');
+  return <Async q={q}>{(h) => <>
+    <div className="row wrap" style={{ gap: 18, fontSize: 13, marginBottom: 8 }}>
+      <span>{L('Work orders', '工单')}: <b>{h.totals.orders}</b> ({L('breakdowns', '故障')} {h.totals.corrective})</span>
+      <span>{L('Downtime', '停机')}: <b>{num(h.totals.downtime_hours, 1)} h</b></span><span>{L('Cost', '费用')}: <b>{num(h.totals.cost, 0)}</b></span>
+      <span>MTBF: <b>{h.totals.mtbf_days === null ? '—' : num(h.totals.mtbf_days, 1) + ' d'}</b></span>
+      <span>{L('Age', '使用年限')}: <b>{h.device.age_years === null ? '—' : num(h.device.age_years, 1) + ' y'}</b>{h.device.expected_life_years ? ' / ' + num(h.device.expected_life_years, 1) + ' y' : ''}</span>
+    </div>
+    <Table rows={h.orders} columns={[{ key: 'wo_no', label: L('Work order', '工单'), render: (r: any) => <b>{r.wo_no}</b> }, { key: 'created_at', label: L('Opened', '开立'), render: (r: any) => dt(r.created_at) }, { key: 'mtype', label: L('Type', '类型'), render: (r: any) => <span className="tag">{r.mtype}</span> }, { key: 'issue', label: L('Issue', '问题') }, { key: 'technician_name', label: L('Technician', '技术员'), render: (r: any) => r.technician_name || '—' }, { key: 'parts', label: L('Parts', '备件'), num: true }, { key: 'downtime_hours', label: L('Downtime h', '停机 h'), num: true, render: (r: any) => num(r.downtime_hours, 1) }, { key: 'cost', label: L('Cost', '费用'), num: true, render: (r: any) => num(r.cost, 0) }, { key: 'status', label: L('Status', '状态'), render: (r: any) => <Pill status={r.status} /> }]} />
+    {h.plans.length > 0 && <p className="dim" style={{ fontSize: 12.5 }}>{L('Preventive plans', '预防性维护')}: {h.plans.map((p: any) => p.task + ' (' + L('next ', '下次 ') + String(p.next_due).slice(0, 10) + ')').join(' · ')}</p>}
+  </>}</Async>;
+}
+
+/** Server heartbeat delivered to this watchdog device (cps/heartbeat.js). */
+function HeartbeatInfo({ id }: { id: number }) {
+  const { L } = useApp();
+  const q = useApi<any>('/cps/heartbeat', { refreshMs: 5000 });
+  return <Async q={q}>{(h) => { const e = (h.devices || []).filter((x: any) => x.device_id === id)[0];
+    return <div className="tile mt" style={{ fontSize: 13 }}>
+      <b>{L('Server heartbeat', '服务器心跳')}</b>: {h.enabled ? L('every ', '每 ') + h.period_s + ' s' : L('off (Settings → Costs & Budgets)', '已关闭（设置 → 成本与预算）')}
+      {e && <> · {e.pull ? L('sent with each command poll', '随每次命令轮询下发') : <>{L('last delivered', '最近送达')} {e.last_ok_at ? e.last_ok_at.slice(11, 19) + ' (' + e.last_seq + ')' : '—'}{e.fails ? <span className="down"> · {e.fails} {L('failed', '次失败')}: {e.last_error}</span> : null}</>}</>}
+      <div className="dim" style={{ marginTop: 4 }}>{L('Program the controller to ignore server commands and run its local safe program when the counter has not changed for ', '请在控制器中编程：计数在 ')}{h.recommended_timeout_s || '—'} s{L('.', ' 秒内未变化时，忽略服务器命令并运行本地安全程序。')}</div>
+    </div>; }}</Async>;
 }
 
 export default function Equipment() {
@@ -118,6 +231,8 @@ export default function Equipment() {
       hint: (v: any) => { const h = PROTO_HELP[v.protocol]; return h && h.map ? <>{L('Example', '示例')}: <code style={{ wordBreak: 'break-all' }}>{h.map}</code><br />{L('Credentials never go here: set GHN_MQTT_USERNAME/PASSWORD or GHN_OPCUA_USERNAME/PASSWORD on the server. Checked when saved.', '凭据不可写在此处：请在服务器上设置 GHN_MQTT_USERNAME/PASSWORD 或 GHN_OPCUA_USERNAME/PASSWORD。保存时会校验。')}</> : ''; } },
     { name: 'manufacturer', label: L('Manufacturer', '厂商') }, { name: 'model', label: L('Model', '型号') }, { name: 'serial_no', label: L('Serial no.', '序列号') },
     { name: 'install_date', label: L('Install date', '安装日期'), type: 'date' }, { name: 'calibration_due', label: L('Calibration due', '校准到期'), type: 'date' },
+    { name: 'poll_interval_s', label: L('Read every (s)', '读取间隔（秒）'), type: 'number', hint: L('Empty: every engine cycle (5 s). Longer for slow meters or metered links; offline after 3 missed reads.', '空：每个引擎周期（5 秒）。慢速仪表或计量链路可设更长；连续 3 次读取失败判为离线。') },
+    { name: 'expected_life_years', label: L('Expected life (years)', '预期寿命（年）'), type: 'number' }, { name: 'replacement_cost', label: L('Replacement cost', '更换成本'), type: 'number' }, { name: 'retired_on', label: L('Retired on', '退役日期'), type: 'date' },
     { name: 'pos_x', label: L('Position X (m)', '位置 X (m)'), type: 'number' }, { name: 'pos_y', label: L('Position Y (m)', '位置 Y (m)'), type: 'number' }, { name: 'pos_z', label: L('Height Z (m)', '高度 Z (m)'), type: 'number' },
     { name: 'is_critical', label: L('Critical device', '关键设备'), type: 'bool' },
     { name: 'valid_ranges', label: L('Valid ranges (override, JSON)', '有效范围（覆盖，JSON）'), type: 'textarea', rows: 2, showIf: (v: any) => v.device_type === 'sensor' || v.device_type === 'meter',
@@ -159,6 +274,7 @@ export default function Equipment() {
             return <Donut data={top.map((t: any, i: number) => ({ label: t.device_type, value: t.n, color: SERIES[i] })).concat(rest ? [{ label: L('Other', '其他'), value: rest, color: OTHER }] : [])} center={s.by_status.total} sub={L('devices', '台设备')} size={160} />; }}</Async>
         </Panel>
       </div>
+      {can('devices:read') && <SensorHealthPanel />}
       {open !== null && <DeviceDetail id={open} onClose={() => setOpen(null)} onChanged={() => q.reload(true)} />}
       {form && <ResourceForm title={form.id ? L('Edit Device', '编辑设备') + ' ' + form.code : L('Register Device', '注册设备')} path="/devices" id={form.id} fields={fields} initial={form} onClose={() => setForm(null)} onSaved={() => { q.reload(); stats.reload(); }} />}
     </>

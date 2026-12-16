@@ -4,7 +4,8 @@ import { Sprout, HeartPulse, Zap, Droplet, Cloud, Bell, Flame, Snowflake, Fan, P
 import { useApp } from '../lib/app';
 import { useApi, useLive } from '../lib/api';
 import { num, pct, dt, time, signed } from '../lib/format';
-import { Panel, Kpi, Async, Pill, Bar, DemoBanner, Src } from '../components/ui';
+import { Panel, Kpi, Async, Pill, Bar, DemoBanner, Src, Tabs } from '../components/ui';
+import { ExecutiveDashboard } from '../components/executive';
 import { LineChart, Donut } from '../components/charts';
 import { useGreenhouses, GhSelect, EnvVal, METRIC } from '../components/common';
 import Twin3D from '../components/Twin3D';
@@ -18,6 +19,21 @@ function Clock() {
 }
 
 export default function Dashboard() {
+  const { L } = useApp();
+  const [view, setViewS] = useState('operations');
+  React.useEffect(() => { try { const v = localStorage.getItem('ghn.dash.view'); if (v === 'executive') setViewS(v); } catch (e) { /* private mode */ } }, []);
+  const setView = (v: string) => { setViewS(v); try { localStorage.setItem('ghn.dash.view', v); } catch (e) { /* private mode */ } };
+  const tabs = <Tabs value={view} onChange={setView} tabs={[{ key: 'operations', label: L('Operations', '运营') }, { key: 'executive', label: L('Executive', '管理层') }]} />;
+  if (view === 'executive') return <>
+    <div className="page-head"><h1 className="page-title">{L('Executive Dashboard', '管理层仪表盘')}</h1><div className="spacer" /><Clock /></div>
+    <DemoBanner />
+    {tabs}
+    <ExecutiveDashboard />
+  </>;
+  return <OperationsDashboard tabs={tabs} />;
+}
+
+function OperationsDashboard({ tabs }: { tabs: React.ReactNode }) {
   const { L, lang, units } = useApp();
   const ghs = useGreenhouses();
   const dash = useApi<any>('/dashboard', { refreshMs: 30000 });
@@ -35,6 +51,7 @@ export default function Dashboard() {
     <>
       <div className="page-head"><h1 className="page-title">{L('Smart Greenhouse Operations Dashboard', '智慧温室运营仪表盘')}</h1><div className="spacer" /><GhSelect list={ghs.list} value={gid} onChange={ghs.setSel} /><Clock /></div>
       <DemoBanner />
+      {tabs}
       <Async q={dash}>{(d) => {
         const r = d.resources || {};
         const delta = (k: string) => r[k] && r[k].yesterday ? 100 * (r[k].today - r[k].yesterday) / r[k].yesterday : null;

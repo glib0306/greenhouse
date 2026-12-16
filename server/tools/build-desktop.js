@@ -145,6 +145,19 @@ async function pack() {
   const builder = require('electron-builder');
   const electronVersion = JSON.parse(fs.readFileSync(path.join(NM, 'electron', 'package.json'), 'utf8')).version;
   log('electron-builder (electron ' + electronVersion + ', offline) ...');
+  const win = { icon: path.join(ROOT, 'client', 'desktop', 'assets', 'icon.png'), artifactName: '${productName}-Setup-${version}.${ext}', requestedExecutionLevel: 'asInvoker' };
+  // Windows code signing (Authenticode) when a certificate is given: GHN_SIGN_PFX=<.pfx file>, GHN_SIGN_PASSWORD, and
+  // GHN_SIGN_TIMESTAMP=<RFC 3161 server URL> (needs internet while building; without it the signature is not valid after
+  // the certificate expires). Every .exe and the installers are signed with SHA-256.
+  if (process.env.GHN_SIGN_PFX) {
+    if (!fs.existsSync(process.env.GHN_SIGN_PFX)) throw new Error('GHN_SIGN_PFX: file not found');
+    win.certificateFile = path.resolve(process.env.GHN_SIGN_PFX);
+    win.certificatePassword = process.env.GHN_SIGN_PASSWORD || '';
+    win.signingHashAlgorithms = ['sha256'];
+    if (process.env.GHN_SIGN_TIMESTAMP) win.rfc3161TimeStampServer = process.env.GHN_SIGN_TIMESTAMP;
+    else process.env.ELECTRON_BUILDER_OFFLINE = 'true'; // signtool without /tr: no internet needed
+    log('Authenticode signing with ' + path.basename(win.certificateFile) + (process.env.GHN_SIGN_TIMESTAMP ? ', timestamp ' + process.env.GHN_SIGN_TIMESTAMP : ', no timestamp'));
+  }
   const files = await builder.build({
     projectDir: APP,
     targets: builder.Platform.WINDOWS.createTarget(['nsis', 'portable', 'dir'], builder.Arch.x64),
@@ -159,7 +172,7 @@ async function pack() {
       asar: true,
       files: ['**/*'],
       extraResources: [{ from: SERVER, to: 'server', filter: ['**/*'] }],
-      win: { icon: path.join(ROOT, 'client', 'desktop', 'assets', 'icon.png'), artifactName: '${productName}-Setup-${version}.${ext}', requestedExecutionLevel: 'asInvoker' },
+      win: win,
       nsis: {
         oneClick: false, perMachine: false, allowElevation: true, allowToChangeInstallationDirectory: true,
         createDesktopShortcut: true, createStartMenuShortcut: true, shortcutName: 'Greenhouse IIMS',

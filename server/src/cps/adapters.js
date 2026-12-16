@@ -19,13 +19,25 @@ class NotImplementedAdapter {
 
 /** Simulated adapter: reads from / writes to the physics model (engine supplies the model). */
 class SimulatedAdapter {
-  constructor(getSim) { this.getSim = getSim; this.disconnected = new Set(); }
+  constructor(getSim) { this.getSim = getSim; this.disconnected = new Set(); this.faults = new Map(); }
+  /** Test faults on a simulated sensor: stuck (frozen value), drift (offset growing 0.05 per read), spike (a wrong but plausible value
+   *  every 5th read) or noise (large random error). Used to try the sensor fault detection (lib/sensorHealth.js). */
+  setFault(id, type) { if (!type || type === 'none') this.faults.delete(id); else this.faults.set(id, { type: type, n: 0, frozen: null }); }
+  _fault(id, metric, v) {
+    const f = this.faults.get(id); if (!f || typeof v !== 'number') return v;
+    if (f.type === 'stuck') { f.frozen = f.frozen || {}; if (f.frozen[metric] === undefined) f.frozen[metric] = v; return f.frozen[metric]; }
+    if (f.type === 'drift') return v + 0.05 * f.n * (Math.abs(v) > 100 ? 20 : 1);
+    if (f.type === 'spike') { if (f.n % 5 !== 4) return v; if (Math.abs(v) > 100) return v * 0.6; return v > 50 ? v - Math.max(8, v * 0.25) : v + Math.max(8, Math.abs(v) * 0.25); } // wrong but inside the valid range
+    if (f.type === 'noise') return v + (Math.random() - 0.5) * Math.max(4, Math.abs(v) * 0.3);
+    return v;
+  }
   read(device) {
     if (this.disconnected.has(device.id)) return Promise.reject(new Error('Simulated communication loss'));
     const sim = this.getSim(device.greenhouse_id);
     if (!sim) return Promise.reject(new Error('No simulation model for greenhouse'));
     const metrics = SENSOR_METRICS[device.subtype] || [];
-    return Promise.resolve(metrics.map(function (m) { return { metric: m[0], value: sim.s[m[0]], unit: m[1] }; }));
+    const self = this, f = this.faults.get(device.id); if (f) f.n++;
+    return Promise.resolve(metrics.map(function (m) { return { metric: m[0], value: self._fault(device.id, m[0], sim.s[m[0]]), unit: m[1] }; }));
   }
   write(device) {
     if (this.disconnected.has(device.id)) return Promise.reject(new Error('Simulated communication loss'));
@@ -112,8 +124,8 @@ function createAdapters(getSim) {
     modbus_rtu: new LazyAdapter(function () { return new (require('./modbusRtuAdapter').ModbusRtuAdapter)(); }),
     mqtt: new LazyAdapter(function () { return new (require('./mqttAdapter').MqttAdapter)(); }),
     opcua: new LazyAdapter(function () { return new (require('./opcuaAdapter').OpcUaAdapter)(); }),
-    // RS485 field buses are served by modbus_rtu; raw ASCII serial protocols are device-specific.
-    serial: new NotImplementedAdapter('Raw serial (use modbus_rtu for RS485 Modbus devices)')
+    // text lines over USB / RS232 (serialAdapter.js); RS485 Modbus devices use modbus_rtu
+    serial: new LazyAdapter(function () { return new (require('./serialAdapter').SerialLineAdapter)(); })
   };
 }
 
@@ -132,6 +144,7 @@ function validateDevice(protocol, registerMap) {
   if (protocol === 'modbus_tcp' || protocol === 'modbus_rtu') codec.validate(map, protocol);
   else if (protocol === 'mqtt') require('./mqttAdapter').validate(map);
   else if (protocol === 'opcua') require('./opcuaAdapter').validate(map);
+  else if (protocol === 'serial') require('./serialAdapter').validate(map);
 }
 
 module.exports = { createAdapters: createAdapters, closeAll: closeAll, validateDevice: validateDevice, ModbusTcpAdapter: ModbusTcpAdapter };

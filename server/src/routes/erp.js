@@ -10,6 +10,7 @@ const { mount, coerce } = require('../lib/resource');
 const { money, erpSettings, nextDocNo, attendanceHours, computePayroll, insertRow, updateRow } = require('../lib/erp');
 const chain = require('../lib/chain');
 const { checkLookup } = require('../lib/lookups');
+const fx = require('../lib/fx');
 const db = require('../db');
 
 const r = new Router();
@@ -26,16 +27,21 @@ const ymd = function (v) { return v instanceof Date ? db.formatDate(v).slice(0, 
 const defs = {
   customers: {
     table: 'customers', perm: 'sales', search: ['t.code', 't.name', 't.name_zh', 't.contact'], filters: { customer_type: 't.customer_type', status: 't.status' }, order: 't.code',
-    select: "SELECT t.*, (SELECT IFNULL(SUM(i.total - i.paid_amount),0) FROM invoices i WHERE i.customer_id=t.id AND i.kind='ar' AND i.status IN ('open','partial')) AS balance, " +
-      "(SELECT IFNULL(SUM(i.subtotal),0) FROM invoices i WHERE i.customer_id=t.id AND i.kind='ar' AND i.status<>'cancelled' AND i.issue_date >= DATE_SUB(CURDATE(), INTERVAL 365 DAY)) AS revenue_12m FROM customers t",
-    fields: { code: S({ required: true, max: 40 }), name: S({ required: true, max: 150 }), name_zh: S({ max: 150 }), customer_type: E(['wholesale', 'retail', 'farm', 'restaurant', 'export', 'other']), contact: S(), phone: S({ max: 40 }), email: S({ max: 150 }), address: S(), country: S({ max: 80 }), credit_limit: N({ min: 0 }), payment_terms_days: I({ min: 0 }), status: E(['active', 'inactive']) }
+    select: "SELECT t.*, (SELECT IFNULL(SUM((i.total - i.paid_amount) * i.fx_rate),0) FROM invoices i WHERE i.customer_id=t.id AND i.kind='ar' AND i.status IN ('open','partial')) AS balance, " +
+      "(SELECT IFNULL(SUM(i.subtotal * i.fx_rate),0) FROM invoices i WHERE i.customer_id=t.id AND i.kind='ar' AND i.status<>'cancelled' AND i.issue_date >= DATE_SUB(CURDATE(), INTERVAL 365 DAY)) AS revenue_12m FROM customers t",
+    fields: { code: S({ required: true, max: 40 }), name: S({ required: true, max: 150 }), name_zh: S({ max: 150 }), customer_type: E(['wholesale', 'retail', 'farm', 'restaurant', 'export', 'other']), contact: S(), phone: S({ max: 40 }), email: S({ max: 150 }), address: S(), country: S({ max: 80 }), credit_limit: N({ min: 0 }), payment_terms_days: I({ min: 0 }), status: E(['active', 'inactive']), currency: S({ max: 3 }) },
+    beforeSave: async function (d) { if (d.currency !== undefined) d.currency = d.currency ? await fx.pick(db.query, d.currency) : null; }
   },
   expenses: {
     table: 'expenses', perm: 'finance', search: ['t.exp_no', 't.description'], filters: { category: 't.category', greenhouse_id: 't.greenhouse_id' }, order: 't.exp_date DESC, t.id DESC',
     select: 'SELECT t.*, g.code AS greenhouse_code, s.name AS supplier_name FROM expenses t LEFT JOIN greenhouses g ON g.id=t.greenhouse_id LEFT JOIN suppliers s ON s.id=t.supplier_id',
-    fields: { exp_date: D({ required: true }), category: S({ required: true, max: 40 }), description: S({ required: true, max: 200 }), amount: N({ required: true, min: 0.01 }), greenhouse_id: I(), supplier_id: I() },
+    fields: { exp_date: D({ required: true }), category: S({ required: true, max: 40 }), description: S({ required: true, max: 200 }), amount: N({ required: true, min: 0.01 }), greenhouse_id: I(), supplier_id: I(), currency: S({ max: 3 }) },
     beforeSave: async function (d, req, ex) {
       await checkLookup('expense_category', d.category, 'category', ex && ex.category);
+      // Currency: as entered, else unchanged, else the supplier's, else base; rate of the expense date
+      const sup = d.supplier_id ? await db.one('SELECT currency FROM suppliers WHERE id=?', [d.supplier_id]) : null;
+      d.currency = await fx.pick(db.query, d.currency || (ex && ex.currency), sup && sup.currency);
+      d.fx_rate = await fx.rateOn(db.query, d.currency, d.exp_date || (ex && ex.exp_date));
       if (!ex) { d.exp_no = await nextDocNo(db.query, 'expenses', 'exp_no', 'EXP-' + year() + '-'); d.user_id = req.user.id; }
     }
   },
@@ -56,7 +62,7 @@ const defs = {
   },
   payments: {
     table: 'payments', perm: 'finance', readonly: true, search: ['t.pay_no', 't.reference', 'i.inv_no'], filters: { method: 't.method', kind: 'i.kind' }, order: 't.pay_date DESC, t.id DESC',
-    select: 'SELECT t.*, i.inv_no, i.kind, IFNULL(c.name, s.name) AS party_name, u.username FROM payments t STRAIGHT_JOIN invoices i ON i.id=t.invoice_id LEFT JOIN customers c ON c.id=i.customer_id LEFT JOIN suppliers s ON s.id=i.supplier_id LEFT JOIN users u ON u.id=t.user_id',
+    select: 'SELECT t.*, i.inv_no, i.kind, i.currency, IFNULL(c.name, s.name) AS party_name, u.username FROM payments t STRAIGHT_JOIN invoices i ON i.id=t.invoice_id LEFT JOIN customers c ON c.id=i.customer_id LEFT JOIN suppliers s ON s.id=i.supplier_id LEFT JOIN users u ON u.id=t.user_id',
     fields: {}
   },
   invoices: {
@@ -140,9 +146,14 @@ function requireStatus(doc, allowed, action) {
 /* ============================ Sales ============================ */
 async function soHeader(b, isCreate) {
   const s = await erpSettings(db.query);
+  const customerId = coerce('customer_id', { type: 'int', required: true }, b.customer_id);
+  const orderDate = coerce('order_date', { type: 'date', required: isCreate }, b.order_date) || db.today();
+  const cu = await db.one('SELECT currency FROM customers WHERE id=?', [customerId]);
+  const currency = await fx.pick(db.query, b.currency, cu && cu.currency);
   return {
-    customer_id: coerce('customer_id', { type: 'int', required: true }, b.customer_id),
-    order_date: coerce('order_date', { type: 'date', required: isCreate }, b.order_date) || db.today(),
+    customer_id: customerId,
+    order_date: orderDate,
+    currency: currency, fx_rate: await fx.rateOn(db.query, currency, orderDate),
     delivery_date: coerce('delivery_date', { type: 'date' }, b.delivery_date),
     tax_rate: b.tax_rate === undefined || b.tax_rate === '' || b.tax_rate === null ? s['erp.tax_rate'] : coerce('tax_rate', { type: 'number', min: 0, max: 100 }, b.tax_rate),
     notes: coerce('notes', { type: 'string', max: 500 }, b.notes)
@@ -187,10 +198,11 @@ r.post('/sales-orders/:id/confirm', requirePerm('sales:write'), async function (
     const so = await lockDoc(c, 'sales_orders', req.params.id);
     requireStatus(so, ['draft'], 'confirm');
     // Credit control: open receivables + this order must stay within the customer's credit limit (0 = no limit).
-    const cu = (await c.query("SELECT credit_limit, (SELECT IFNULL(SUM(total-paid_amount),0) FROM invoices WHERE customer_id=? AND kind='ar' AND status IN ('open','partial')) AS open_ar, " +
-      "(SELECT IFNULL(SUM(total),0) FROM sales_orders WHERE customer_id=? AND status IN ('confirmed','delivered') AND id<>?) AS open_so FROM customers WHERE id=?", [so.customer_id, so.customer_id, so.id, so.customer_id]))[0];
-    const limit = Number(cu.credit_limit), exposure = money(Number(cu.open_ar) + Number(cu.open_so) + Number(so.total));
-    if (limit > 0 && exposure > limit && !(req.body && req.body.override_credit === true)) throw conflict('Credit limit exceeded: exposure ' + exposure + ' > limit ' + limit);
+    // Credit limit and exposure are in the base currency.
+    const cu = (await c.query("SELECT credit_limit, (SELECT IFNULL(SUM((total-paid_amount)*fx_rate),0) FROM invoices WHERE customer_id=? AND kind='ar' AND status IN ('open','partial')) AS open_ar, " +
+      "(SELECT IFNULL(SUM(total*fx_rate),0) FROM sales_orders WHERE customer_id=? AND status IN ('confirmed','delivered') AND id<>?) AS open_so FROM customers WHERE id=?", [so.customer_id, so.customer_id, so.id, so.customer_id]))[0];
+    const limit = Number(cu.credit_limit), exposure = money(Number(cu.open_ar) + Number(cu.open_so) + Number(so.total) * Number(so.fx_rate || 1));
+    if (limit > 0 && exposure > limit && !(req.body && req.body.override_credit === true)) throw conflict('Credit limit exceeded: exposure ' + exposure + ' > limit ' + limit + ' ' + (await fx.base(c.query.bind(c))));
     await c.query("UPDATE sales_orders SET status='confirmed' WHERE id=?", [so.id]);
     // Supply check (ERP -> MES): lines not covered by traced batches, fresh stock or planned production are reported
     const f = await chain.fulfilment(c.query.bind(c), so.id);
@@ -206,9 +218,9 @@ r.post('/sales-orders/:id/confirm', requirePerm('sales:write'), async function (
 });
 
 /** Delivery: dispatches every traced batch on the order to the customer (MES traceability forward link). */
-r.post('/sales-orders/:id/deliver', requirePerm('sales:write'), async function (req) {
-  return db.transaction(async function (c) {
-    const so = await lockDoc(c, 'sales_orders', req.params.id);
+/** Deliver a confirmed sales order inside transaction c (also used when its shipment is delivered). */
+async function deliverOrder(c, req, soId) {
+    const so = await lockDoc(c, 'sales_orders', soId);
     requireStatus(so, ['confirmed'], 'deliver');
     const cust = (await c.query('SELECT name FROM customers WHERE id=?', [so.customer_id]))[0];
     const now = db.now();
@@ -221,7 +233,9 @@ r.post('/sales-orders/:id/deliver', requirePerm('sales:write'), async function (
     }
     await audit(req, 'deliver', 'sales_orders', so.id, { batches: bl.length });
     return { id: so.id, status: 'delivered', batches_dispatched: bl.length };
-  });
+}
+r.post('/sales-orders/:id/deliver', requirePerm('sales:write'), async function (req) {
+  return db.transaction(function (c) { return deliverOrder(c, req, req.params.id); });
 });
 
 r.post('/sales-orders/:id/invoice', requirePerm('sales:write'), async function (req) {
@@ -233,7 +247,8 @@ r.post('/sales-orders/:id/invoice', requirePerm('sales:write'), async function (
     const cu = (await c.query('SELECT payment_terms_days FROM customers WHERE id=?', [so.customer_id]))[0];
     const issue = db.today();
     const no = await nextDocNo(c.query.bind(c), 'invoices', 'inv_no', 'INV-' + year() + '-');
-    const ins = await insertRow(c.query.bind(c), 'invoices', { inv_no: no, kind: 'ar', customer_id: so.customer_id, sales_order_id: so.id, issue_date: issue, due_date: addDays(issue, Number(cu.payment_terms_days) || 0), subtotal: so.subtotal, tax_amount: so.tax_amount, total: so.total, status: 'open', created_by: req.user.id });
+    const cur = so.currency || await fx.base(c.query.bind(c));
+    const ins = await insertRow(c.query.bind(c), 'invoices', { inv_no: no, kind: 'ar', customer_id: so.customer_id, sales_order_id: so.id, issue_date: issue, due_date: addDays(issue, Number(cu.payment_terms_days) || 0), subtotal: so.subtotal, tax_amount: so.tax_amount, total: so.total, currency: cur, fx_rate: await fx.rateOn(c.query.bind(c), cur, issue), status: 'open', created_by: req.user.id });
     await c.query("UPDATE sales_orders SET status='invoiced' WHERE id=?", [so.id]);
     await audit(req, 'invoice', 'sales_orders', so.id, { invoice: no });
     return { id: ins.insertId, inv_no: no };
@@ -280,9 +295,9 @@ r.get('/sales/order-context', requirePerm('sales:read'), async function (req) {
   let customer = null;
   if (cid) {
     const c = await db.one("SELECT id, code, name, name_zh, credit_limit, payment_terms_days, status, " +
-      "(SELECT IFNULL(SUM(total-paid_amount),0) FROM invoices WHERE customer_id=customers.id AND kind='ar' AND status IN ('open','partial')) AS open_ar, " +
-      "(SELECT IFNULL(SUM(total-paid_amount),0) FROM invoices WHERE customer_id=customers.id AND kind='ar' AND status IN ('open','partial') AND due_date < CURDATE()) AS overdue_ar, " +
-      "(SELECT IFNULL(SUM(total),0) FROM sales_orders WHERE customer_id=customers.id AND status IN ('confirmed','delivered') AND id<>?) AS open_so FROM customers WHERE id=?", [exclude, cid]);
+      "(SELECT IFNULL(SUM((total-paid_amount)*fx_rate),0) FROM invoices WHERE customer_id=customers.id AND kind='ar' AND status IN ('open','partial')) AS open_ar, " +
+      "(SELECT IFNULL(SUM((total-paid_amount)*fx_rate),0) FROM invoices WHERE customer_id=customers.id AND kind='ar' AND status IN ('open','partial') AND due_date < CURDATE()) AS overdue_ar, " +
+      "(SELECT IFNULL(SUM(total*fx_rate),0) FROM sales_orders WHERE customer_id=customers.id AND status IN ('confirmed','delivered') AND id<>?) AS open_so FROM customers WHERE id=?", [exclude, cid]);
     if (c) {
       const limit = Number(c.credit_limit), exposure = money(Number(c.open_ar) + Number(c.open_so));
       customer = Object.assign(c, { credit_limit: limit, open_ar: Number(c.open_ar), overdue_ar: Number(c.overdue_ar), open_so: Number(c.open_so), exposure: exposure, headroom: limit > 0 ? money(limit - exposure) : null });
@@ -305,21 +320,26 @@ r.get('/sales/order-context', requirePerm('sales:read'), async function (req) {
 
 r.get('/sales/stats', requirePerm('sales:read'), async function () {
   const m = db.today().slice(0, 7) + '-01';
-  const t = await db.one("SELECT IFNULL(SUM(CASE WHEN order_date >= ? AND status<>'cancelled' THEN total END),0) AS month_orders, SUM(status IN ('draft','confirmed')) AS open_orders, SUM(status='confirmed') AS to_deliver, SUM(status='delivered') AS to_invoice FROM sales_orders", [m]);
-  const ar = await db.one("SELECT IFNULL(SUM(total-paid_amount),0) AS open_ar, IFNULL(SUM(CASE WHEN due_date < CURDATE() THEN total-paid_amount END),0) AS overdue FROM invoices WHERE kind='ar' AND status IN ('open','partial')");
-  const rev = await db.one("SELECT IFNULL(SUM(subtotal),0) AS v FROM invoices WHERE kind='ar' AND status<>'cancelled' AND issue_date >= ?", [m]);
+  const t = await db.one("SELECT IFNULL(SUM(CASE WHEN order_date >= ? AND status<>'cancelled' THEN total*fx_rate END),0) AS month_orders, SUM(status IN ('draft','confirmed')) AS open_orders, SUM(status='confirmed') AS to_deliver, SUM(status='delivered') AS to_invoice FROM sales_orders", [m]);
+  const ar = await db.one("SELECT IFNULL(SUM((total-paid_amount)*fx_rate),0) AS open_ar, IFNULL(SUM(CASE WHEN due_date < CURDATE() THEN (total-paid_amount)*fx_rate END),0) AS overdue FROM invoices WHERE kind='ar' AND status IN ('open','partial')");
+  const rev = await db.one("SELECT IFNULL(SUM(subtotal*fx_rate),0) AS v FROM invoices WHERE kind='ar' AND status<>'cancelled' AND issue_date >= ?", [m]);
   const customers = await db.one("SELECT COUNT(*) AS n FROM customers WHERE status='active'");
-  const top = await db.query("SELECT c.name, c.name_zh, SUM(i.subtotal) AS revenue FROM invoices i JOIN customers c ON c.id=i.customer_id WHERE i.kind='ar' AND i.status<>'cancelled' AND i.issue_date >= DATE_SUB(CURDATE(), INTERVAL 365 DAY) GROUP BY c.id ORDER BY revenue DESC LIMIT 6");
-  const byCrop = await db.query("SELECT IFNULL(c.name_en,'Other') AS name, c.name_zh, SUM(l.amount) AS revenue, SUM(CASE WHEN l.unit='kg' THEN l.quantity END) AS kg FROM sales_order_lines l JOIN sales_orders so ON so.id=l.sales_order_id LEFT JOIN crops c ON c.id=l.crop_id WHERE so.status IN ('confirmed','delivered','invoiced') AND so.order_date >= DATE_SUB(CURDATE(), INTERVAL 365 DAY) GROUP BY c.id ORDER BY revenue DESC");
+  const top = await db.query("SELECT c.name, c.name_zh, SUM(i.subtotal*i.fx_rate) AS revenue FROM invoices i JOIN customers c ON c.id=i.customer_id WHERE i.kind='ar' AND i.status<>'cancelled' AND i.issue_date >= DATE_SUB(CURDATE(), INTERVAL 365 DAY) GROUP BY c.id ORDER BY revenue DESC LIMIT 6");
+  const byCrop = await db.query("SELECT IFNULL(c.name_en,'Other') AS name, c.name_zh, SUM(l.amount*so.fx_rate) AS revenue, SUM(CASE WHEN l.unit='kg' THEN l.quantity END) AS kg FROM sales_order_lines l JOIN sales_orders so ON so.id=l.sales_order_id LEFT JOIN crops c ON c.id=l.crop_id WHERE so.status IN ('confirmed','delivered','invoiced') AND so.order_date >= DATE_SUB(CURDATE(), INTERVAL 365 DAY) GROUP BY c.id ORDER BY revenue DESC");
   return { month_orders: Number(t.month_orders), open_orders: Number(t.open_orders || 0), to_deliver: Number(t.to_deliver || 0), to_invoice: Number(t.to_invoice || 0), open_ar: money(ar.open_ar), overdue_ar: money(ar.overdue), month_revenue: money(rev.v), customers: customers.n, top_customers: top, by_crop: byCrop };
 });
 
 /* ============================ Purchasing ============================ */
 async function poHeader(b, isCreate) {
   const s = await erpSettings(db.query);
+  const supplierId = coerce('supplier_id', { type: 'int', required: true }, b.supplier_id);
+  const orderDate = coerce('order_date', { type: 'date', required: isCreate }, b.order_date) || db.today();
+  const su = await db.one('SELECT currency FROM suppliers WHERE id=?', [supplierId]);
+  const currency = await fx.pick(db.query, b.currency, su && su.currency);
   return {
-    supplier_id: coerce('supplier_id', { type: 'int', required: true }, b.supplier_id),
-    order_date: coerce('order_date', { type: 'date', required: isCreate }, b.order_date) || db.today(),
+    supplier_id: supplierId,
+    order_date: orderDate,
+    currency: currency, fx_rate: await fx.rateOn(db.query, currency, orderDate),
     expected_date: coerce('expected_date', { type: 'date' }, b.expected_date),
     tax_rate: b.tax_rate === undefined || b.tax_rate === '' || b.tax_rate === null ? s['erp.tax_rate'] : coerce('tax_rate', { type: 'number', min: 0, max: 100 }, b.tax_rate),
     notes: coerce('notes', { type: 'string', max: 500 }, b.notes)
@@ -330,18 +350,20 @@ r.get('/purchase-orders/:id/lines', requirePerm('purchasing:read'), async functi
   return { rows: await db.query('SELECT l.*, m.code AS material_code, m.name AS material_name, m.name_zh AS material_name_zh, m.unit, ROUND(GREATEST(0, l.quantity - l.received_qty),3) AS open_qty FROM purchase_order_lines l JOIN materials m ON m.id=l.material_id WHERE l.purchase_order_id=? ORDER BY l.id', [req.params.id]) };
 });
 
-r.post('/purchase-orders', requirePerm('purchasing:write'), async function (req) {
-  const b = req.body || {};
+/** Draft purchase order from a request body, inside transaction c (also used by requisitions). extra: more header columns. */
+async function createPurchaseOrder(c, req, b, extra) {
   const h = await poHeader(b, true); const lines = parseLines(b.lines, 'po');
   const sup = await db.one('SELECT id FROM suppliers WHERE id=?', [h.supplier_id]);
   if (!sup) throw bad('supplier_id: supplier not found', { field: 'supplier_id' });
-  return db.transaction(async function (c) {
-    const no = await nextDocNo(c.query.bind(c), 'purchase_orders', 'po_no', 'PUR-' + year() + '-');
-    const ins = await insertRow(c.query.bind(c), 'purchase_orders', Object.assign({ po_no: no, status: 'draft', created_by: req.user.id }, h, totals(lines, h.tax_rate)));
-    await insertLines(c, 'purchase_order_lines', 'purchase_order_id', ins.insertId, lines);
-    await audit(req, 'create', 'purchase_orders', ins.insertId, { po_no: no, lines: lines.length });
-    return { id: ins.insertId, po_no: no };
-  });
+  const no = await nextDocNo(c.query.bind(c), 'purchase_orders', 'po_no', 'PUR-' + year() + '-');
+  const ins = await insertRow(c.query.bind(c), 'purchase_orders', Object.assign({ po_no: no, status: 'draft', created_by: req.user.id }, h, totals(lines, h.tax_rate), extra || {}));
+  await insertLines(c, 'purchase_order_lines', 'purchase_order_id', ins.insertId, lines);
+  await audit(req, 'create', 'purchase_orders', ins.insertId, { po_no: no, lines: lines.length });
+  return { id: ins.insertId, po_no: no, currency: h.currency, fx_rate: h.fx_rate };
+}
+r.post('/purchase-orders', requirePerm('purchasing:write'), async function (req) {
+  const b = req.body || {};
+  return db.transaction(function (c) { return createPurchaseOrder(c, req, b); });
 });
 
 r.put('/purchase-orders/:id', requirePerm('purchasing:write'), async function (req) {
@@ -390,12 +412,18 @@ r.post('/purchase-orders/:id/receive', requirePerm('purchasing:write'), requireP
       const open = Number(l.quantity) - Number(l.received_qty);
       if (qty > open * 1.1 + 1e-9) throw conflict('Line ' + l.id + ': receiving ' + qty + ' exceeds the open quantity ' + money(open) + ' (+10% tolerance)');
       const lot = coerce('lot_no', { type: 'string', max: 60 }, x.lot_no);
-      const mt = await c.query('INSERT INTO material_transactions (material_id, txn_type, quantity, unit_cost, lot_no, supplier_id, notes, user_id) VALUES (?,?,?,?,?,?,?,?)',
-        [l.material_id, 'receipt', qty, l.unit_price, lot, po.supplier_id, 'Goods receipt ' + po.po_no, req.user.id]);
-      await c.query('UPDATE materials SET current_stock=current_stock+?, unit_cost=?, supplier_id=IFNULL(supplier_id, ?) WHERE id=?', [qty, l.unit_price, po.supplier_id, l.material_id]);
+      // Stock is valued in the base currency: the order price at the order's rate
+      const baseCost = Math.round(Number(l.unit_price) * Number(po.fx_rate || 1) * 10000) / 10000;
+      const locId = x.location_id === undefined || x.location_id === '' || x.location_id === null ? null : coerce('lines[' + (i + 1) + '].location_id', { type: 'int' }, x.location_id);
+      if (locId && !(await c.query("SELECT id FROM stock_locations WHERE id=? AND status='active'", [locId]))[0]) throw bad('No such active location for line ' + (i + 1), { field: 'lines' });
+      const mt = await require('../lib/stock').post(c.query.bind(c), { material_id: l.material_id, txn_type: 'receipt', quantity: qty, unit_cost: baseCost, lot_no: lot, location_id: locId,
+        expiry_date: coerce('lines[' + (i + 1) + '].expiry_date', { type: 'date' }, x.expiry_date) || null, supplier_id: po.supplier_id, notes: 'Goods receipt ' + po.po_no, user_id: req.user.id });
+      mt.insertId = mt.id;
+      await require('../lib/stock').receiptCost(c.query.bind(c), l.material_id, qty, baseCost); // weighted average (inventory.costing)
+      await c.query('UPDATE materials SET supplier_id=IFNULL(supplier_id, ?) WHERE id=?', [po.supplier_id, l.material_id]);
       await c.query('UPDATE purchase_order_lines SET received_qty=received_qty+? WHERE id=?', [qty, l.id]);
       const gr = await nextDocNo(c.query.bind(c), 'goods_receipts', 'gr_no', 'GR-' + year() + '-');
-      await insertRow(c.query.bind(c), 'goods_receipts', { gr_no: gr, purchase_order_id: po.id, po_line_id: l.id, material_id: l.material_id, quantity: qty, unit_cost: l.unit_price, lot_no: lot, material_txn_id: mt.insertId, user_id: req.user.id });
+      await insertRow(c.query.bind(c), 'goods_receipts', { gr_no: gr, purchase_order_id: po.id, po_line_id: l.id, material_id: l.material_id, quantity: qty, unit_cost: baseCost, lot_no: lot, material_txn_id: mt.insertId, user_id: req.user.id });
       l.received_qty = Number(l.received_qty) + qty; posted++;
     }
     if (!posted) throw bad('Enter at least one received quantity', { field: 'lines' });
@@ -421,7 +449,8 @@ r.post('/purchase-orders/:id/bill', requirePerm('purchasing:write'), async funct
     const issue = coerce('issue_date', { type: 'date' }, b.issue_date) || db.today();
     const due = coerce('due_date', { type: 'date' }, b.due_date) || addDays(issue, s['erp.terms_days']);
     const no = await nextDocNo(c.query.bind(c), 'invoices', 'inv_no', 'BILL-' + year() + '-');
-    const ins = await insertRow(c.query.bind(c), 'invoices', { inv_no: no, kind: 'ap', supplier_id: po.supplier_id, purchase_order_id: po.id, issue_date: issue, due_date: due, subtotal: sub, tax_amount: tax, total: money(sub + tax), status: 'open', notes: coerce('notes', { type: 'string', max: 500 }, b.notes), created_by: req.user.id });
+    const cur = po.currency || await fx.base(c.query.bind(c));
+    const ins = await insertRow(c.query.bind(c), 'invoices', { inv_no: no, kind: 'ap', supplier_id: po.supplier_id, purchase_order_id: po.id, issue_date: issue, due_date: due, subtotal: sub, tax_amount: tax, total: money(sub + tax), currency: cur, fx_rate: await fx.rateOn(c.query.bind(c), cur, issue), status: 'open', notes: coerce('notes', { type: 'string', max: 500 }, b.notes), created_by: req.user.id });
     if (po.status === 'received') await c.query("UPDATE purchase_orders SET status='closed' WHERE id=?", [po.id]);
     await audit(req, 'bill', 'purchase_orders', po.id, { invoice: no, total: money(sub + tax) });
     return { id: ins.insertId, inv_no: no };
@@ -452,6 +481,10 @@ r.del('/purchase-orders/:id', requirePerm('purchasing:delete'), async function (
 r.get('/purchasing/suggestions', requirePerm('purchasing:read'), async function () {
   return { rows: await chain.purchaseSuggestions(db.query) };
 });
+/** Reorder alarms now (lib/stockAlerts, also every 15 min): raises or clears stock:<material> alarms. */
+r.post('/purchasing/stock-alerts/check', requirePerm('purchasing:write'), async function () {
+  return require('../lib/stockAlerts').check();
+});
 /** Draft purchase orders for production shortfalls now (also runs hourly when erp.auto_purchase_drafts is on). */
 r.post('/purchasing/auto-drafts', requirePerm('purchasing:write'), async function (req) {
   const res = await db.transaction(function (c) { return chain.autoPurchaseDrafts(c.query.bind(c), { user_id: req.user.id }); });
@@ -461,10 +494,10 @@ r.post('/purchasing/auto-drafts', requirePerm('purchasing:write'), async functio
 
 r.get('/purchasing/stats', requirePerm('purchasing:read'), async function () {
   const m = db.today().slice(0, 7) + '-01';
-  const t = await db.one("SELECT IFNULL(SUM(CASE WHEN order_date >= ? AND status<>'cancelled' THEN total END),0) AS month_spend, SUM(status IN ('draft','ordered','partial')) AS open_orders, SUM(status IN ('ordered','partial')) AS to_receive, SUM(status='ordered' AND expected_date < CURDATE()) AS late FROM purchase_orders", [m]);
-  const ap = await db.one("SELECT IFNULL(SUM(total-paid_amount),0) AS open_ap, IFNULL(SUM(CASE WHEN due_date < CURDATE() THEN total-paid_amount END),0) AS overdue FROM invoices WHERE kind='ap' AND status IN ('open','partial')");
+  const t = await db.one("SELECT IFNULL(SUM(CASE WHEN order_date >= ? AND status<>'cancelled' THEN total*fx_rate END),0) AS month_spend, SUM(status IN ('draft','ordered','partial')) AS open_orders, SUM(status IN ('ordered','partial')) AS to_receive, SUM(status='ordered' AND expected_date < CURDATE()) AS late FROM purchase_orders", [m]);
+  const ap = await db.one("SELECT IFNULL(SUM((total-paid_amount)*fx_rate),0) AS open_ap, IFNULL(SUM(CASE WHEN due_date < CURDATE() THEN (total-paid_amount)*fx_rate END),0) AS overdue FROM invoices WHERE kind='ap' AND status IN ('open','partial')");
   const low = await db.one("SELECT COUNT(*) AS n FROM materials WHERE status='active' AND current_stock < min_stock");
-  const bySup = await db.query("SELECT s.name, SUM(po.total) AS spend FROM purchase_orders po JOIN suppliers s ON s.id=po.supplier_id WHERE po.status<>'cancelled' AND po.order_date >= DATE_SUB(CURDATE(), INTERVAL 365 DAY) GROUP BY s.id ORDER BY spend DESC LIMIT 6");
+  const bySup = await db.query("SELECT s.name, SUM(po.total*po.fx_rate) AS spend FROM purchase_orders po JOIN suppliers s ON s.id=po.supplier_id WHERE po.status<>'cancelled' AND po.order_date >= DATE_SUB(CURDATE(), INTERVAL 365 DAY) GROUP BY s.id ORDER BY spend DESC LIMIT 6");
   const unbilled = await db.one("SELECT COUNT(*) AS n FROM purchase_orders po WHERE po.status IN ('partial','received') AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.purchase_order_id=po.id AND i.status<>'cancelled')");
   return { month_spend: money(t.month_spend), open_orders: Number(t.open_orders || 0), to_receive: Number(t.to_receive || 0), late: Number(t.late || 0), open_ap: money(ap.open_ap), overdue_ap: money(ap.overdue), low_stock: low.n, to_bill: unbilled.n, by_supplier: bySup };
 });
@@ -480,8 +513,12 @@ r.post('/invoices', requirePerm('finance:write'), async function (req) {
   if (due < issue) throw bad('due_date must be on or after issue_date', { field: 'due_date' });
   const sub = coerce('subtotal', { type: 'number', required: true, min: 0.01 }, b.subtotal);
   const tax = b.tax_amount === undefined || b.tax_amount === '' || b.tax_amount === null ? money(sub * s['erp.tax_rate'] / 100) : coerce('tax_amount', { type: 'number', min: 0 }, b.tax_amount);
+  const party0 = kind === 'ar' ? await db.one('SELECT currency FROM customers WHERE id=?', [party.customer_id]) : await db.one('SELECT currency FROM suppliers WHERE id=?', [party.supplier_id]);
+  if (!party0) throw bad((kind === 'ar' ? 'customer_id: customer' : 'supplier_id: supplier') + ' not found', { field: kind === 'ar' ? 'customer_id' : 'supplier_id' });
+  const currency = await fx.pick(db.query, b.currency, party0.currency);
+  const rate = await fx.rateOn(db.query, currency, issue);
   const no = await nextDocNo(db.query, 'invoices', 'inv_no', (kind === 'ar' ? 'INV-' : 'BILL-') + year() + '-');
-  const ins = await insertRow(db.query, 'invoices', Object.assign({ inv_no: no, kind: kind, issue_date: issue, due_date: due, subtotal: money(sub), tax_amount: money(tax), total: money(sub + tax), status: 'open', notes: coerce('notes', { type: 'string', max: 500 }, b.notes), created_by: req.user.id }, party));
+  const ins = await insertRow(db.query, 'invoices', Object.assign({ inv_no: no, kind: kind, issue_date: issue, due_date: due, subtotal: money(sub), tax_amount: money(tax), total: money(sub + tax), currency: currency, fx_rate: rate, status: 'open', notes: coerce('notes', { type: 'string', max: 500 }, b.notes), created_by: req.user.id }, party));
   await audit(req, 'create', 'invoices', ins.insertId, { inv_no: no, kind: kind });
   return { id: ins.insertId, inv_no: no };
 });
@@ -510,19 +547,24 @@ r.post('/invoices/:id/payments', requirePerm('finance:write'), async function (r
     requireStatus(inv, ['open', 'partial'], 'pay');
     const balance = money(Number(inv.total) - Number(inv.paid_amount));
     if (amount > balance + 0.001) throw conflict('Payment ' + amount + ' exceeds the open balance ' + balance);
-    const no = await nextDocNo(c.query.bind(c), 'payments', 'pay_no', (inv.kind === 'ar' ? 'RCV-' : 'PAY-') + year() + '-');
-    const ins = await insertRow(c.query.bind(c), 'payments', { pay_no: no, invoice_id: inv.id, pay_date: payDate, amount: money(amount), method: method, reference: coerce('reference', { type: 'string', max: 80 }, b.reference), notes: coerce('notes', { type: 'string' }, b.notes), user_id: req.user.id });
+    // Rate of the payment day (or the bank's actual rate, when given); the difference to the invoice rate is an exchange gain or loss
+    const q = c.query.bind(c);
+    const given = b.fx_rate === undefined || b.fx_rate === null || b.fx_rate === '' ? null : coerce('fx_rate', { type: 'number', min: 0.00000001 }, b.fx_rate);
+    const cur = inv.currency || await fx.base(q);
+    const rate = cur === await fx.base(q) ? 1 : (given || await fx.rateOn(q, cur, payDate));
+    const no = await nextDocNo(q, 'payments', 'pay_no', (inv.kind === 'ar' ? 'RCV-' : 'PAY-') + year() + '-');
+    const ins = await insertRow(q, 'payments', { pay_no: no, invoice_id: inv.id, pay_date: payDate, amount: money(amount), fx_rate: rate, method: method, reference: coerce('reference', { type: 'string', max: 80 }, b.reference), notes: coerce('notes', { type: 'string' }, b.notes), user_id: req.user.id });
     const paid = money(Number(inv.paid_amount) + amount);
     const status = paid >= Number(inv.total) - 0.001 ? 'paid' : 'partial';
     await c.query('UPDATE invoices SET paid_amount=?, status=? WHERE id=?', [paid, status, inv.id]);
     await audit(req, 'payment', 'invoices', inv.id, { pay_no: no, amount: amount });
-    return { id: ins.insertId, pay_no: no, status: status };
+    return { id: ins.insertId, pay_no: no, status: status, currency: cur, fx_rate: rate, base_amount: fx.toBase(amount, rate), fx_difference: money((inv.kind === 'ar' ? 1 : -1) * amount * (rate - Number(inv.fx_rate || 1))) };
   });
 });
 
 async function batchCostsWithRevenue(from, to) {
   const costs = await require('./analytics').batchCosts(from, to);
-  const rev = await db.query("SELECT b.batch_no, SUM(l.amount) AS revenue, SUM(CASE WHEN l.unit='kg' THEN l.quantity END) AS sold_kg FROM sales_order_lines l JOIN sales_orders so ON so.id=l.sales_order_id JOIN batches b ON b.id=l.batch_id WHERE so.status IN ('confirmed','delivered','invoiced') GROUP BY b.id");
+  const rev = await db.query("SELECT b.batch_no, SUM(l.amount*so.fx_rate) AS revenue, SUM(CASE WHEN l.unit='kg' THEN l.quantity END) AS sold_kg FROM sales_order_lines l JOIN sales_orders so ON so.id=l.sales_order_id JOIN batches b ON b.id=l.batch_id WHERE so.status IN ('confirmed','delivered','invoiced') GROUP BY b.id");
   const R = {}; rev.forEach(function (x) { R[x.batch_no] = x; });
   return costs.map(function (c) {
     const x = R[c.batch_no]; const revenue = x ? money(x.revenue) : 0;
@@ -540,7 +582,9 @@ function periodOf(q) {
 /** Management P&L for a period (accrual): revenue from AR invoices; costs consumed (materials issued, utilities metered), payroll, expenses. */
 async function profitAndLoss(from, to) {
   const s = await db.query("SELECT skey, svalue FROM settings WHERE skey LIKE 'cost.%'"); const cs = {}; s.forEach(function (x) { cs[x.skey] = Number(x.svalue) || 0; });
-  const rev = await db.one("SELECT IFNULL(SUM(subtotal),0) AS v FROM invoices WHERE kind='ar' AND status<>'cancelled' AND issue_date BETWEEN ? AND ?", [from, to]);
+  const rev = await db.one("SELECT IFNULL(SUM(subtotal*fx_rate),0) AS v FROM invoices WHERE kind='ar' AND status<>'cancelled' AND issue_date BETWEEN ? AND ?", [from, to]);
+  // Realised exchange differences: payments at a rate other than their invoice's (gain positive)
+  const fxd = await db.one("SELECT IFNULL(SUM(IF(i.kind='ar',1,-1) * p.amount * (p.fx_rate - i.fx_rate)),0) AS v FROM payments p JOIN invoices i ON i.id=p.invoice_id WHERE p.pay_date BETWEEN ? AND ?", [from, to]);
   const mat = await db.one("SELECT IFNULL(-SUM(mt.quantity * IFNULL(mt.unit_cost, m.unit_cost)),0) AS v FROM material_transactions mt JOIN materials m ON m.id=mt.material_id WHERE mt.txn_type IN ('issue','consumption') AND mt.created_at >= ? AND mt.created_at < DATE_ADD(?, INTERVAL 1 DAY)", [from, to]);
   const ru = await db.query('SELECT resource, SUM(amount) AS amt FROM resource_usage WHERE usage_date BETWEEN ? AND ? GROUP BY resource', [from, to]);
   const u = {}; ru.forEach(function (x) { u[x.resource] = Number(x.amt) || 0; });
@@ -548,16 +592,16 @@ async function profitAndLoss(from, to) {
   const heating = money((u.heating_kwh || 0) * (cs['cost.heating_per_kwh'] || cs['cost.electricity_per_kwh'] || 0));
   const water = money((u.water_l || 0) / 1000 * (cs['cost.water_per_m3'] || 0));
   const pay = await db.one("SELECT IFNULL(SUM(gross),0) AS v FROM payroll_runs WHERE status IN ('approved','paid') AND period_end BETWEEN ? AND ?", [from, to]);
-  const exp = await db.query('SELECT category, SUM(amount) AS v FROM expenses WHERE exp_date BETWEEN ? AND ? GROUP BY category ORDER BY v DESC', [from, to]);
+  const exp = await db.query('SELECT category, SUM(amount*fx_rate) AS v FROM expenses WHERE exp_date BETWEEN ? AND ? GROUP BY category ORDER BY v DESC', [from, to]);
   const expTotal = money(exp.reduce(function (t, x) { return t + Number(x.v); }, 0));
   const revenue = money(rev.v), materials = money(mat.v), utilities = money(electricity + heating + water);
   const gross = money(revenue - materials - utilities), payroll = money(pay.v);
-  return { from: from, to: to, revenue: revenue, cost_of_sales: { materials: materials, electricity: electricity, heating: heating, water: water, total: money(materials + utilities) }, gross_profit: gross, gross_margin_pct: revenue ? Math.round(1000 * gross / revenue) / 10 : null, payroll: payroll, expenses: exp.map(function (x) { return { category: x.category, amount: money(x.v) }; }), expenses_total: expTotal, net_profit: money(gross - payroll - expTotal) };
+  return { from: from, to: to, revenue: revenue, cost_of_sales: { materials: materials, electricity: electricity, heating: heating, water: water, total: money(materials + utilities) }, gross_profit: gross, gross_margin_pct: revenue ? Math.round(1000 * gross / revenue) / 10 : null, payroll: payroll, expenses: exp.map(function (x) { return { category: x.category, amount: money(x.v) }; }), expenses_total: expTotal, fx_difference: money(fxd.v), net_profit: money(gross - payroll - expTotal + Number(fxd.v)) };
 }
 
 async function aging(kind) {
-  const rows = await db.query("SELECT IFNULL(SUM(CASE WHEN DATEDIFF(CURDATE(), due_date) <= 0 THEN total-paid_amount END),0) AS cur, IFNULL(SUM(CASE WHEN DATEDIFF(CURDATE(), due_date) BETWEEN 1 AND 30 THEN total-paid_amount END),0) AS d30, " +
-    "IFNULL(SUM(CASE WHEN DATEDIFF(CURDATE(), due_date) BETWEEN 31 AND 60 THEN total-paid_amount END),0) AS d60, IFNULL(SUM(CASE WHEN DATEDIFF(CURDATE(), due_date) > 60 THEN total-paid_amount END),0) AS d90 FROM invoices WHERE kind=? AND status IN ('open','partial')", [kind]);
+  const rows = await db.query("SELECT IFNULL(SUM(CASE WHEN DATEDIFF(CURDATE(), due_date) <= 0 THEN (total-paid_amount)*fx_rate END),0) AS cur, IFNULL(SUM(CASE WHEN DATEDIFF(CURDATE(), due_date) BETWEEN 1 AND 30 THEN (total-paid_amount)*fx_rate END),0) AS d30, " +
+    "IFNULL(SUM(CASE WHEN DATEDIFF(CURDATE(), due_date) BETWEEN 31 AND 60 THEN (total-paid_amount)*fx_rate END),0) AS d60, IFNULL(SUM(CASE WHEN DATEDIFF(CURDATE(), due_date) > 60 THEN (total-paid_amount)*fx_rate END),0) AS d90 FROM invoices WHERE kind=? AND status IN ('open','partial')", [kind]);
   const a = rows[0];
   return { current: money(a.cur), d1_30: money(a.d30), d31_60: money(a.d60), d60_plus: money(a.d90), total: money(Number(a.cur) + Number(a.d30) + Number(a.d60) + Number(a.d90)) };
 }
@@ -574,8 +618,8 @@ r.get('/finance/summary', requirePerm('finance:read'), async function (req) {
     const m = await profitAndLoss(f, t);
     trend.push({ month: f.slice(0, 7), revenue: m.revenue, costs: money(m.cost_of_sales.total + m.payroll + m.expenses_total), net: m.net_profit });
   }
-  const cash = await db.one("SELECT IFNULL(SUM(CASE WHEN i.kind='ar' THEN p.amount END),0) AS cin, IFNULL(SUM(CASE WHEN i.kind='ap' THEN p.amount END),0) AS cout FROM payments p JOIN invoices i ON i.id=p.invoice_id WHERE p.pay_date BETWEEN ? AND ?", [p.from, p.to]);
-  const due = await db.query("SELECT t.id, t.inv_no, t.kind, IFNULL(c.name, s.name) AS party_name, t.due_date, ROUND(t.total-t.paid_amount,2) AS balance, DATEDIFF(t.due_date, CURDATE()) AS days FROM invoices t LEFT JOIN customers c ON c.id=t.customer_id LEFT JOIN suppliers s ON s.id=t.supplier_id WHERE t.status IN ('open','partial') AND t.due_date <= DATE_ADD(CURDATE(), INTERVAL 14 DAY) ORDER BY t.due_date LIMIT 12");
+  const cash = await db.one("SELECT IFNULL(SUM(CASE WHEN i.kind='ar' THEN p.amount*p.fx_rate END),0) AS cin, IFNULL(SUM(CASE WHEN i.kind='ap' THEN p.amount*p.fx_rate END),0) AS cout FROM payments p JOIN invoices i ON i.id=p.invoice_id WHERE p.pay_date BETWEEN ? AND ?", [p.from, p.to]);
+  const due = await db.query("SELECT t.id, t.inv_no, t.kind, IFNULL(c.name, s.name) AS party_name, t.due_date, ROUND(t.total-t.paid_amount,2) AS balance, t.currency, DATEDIFF(t.due_date, CURDATE()) AS days FROM invoices t LEFT JOIN customers c ON c.id=t.customer_id LEFT JOIN suppliers s ON s.id=t.supplier_id WHERE t.status IN ('open','partial') AND t.due_date <= DATE_ADD(CURDATE(), INTERVAL 14 DAY) ORDER BY t.due_date LIMIT 12");
   return { period: p, pl: pl, trend: trend, ar_aging: await aging('ar'), ap_aging: await aging('ap'), cash_in: money(cash.cin), cash_out: money(cash.cout), due_soon: due };
 });
 
@@ -654,4 +698,4 @@ r.del('/payroll-runs/:id', requirePerm('hr:delete'), async function (req) {
   });
 });
 
-module.exports = { router: r, profitAndLoss: profitAndLoss };
+module.exports = { router: r, defs: defs, profitAndLoss: profitAndLoss, createPurchaseOrder: createPurchaseOrder, deliverOrder: deliverOrder };

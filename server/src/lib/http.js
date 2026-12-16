@@ -21,7 +21,7 @@ function compile(pattern) {
 
 class Router {
   constructor() { this.routes = []; }
-  add(method, pattern, handlers) { const c = compile(pattern); this.routes.push({ method: method, re: c.re, keys: c.keys, handlers: handlers }); }
+  add(method, pattern, handlers) { const c = compile(pattern); this.routes.push({ method: method, re: c.re, keys: c.keys, handlers: handlers, pattern: pattern }); }
   get(p) { this.add('GET', p, [].slice.call(arguments, 1)); }
   post(p) { this.add('POST', p, [].slice.call(arguments, 1)); }
   put(p) { this.add('PUT', p, [].slice.call(arguments, 1)); }
@@ -32,7 +32,7 @@ class Router {
     const self = this;
     router.routes.forEach(function (r) {
       const src = r.re.source.slice(1); // drop ^
-      self.routes.push({ method: r.method, re: new RegExp('^' + prefix.replace(/\//g, '\\/') + src), keys: r.keys, handlers: r.handlers });
+      self.routes.push({ method: r.method, re: new RegExp('^' + prefix.replace(/\//g, '\\/') + src), keys: r.keys, handlers: r.handlers, pattern: prefix + r.pattern });
     });
   }
   match(method, path) {
@@ -82,6 +82,7 @@ function rateLimiter(windowMs, max) {
 function createHandler(router, opts) {
   const origins = opts.corsOrigins || [];
   return async function (req, res) {
+    const t0 = process.hrtime();
     const parsed = url.parse(req.url, true);
     req.path = parsed.pathname; req.query = parsed.query;
     req.ip = (req.socket && req.socket.remoteAddress) || '';
@@ -104,6 +105,8 @@ function createHandler(router, opts) {
       if (m === 'method') throw new HttpError(405, 'method_not_allowed', 'Method not allowed');
       if (!m) throw notFound('No route ' + req.method + ' ' + req.path);
       req.params = m.params;
+      // request timing per route pattern (lib/metrics.js); a stream counts until it closes, so streams are skipped
+      if (opts.metrics && m.route.pattern !== '/api/stream') { const route = m.route; res.on('finish', function () { const d = process.hrtime(t0); opts.metrics.record(req.method, route.pattern, res.statusCode, d[0] * 1e3 + d[1] / 1e6); }); }
       if (req.method !== 'GET' && req.method !== 'DELETE') {
         const raw = await readBody(req, opts.bodyLimit || 2 * 1024 * 1024);
         const ct = req.headers['content-type'] || '';

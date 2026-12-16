@@ -56,7 +56,7 @@ function OrderChain({ id, onChanged, onOpen, onEdit }: { id: number; onChanged: 
     const so = c.sales_order; const e = c.economics; const inv = c.invoice;
     const worst = c.batches.slice().sort((a: any, b: any) => (a.climate && a.climate.score !== null ? a.climate.score : 101) - (b.climate && b.climate.score !== null ? b.climate.score : 101))[0];
     const summary: Record<string, React.ReactNode> = {
-      order: <><b>{so.so_no}</b> <Pill status={so.status} /><div className="dim">{d(so.order_date)} · {money(so.total)} {CUR}</div></>,
+      order: <><b>{so.so_no}</b> <Pill status={so.status} /><div className="dim">{d(so.order_date)} · {money(so.total)} {so.currency || CUR}</div></>,
       plan: c.supply.status === 'fulfilled' ? L('Supplied', '已供货') : <><Pill status={c.supply.status} />{so.status === 'draft' && <div className="dim">{L('Preview: reserved when confirmed', '预览：确认后生效')}</div>}{c.supply.short_lines ? <div className="down">{c.supply.short_lines} {L('line(s) short', '行有缺口')}</div> : null}{c.supply.late_orders ? <div className="down">{c.supply.late_orders} {L('order(s) finish after delivery date', '个订单晚于交货日完成')}</div> : null}</>,
       produce: c.production_orders.length ? c.production_orders.map((p: any) => <div key={p.id}>{p.order_no} <Pill status={p.status} /></div>) : c.batches.length ? <span>{c.batches.length} {L('traced batch(es)', '个追溯批次')}</span> : <span className="dim">{L('From stock', '库存供货')}</span>,
       climate: worst ? <><ClimateBadge c={worst.climate} /><div className="dim">{worst.batch_no}</div></> : <span className="dim">{L('No batch', '无批次')}</span>,

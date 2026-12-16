@@ -34,6 +34,9 @@ r.post('/ai/yield/train', requirePerm('ai:write'), async function (req) {
   return res;
 });
 
+/** Training threads (lib/mlPool.js): size, running, queued, jobs done. */
+r.get('/ai/workers', requirePerm('ai:read'), async function () { return require('../lib/mlPool').info(); });
+
 /* ---------------- Model registry ---------------- */
 r.get('/ai/models', requirePerm('ai:read'), async function (req) {
   const where = req.query.kind ? (String(req.query.kind) === 'pest' ? " WHERE kind LIKE 'pest:%'" : ' WHERE kind=?') : '';
@@ -68,6 +71,20 @@ r.post('/ai/pests/train', requirePerm('ai:write'), async function (req) {
   return { results: res };
 });
 
+/** Humidity corrections the current disease risk calls for (nothing is changed). */
+r.get('/ai/pest-actions/suggestions', requirePerm('ai:read'), async function () {
+  return ai.pestActions({ dryRun: true });
+});
+/** A person applies one suggested humidity correction (48 h); used while ai.risk_auto_adjust is off. */
+r.post('/ai/pest-actions/apply', requirePerm('control:operate'), async function (req) {
+  const b = req.body || {};
+  const gid = Number(b.greenhouse_id); const pest = String(b.pest || '');
+  if (!Number.isInteger(gid) || gid <= 0 || !pest) throw bad('greenhouse_id and pest are required');
+  const res = await ai.pestActions({ apply: { greenhouse_id: gid, pest: pest } });
+  if (!res.corrections.length && !(await db.one("SELECT id FROM climate_adjustments WHERE greenhouse_id=? AND field='hum_max' AND source_code=? AND expires_at > NOW()", [gid, 'pest:' + pest]))) throw bad('No humidity correction applies to this greenhouse and pest now (risk below the trigger, no host crop, or not humidity-driven)');
+  await audit(req, 'apply_pest_correction', 'greenhouses', gid, { pest: pest, corrections: res.corrections });
+  return res;
+});
 /** Act on the current pest & disease risk now (also runs hourly): scouting tasks and humidity corrections. */
 r.post('/ai/pest-actions', requirePerm('ai:write'), async function (req) {
   const res = await ai.pestActions();
@@ -99,6 +116,52 @@ r.get('/ai/site', requirePerm('production:read'), async function (req) {
     g.top_risk = gr && gr.pests[0] ? { code: gr.pests[0].code, en: gr.pests[0].en, zh: gr.pests[0].zh, risk: gr.pests[0].risk, level: gr.pests[0].level } : null;
   });
   return { site: site, greenhouses: ghs };
+});
+
+/* ---------------- Climate prediction (lib/climateForecast.js) ---------------- */
+/** Next hours of temperature, humidity and CO2 of a greenhouse with a backtest against persistence: ?greenhouse_id=&hours=24 */
+r.get('/ai/climate-forecast', requirePerm('ai:read'), async function (req) {
+  let gid = req.query.greenhouse_id ? coerce('greenhouse_id', { type: 'int' }, req.query.greenhouse_id) : null;
+  if (!gid) { const ids = req.scope ? Array.from(req.scope.ids) : null; const g = await db.one('SELECT id FROM greenhouses' + (ids ? ' WHERE id IN (?)' : '') + ' ORDER BY code LIMIT 1', ids ? [ids.length ? ids : [0]] : []); if (!g) throw notFound('No greenhouse'); gid = g.id; }
+  const res = await require('../lib/climateForecast').forecast(gid, req.query.hours ? coerce('hours', { type: 'int', min: 1, max: 48 }, req.query.hours) : 24);
+  if (!res) throw notFound();
+  return res;
+});
+
+/** Production cost prediction for growing batches (lib/costForecast.js): ?greenhouse_id= */
+r.get('/ai/cost-forecast', requirePerm('analytics:read'), async function (req) {
+  const gid = req.query.greenhouse_id && req.query.greenhouse_id !== 'all' ? coerce('greenhouse_id', { type: 'int' }, req.query.greenhouse_id) : null;
+  return require('../lib/costForecast').predict({ greenhouse_id: gid, ids: null });
+});
+
+/* ---------------- Treatment recommendations (AIH-008, lib/treatmentAdvice.js) ---------------- */
+const ta = require('../lib/treatmentAdvice');
+mount(r, '/treatment-products', {
+  table: 'treatment_products', perm: 'scouting', search: ['t.product_name', 't.active_ingredient', 't.moa_group'], filters: { pest_code: 't.pest_code', method: 't.method' }, order: 't.pest_code, t.sort_order, t.id',
+  select: 'SELECT t.*, p.name_en AS pest_name, p.name_zh AS pest_name_zh, m.code AS material_code, m.name AS material_name, m.current_stock, m.unit AS stock_unit FROM treatment_products t LEFT JOIN pests p ON p.code=t.pest_code LEFT JOIN materials m ON m.id=t.material_id',
+  fields: { pest_code: { type: 'string', max: 40, required: true }, method: { type: 'enum', values: ta.METHODS, required: true }, material_id: { type: 'int' }, product_name: { type: 'string', max: 150, required: true },
+    active_ingredient: { type: 'string', max: 150 }, moa_group: { type: 'string', max: 20 }, dose: { type: 'number', min: 0, max: 100000 }, dose_unit: { type: 'enum', values: ta.DOSE_UNITS },
+    water_l_per_100m2: { type: 'number', min: 0, max: 10000 }, rei_hours: { type: 'int', min: 0, max: 720 }, phi_days: { type: 'int', min: 0, max: 365 }, max_per_cycle: { type: 'int', min: 1, max: 50 },
+    min_interval_days: { type: 'int', min: 0, max: 365 }, crop_categories: { type: 'string', max: 200 }, notes: { type: 'string', max: 255 }, is_active: { type: 'bool' }, sort_order: { type: 'int' } },
+  beforeSave: async function (d, req, ex) {
+    const v = function (k) { return d[k] !== undefined ? d[k] : ex ? ex[k] : null; };
+    if (d.pest_code !== undefined && !(await db.one('SELECT id FROM pests WHERE code=?', [d.pest_code]))) throw bad('Unknown pest or disease code', { field: 'pest_code' });
+    if (v('dose') !== null && v('dose') !== '' && !v('dose_unit')) throw bad('Give the unit of the dose', { field: 'dose_unit' });
+    if ((v('dose_unit') === 'g/L' || v('dose_unit') === 'ml/L') && !(Number(v('water_l_per_100m2')) > 0)) throw bad('A concentration needs the spray volume per 100 m²', { field: 'water_l_per_100m2' });
+    if (v('method') === 'chemical' && v('moa_group') && /^(BIO|CULT)$/i.test(String(v('moa_group')))) throw bad('A chemical product needs its IRAC / FRAC group, not ' + v('moa_group'), { field: 'moa_group' });
+    if (d.material_id && !(await db.one('SELECT id FROM materials WHERE id=?', [d.material_id]))) throw bad('Unknown material', { field: 'material_id' });
+  }
+});
+/** Ranked treatment options for a pest in a greenhouse / batch: ?pest=&greenhouse_id=&batch_id=&severity=0-4 */
+r.get('/ai/treatment-advice', requirePerm('scouting:read'), async function (req) {
+  if (!req.query.pest) { // overview: which pests have register entries
+    const rows = await db.query('SELECT p.code, p.name_en, p.name_zh, p.kind, COUNT(t.id) AS options, SUM(t.method<>"chemical") AS non_chemical FROM pests p LEFT JOIN treatment_products t ON t.pest_code=p.code AND t.is_active=1 WHERE p.is_active=1 GROUP BY p.id ORDER BY p.sort_order, p.code');
+    return { pests: rows.map(function (x) { return { code: x.code, name_en: x.name_en, name_zh: x.name_zh, kind: x.kind, options: Number(x.options), non_chemical: Number(x.non_chemical || 0) }; }) };
+  }
+  const res = await ta.advise({ pest: String(req.query.pest), greenhouse_id: req.query.greenhouse_id ? coerce('greenhouse_id', { type: 'int' }, req.query.greenhouse_id) : null,
+    batch_id: req.query.batch_id ? coerce('batch_id', { type: 'int' }, req.query.batch_id) : null, severity: req.query.severity !== undefined && req.query.severity !== '' ? coerce('severity', { type: 'int', min: 0, max: 4 }, req.query.severity) : null });
+  if (!res) throw notFound('Unknown pest or disease code');
+  return res;
 });
 
 /* ---------------- Scouting log ---------------- */

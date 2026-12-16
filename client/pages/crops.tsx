@@ -7,6 +7,7 @@ import { Panel, Async, Pill, Btn, Table, SearchBox, Select, Pager, Tabs, Empty }
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { BomEditor } from '../components/chain';
 import { useLookup, cropPhotoUrl, PLANT_FORMS, GROWING_SYSTEMS, formLabel } from '../lib/catalogs';
+import { ActivitiesPanel, SuccessionTab, PerformanceTab, LibraryTab, SchedulesTab } from '../components/cultivation';
 
 /** Crop photo (stored in the database) with its credit on hover; a sprout icon when the crop has none. */
 function CropPhoto({ crop, size }: { crop: any; size: number }) {
@@ -74,6 +75,8 @@ export default function Crops() {
     { name: 'soil_moisture_min', label: L('Substrate moisture min (%)', '基质湿度下限 (%)'), type: 'number', hint: L('Irrigation lengthens runs below this. Empty = site default.', '低于此值延长灌溉。留空 = 场地默认。') },
     { name: 'soil_moisture_max', label: L('Substrate moisture max (%)', '基质湿度上限 (%)'), type: 'number', hint: L('Irrigation skips runs at or above this.', '达到此值时跳过灌溉。') },
     { name: 'name_en', label: L('Name (EN)', '名称（英文）'), required: true }, { name: 'name_zh', label: L('Name (ZH)', '名称（中文）') },
+    { name: 'family', label: L('Botanical family', '植物科'), hint: L('e.g. Solanaceae, Cucurbitaceae', '如 茄科 Solanaceae、葫芦科 Cucurbitaceae') },
+    { name: 'rotation_gap_days', label: L('Rotation gap in soil (days)', '土壤轮作间隔（天）'), type: 'number', hint: L('Days the same family should stay out of a soil bed. Empty = no rule.', '同科作物再次种植于同一土壤畦前应间隔的天数。留空 = 不检查。') },
     { name: 'temp_min', label: L('Temp. min (°C)', '最低温度 (°C)'), type: 'number' }, { name: 'temp_max', label: L('Temp. max (°C)', '最高温度 (°C)'), type: 'number' },
     { name: 'hum_min', label: L('Humidity min (%)', '最低湿度 (%)'), type: 'number' }, { name: 'hum_max', label: L('Humidity max (%)', '最高湿度 (%)'), type: 'number' },
     { name: 'light_min', label: L('Light min (lx)', '最低光照 (lx)'), type: 'number' }, { name: 'light_max', label: L('Light max (lx)', '最高光照 (lx)'), type: 'number' },
@@ -118,7 +121,12 @@ export default function Crops() {
         {w && tab === 'varieties' && <Btn kind="accent" icon={<Plus size={16} />} onClick={() => setForm({ kind: 'variety', v: { status: 'active' } })}>{L('Add Variety', '新增品种')}</Btn>}
         {can('climate:write') && tab === 'profiles' && <Btn kind="accent" icon={<Plus size={16} />} onClick={() => setForm({ kind: 'profile', v: { season: 'all' } })}>{L('Add Profile', '新增方案')}</Btn>}
       </div>
-      <Tabs value={tab} onChange={(k) => { setTab(k); setSearch(''); setPage(1); }} tabs={[{ key: 'crops', label: L('Crops', '作物') }, { key: 'varieties', label: L('Varieties', '品种') }, { key: 'profiles', label: L('Climate Profiles', '气候方案') }]} />
+      <Tabs value={tab} onChange={(k) => { setTab(k); setSearch(''); setPage(1); }} tabs={[{ key: 'crops', label: L('Crops', '作物') }, { key: 'varieties', label: L('Varieties', '品种') }, { key: 'activities', label: L('Crop Work', '农事记录') }, { key: 'schedules', label: L('Schedules', '栽培计划') }, { key: 'rotation', label: L('Rotation', '轮作茬口') }, { key: 'performance', label: L('Performance', '作物表现') }, { key: 'library', label: L('Crop Library', '作物参考库') }, { key: 'profiles', label: L('Climate Profiles', '气候方案') }]} />
+      {tab === 'activities' && <ActivitiesPanel title={L('Crop Work', '农事记录')} />}
+      {tab === 'schedules' && <SchedulesTab />}
+      {tab === 'rotation' && <SuccessionTab />}
+      {tab === 'performance' && <PerformanceTab />}
+      {tab === 'library' && <LibraryTab onImported={() => crops.reload(true)} />}
 
       {tab === 'crops' && <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.5fr) minmax(0,1fr)', alignItems: 'start' }}>
         <Panel title={L('Crop Library', '作物库')} right={<><Select value={cat} onChange={(v) => { setCat(v); setPage(1); }} options={[{ value: 'all', label: L('All Categories', '全部类别') }].concat(cats.options)} /><SearchBox value={search} onChange={(v) => { setSearch(v); setPage(1); }} placeholder={L('Search crop…', '搜索作物…')} /></>}>
@@ -140,7 +148,7 @@ export default function Crops() {
               <CropPhoto crop={sel} size={132} />
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}><b style={{ fontSize: 18 }}>{cropName(sel)}</b>{lang !== 'zh' && sel.name_zh && <span className="dim">{sel.name_zh}</span>}<Pill status={sel.status} /></div>
-                <div className="row dim" style={{ gap: 8, marginTop: 4, flexWrap: 'wrap', fontSize: 13 }}><span>{sel.code}</span><span className="tag">{catLabel(sel.category)}</span>{sel.production_method && <span>{sel.production_method}</span>}</div>
+                <div className="row dim" style={{ gap: 8, marginTop: 4, flexWrap: 'wrap', fontSize: 13 }}><span>{sel.code}</span><span className="tag">{catLabel(sel.category)}</span>{sel.family && <span>{sel.family}{sel.rotation_gap_days ? ' · ' + L('rotation ', '轮作 ') + sel.rotation_gap_days + L(' d', ' 天') : ''}</span>}{sel.production_method && <span>{sel.production_method}</span>}</div>
                 <div className="dim" style={{ fontSize: 12.5, marginTop: 4 }}>{formLabel(PLANT_FORMS, sel.plant_form, lang)} · {formLabel(GROWING_SYSTEMS, sel.growing_system, lang)}</div>
                 <div className="row" style={{ gap: 18, marginTop: 10, flexWrap: 'wrap', fontSize: 13 }}>
                   <span><span className="dim">{L('Cycle', '周期')} </span><b>{sel.cycle_days_min ? sel.cycle_days_min + '–' + sel.cycle_days_max + ' ' + L('days', '天') : '—'}</b></span>

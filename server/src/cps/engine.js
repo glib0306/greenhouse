@@ -13,13 +13,17 @@
 const db = require('../db');
 const config = require('../config');
 const sse = require('../lib/sse');
+const sensorHealth = require('../lib/sensorHealth');
+const meterAccounting = require('../lib/meterAccounting');
+const siteClock = require('../lib/siteClock');
+const commLog = require('../lib/commLog');
 const { GreenhouseSim, VALID_RANGE, normalizeOutdoor } = require('./simModel');
 const targets = require('./targets');
 const control = require('./control');
 const cache = require('../lib/cache');
 const { createAdapters } = require('./adapters');
 
-const ACTUATOR_SUBTYPES = ['ventilation_fan', 'circulation_fan', 'heater', 'cooling_pad', 'roof_vent', 'side_window', 'shade_curtain', 'grow_light', 'dehumidifier', 'co2_doser', 'irrigation_pump', 'fertigation_pump', 'valve', 'dosing_pump_a', 'dosing_pump_b', 'acid_pump'];
+const ACTUATOR_SUBTYPES = ['ventilation_fan', 'circulation_fan', 'heater', 'cooling_pad', 'roof_vent', 'side_window', 'shade_curtain', 'grow_light', 'dehumidifier', 'mist_system', 'co2_doser', 'irrigation_pump', 'fertigation_pump', 'valve', 'dosing_pump_a', 'dosing_pump_b', 'acid_pump'];
 // Fertigation dosing pumps (stock A, stock B, acid): set 0-100 % by the EC/pH controller (cps/fertigation.js)
 const DOSING_SUBTYPES = ['dosing_pump_a', 'dosing_pump_b', 'acid_pump'];
 const HISTORY_EVERY_MS = 60000;
@@ -30,7 +34,7 @@ const state = {
   greenhouses: {}, devices: {}, sims: {},
   env: {},            // ghId -> { metric: {value, unit, quality, source, at} }
   fails: {},          // deviceId -> consecutive failures
-  lastHistory: 0, lastMinute: 0,
+  lastHistory: 0, lastMinute: 0, lastHealth: Date.now(),
   lastAutoSwitch: {}, minDwellMs: 300000, // greenhouse:actuator type -> time of the last automatic switch
   targets: {}, lastTargets: 0, // ghId -> climate target from the growing crops (targets.js), refreshed every 5 min
   ctl: Object.assign({}, control.DEFAULTS), // light / CO2 control options (settings control.*)
@@ -43,7 +47,8 @@ const state = {
   byType: {},         // 'ghId:subtype' -> [device]  (rebuilt with the topology)
   openAlarms: new Map(), // alarm_key -> last value written (reloaded every tick; avoids per-tick no-op UPDATEs)
   inflight: {},       // deviceId -> true while a field read is outstanding
-  tickMs: null, tickQueries: null
+  tickMs: null, tickQueries: null,
+  lastPoll: {} // device id -> ms of its last read start (poll_interval_s)
 };
 /** Extension points: tick(dtSec) after irrigation supervision each tick; runStopped(run, status) after a run ended (fertigation controller). */
 const hooks = { tick: [], runStopped: [] };
@@ -70,20 +75,29 @@ async function loadSettings() {
 
 /** Today's DLI per greenhouse from the hourly mean light stored today (after a restart). */
 async function restoreDli() {
-  const today = db.today();
-  const rows = await db.query("SELECT greenhouse_id AS g, HOUR(recorded_at) AS h, AVG(value) AS v FROM sensor_readings WHERE metric='light' AND quality='good' AND greenhouse_id IS NOT NULL AND recorded_at >= ? GROUP BY greenhouse_id, h", [today + ' 00:00:00']);
-  const out = {}; const hourNow = new Date().getHours() + new Date().getMinutes() / 60;
-  rows.forEach(function (r) { const span = Number(r.h) === Math.floor(hourNow) ? (hourNow - Number(r.h)) * 3600 : 3600; out[r.g] = (out[r.g] || 0) + Number(r.v) * state.ctl.lux_to_ppfd * span / 1e6; });
-  Object.keys(out).forEach(function (g) { state.dli[g] = { day: today, mol: out[g] }; });
+  await siteClock.load(db).catch(function () {});
+  // hourly means of the last 26 h (server clock), kept when the hour falls on the greenhouse's own today (site clock)
+  const base = new Date(); base.setMinutes(0, 0, 0); base.setHours(base.getHours() - 26);
+  const rows = await db.query("SELECT greenhouse_id AS g, DATE_FORMAT(recorded_at, '%Y-%m-%d %H:00:00') AS hk, AVG(value) AS v FROM sensor_readings WHERE metric='light' AND quality='good' AND greenhouse_id IS NOT NULL AND recorded_at >= ? GROUP BY greenhouse_id, hk", [db.formatDate(base)]);
+  const out = {}; const days = {}; const now = new Date();
+  rows.forEach(function (r) {
+    const start = new Date(String(r.hk).replace(' ', 'T')); const end = new Date(start.getTime() + 3600000);
+    const day = siteClock.today(r.g, now); if (siteClock.today(r.g, start) !== day) return;
+    const span = Math.max(0, Math.min(end.getTime(), now.getTime()) - start.getTime()) / 1000;
+    out[r.g] = (out[r.g] || 0) + Number(r.v) * state.ctl.lux_to_ppfd * span / 1e6; days[r.g] = day;
+  });
+  Object.keys(out).forEach(function (g) { state.dli[g] = { day: days[g], mol: out[g] }; });
 }
 
 /** Add this tick's light to the daily light integral (mol/m2) and derive the control metrics. */
 function updateLight(dtSec) {
-  const today = db.today(); const now = new Date();
+  const base = new Date();
   Object.keys(state.greenhouses).forEach(function (gid) {
+    const now = siteClock.at(gid, base); const today = siteClock.ymd(now);
     const d = state.dli[gid] = state.dli[gid] && state.dli[gid].day === today ? state.dli[gid] : { day: today, mol: 0 };
     const e = state.env[gid] || {};
-    if (e.light) d.mol += e.light.value * state.ctl.lux_to_ppfd * dtSec / 1e6;
+    const ppfd = e.par && !e.par.derived ? e.par.value : e.light ? e.light.value * state.ctl.lux_to_ppfd : null; // measured PAR first
+    if (ppfd !== null) d.mol += ppfd * dtSec / 1e6;
     const x = control.withDerived(e, state.targets[gid], d.mol, now, state.ctl);
     state.derived[gid] = { par: x.par || null, dli: Math.round(d.mol * 100) / 100, dli_lag: x.dli_lag || null };
     if (state.env[gid]) { if (x.par) state.env[gid].par = x.par; if (x.dli_lag) state.env[gid].dli_lag = { value: x.dli_lag.value, unit: x.dli_lag.unit, derived: true }; }
@@ -111,7 +125,7 @@ async function refreshTopology() {
   const gmap = {};
   ghs.forEach(function (g) { gmap[g.id] = g; if (!sims[g.id]) sims[g.id] = new GreenhouseSim(g, state.outdoor); sims[g.id].outdoor = state.outdoor; });
   state.greenhouses = gmap;
-  const devs = await db.query('SELECT id, code, name, device_type, subtype, greenhouse_id, zone_id, protocol, address, ip_address, register_map, status, state, last_seen_at, is_critical FROM devices');
+  const devs = await db.query('SELECT id, code, name, device_type, subtype, greenhouse_id, zone_id, protocol, address, ip_address, register_map, status, state, last_seen_at, is_critical, poll_interval_s FROM devices');
   const dmap = {}; const byType = {};
   devs.forEach(function (d) { dmap[d.id] = d; (byType[d.greenhouse_id + ':' + d.subtype] = byType[d.greenhouse_id + ':' + d.subtype] || []).push(d); });
   state.devices = dmap; state.byType = byType;
@@ -193,6 +207,7 @@ async function flushBatch(b) {
 
 /** Validate & persist readings for a device (used by polling and by HTTP ingest). */
 async function acceptReadings(d, readings, source, history, batch) {
+  if (source === 'measured') meterAccounting.onReadings(d, readings); // energy from real meters (lib/meterAccounting.js)
   const b = newBatch();
   const at = db.now();
   const rg = ranges || await loadRanges();
@@ -203,6 +218,7 @@ async function acceptReadings(d, readings, source, history, batch) {
     const value = Math.round(rd.value * 1000) / 1000;
     b.latest.push([d.id, rd.metric, d.greenhouse_id, value, rd.unit, quality, source, at]);
     if (history) b.hist.push([d.id, d.greenhouse_id, rd.metric, value, rd.unit, quality, source, at]);
+    if (quality === 'good') sensorHealth.observe(d, rd.metric, value, rd.unit); // stuck / spike / noise / peer checks (lib/sensorHealth.js)
     if (quality === 'bad') await raiseAlarm('quality:' + d.id + ':' + rd.metric, { greenhouse_id: d.greenhouse_id, device_id: d.id, level: 'minor', metric: rd.metric, value: value, message_en: d.code + ': implausible ' + rd.metric + ' reading (' + value + ')', message_zh: d.code + '：' + rd.metric + ' 读数异常 (' + value + ')' });
     else await clearAlarm('quality:' + d.id + ':' + rd.metric);
   }
@@ -240,9 +256,14 @@ function withDeadline(p, ms) {
 
 async function pollOne(d, history, batch) {
   const adapter = adapters[d.protocol];
+  const t0 = process.hrtime();
+  const took = function () { const t = process.hrtime(t0); return t[0] * 1000 + t[1] / 1e6; };
   try {
     if (d.protocol === 'simulated' && !config.simulator) throw new Error('simulator disabled (GHN_SIMULATOR=off)');
-    const readings = d.protocol === 'simulated' ? await adapter.read(d) : await withDeadline(adapter.read(d), FIELD_READ_DEADLINE_MS);
+    let readings;
+    try { readings = d.protocol === 'simulated' ? await adapter.read(d) : await withDeadline(adapter.read(d), FIELD_READ_DEADLINE_MS); }
+    catch (e) { commLog.record(d.id, { dir: 'read', ok: false, ms: took(), protocol: d.protocol, error: (e && e.message) || String(e) }); throw e; }
+    commLog.record(d.id, { dir: 'read', ok: true, ms: took(), protocol: d.protocol, detail: readings && readings.length ? commLog.summarize(readings) : 'no readings' });
     await markDeviceOk(d);
     if (readings && readings.length) await acceptReadings(d, readings, d.protocol === 'simulated' ? 'simulated' : 'measured', history, batch);
     else if (d.protocol === 'simulated') { if (batch && !batch.flushed) batch.seen.push(d.id); else await db.query('UPDATE devices SET last_seen_at=? WHERE id=?', [db.now(), d.id]); }
@@ -271,6 +292,10 @@ async function pollDevices(history) {
       if (d.status === 'online' && d.last_seen_at && Date.now() - new Date(String(d.last_seen_at).replace(' ', 'T')).getTime() > 60000) { state.fails[d.id] = FAILS_BEFORE_OFFLINE - 1; await markDeviceFail(d, new Error('no data for 60 s')); }
       continue;
     }
+    // poll_interval_s: read this device only every n seconds (slow meters, battery or metered links); empty = every tick
+    const every = Number(d.poll_interval_s) * 1000;
+    if (every > config.tickMs && state.lastPoll[d.id] && Date.now() - state.lastPoll[d.id] < every - config.tickMs / 2) continue;
+    state.lastPoll[d.id] = Date.now();
     if (d.protocol === 'simulated') { await pollOne(d, history, batch); continue; }
     if (state.inflight[d.id]) continue; // previous read still outstanding
     state.inflight[d.id] = true;
@@ -348,12 +373,17 @@ async function issueCommand(o) {
   }
   const newState = o.command === 'set' ? String(Number(o.value)) : (o.command === 'open' ? 'open' : o.command === 'close' ? 'closed' : o.command);
   const ins = await db.query('INSERT INTO device_commands (device_id, command, value, origin, requested_by, status, reason) VALUES (?,?,?,?,?,?,?)', [d.id, o.command, o.value || null, o.origin, o.userId || null, 'sent', o.reason || null]);
+  const w0 = process.hrtime();
+  const wms = function () { const t = process.hrtime(w0); return t[0] * 1000 + t[1] / 1e6; };
+  const what = o.command + (o.value !== undefined && o.value !== null && o.value !== '' ? ' ' + o.value : '') + ' (' + o.origin + ')';
   try {
     const adapter = adapters[d.protocol];
     if (!adapter) throw new Error('no adapter for protocol ' + d.protocol);
     await withDeadline(adapter.write(d, o.command, o.value), FIELD_READ_DEADLINE_MS);
+    commLog.record(d.id, { dir: 'write', ok: true, ms: wms(), protocol: d.protocol, detail: what });
   } catch (raw) {
     const e = raw instanceof Error ? raw : new Error(String((raw && raw.message) || raw));
+    commLog.record(d.id, { dir: 'write', ok: false, ms: wms(), protocol: d.protocol, detail: what, error: e.message });
     await db.query("UPDATE device_commands SET status='failed', reason=?, completed_at=? WHERE id=?", [e.message.slice(0, 250), db.now(), ins.insertId]);
     const err = new Error('Command failed: ' + e.message); err.status = 502; throw err;
   }
@@ -451,21 +481,38 @@ function requestTargets() { state.lastTargets = 0; }
 /** Recompute the climate targets now (after a batch, crop or setting change). */
 async function refreshTargets() { state.targets = await targets.refresh(logEvent); state.lastTargets = Date.now(); return state.targets; }
 
+/** Scheduled plans due now on their site clock; run_date is the site's date. */
+async function dueOnSiteClock(now) {
+  const plans = await db.query("SELECT p.* FROM irrigation_plans p JOIN greenhouses g ON g.id=p.greenhouse_id WHERE p.enabled=1 AND g.irrigation_mode IN ('auto','schedule')");
+  const due = plans.filter(function (p) {
+    const w = siteClock.at(p.greenhouse_id, now); const t = hhmm(w);
+    const st = String(p.start_time).slice(0, 8); const s = st.split(':').map(Number); const endS = s[0] * 3600 + s[1] * 60 + (s[2] || 0) + Number(p.duration_min) * 60;
+    const nowS = w.getHours() * 3600 + w.getMinutes() * 60 + w.getSeconds();
+    p.run_date = siteClock.ymd(w);
+    return st <= t && nowS < endS;
+  });
+  if (!due.length) return due;
+  const done = await db.query('SELECT plan_id, run_date FROM irrigation_runs WHERE plan_id IN (?) AND run_date >= ?', [due.map(function (p) { return p.id; }), db.formatDate(new Date(now.getTime() - 2 * 86400000)).slice(0, 10)]);
+  const key = {}; done.forEach(function (r) { key[r.plan_id + '|' + (typeof r.run_date === 'string' ? r.run_date.slice(0, 10) : db.formatDate(r.run_date).slice(0, 10))] = 1; });
+  return due.filter(function (p) { return !key[p.id + '|' + p.run_date]; });
+}
+
 async function irrigationTick(dtSec) {
   const now = new Date(); const today = db.today(); const t = hhmm(now);
-  // 1) Start due scheduled runs
-  const due = await db.query("SELECT p.* FROM irrigation_plans p JOIN greenhouses g ON g.id=p.greenhouse_id WHERE p.enabled=1 AND g.irrigation_mode IN ('auto','schedule') AND p.start_time <= ? AND ADDTIME(p.start_time, SEC_TO_TIME(p.duration_min*60)) > ? AND NOT EXISTS (SELECT 1 FROM irrigation_runs r WHERE r.plan_id=p.id AND r.run_date=?)", [t, t, today]);
+  // 1) Start due scheduled runs (control.clock 'site': each plan's start time and run date on its site's clock)
+  const due = siteClock.mode() === 'site' ? await dueOnSiteClock(now) : await db.query("SELECT p.* FROM irrigation_plans p JOIN greenhouses g ON g.id=p.greenhouse_id WHERE p.enabled=1 AND g.irrigation_mode IN ('auto','schedule') AND p.start_time <= ? AND ADDTIME(p.start_time, SEC_TO_TIME(p.duration_min*60)) > ? AND NOT EXISTS (SELECT 1 FROM irrigation_runs r WHERE r.plan_id=p.id AND r.run_date=?)", [t, t, today]);
   const skipEmpty = due.length ? ((await db.one("SELECT svalue FROM settings WHERE skey='irrigation.skip_empty'")) || { svalue: 'true' }).svalue !== 'false' : true;
   for (const p of due) {
+    const runDate = p.run_date || today;
     const d = irrigationDecision(p, state.targets[p.greenhouse_id], state.env[p.greenhouse_id] || {}, skipEmpty);
     const gh = state.greenhouses[p.greenhouse_id]; const code = gh ? gh.code : '';
     if (d.skip) {
-      await db.query("INSERT INTO irrigation_runs (plan_id, greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, status, decision, source) VALUES (?,?,?,?,'schedule',0,'skipped',?,?)", [p.id, p.greenhouse_id, p.zone_id, today, d.reason, 'simulated']);
+      await db.query("INSERT INTO irrigation_runs (plan_id, greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, status, decision, source) VALUES (?,?,?,?,'schedule',0,'skipped',?,?)", [p.id, p.greenhouse_id, p.zone_id, runDate, d.reason, 'simulated']);
       await logEvent(p.greenhouse_id, null, 'irrigation', 'info', code + ': scheduled irrigation (plan #' + p.id + ') skipped - ' + d.reason, code + '：计划灌溉（#' + p.id + '）已跳过 - ' + d.reason_zh);
       continue;
     }
     const k = d.minutes / Math.max(1, p.duration_min);
-    const ins = await db.query("INSERT INTO irrigation_runs (plan_id, greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, started_at, nutrient_a_l, nutrient_b_l, status, decision, source) VALUES (?,?,?,?,?,?,?,?,?,'running',?,?)", [p.id, p.greenhouse_id, p.zone_id, today, 'schedule', d.minutes, db.now(), 0, 0, d.reason, 'simulated']);
+    const ins = await db.query("INSERT INTO irrigation_runs (plan_id, greenhouse_id, zone_id, run_date, trigger_type, planned_duration_min, started_at, nutrient_a_l, nutrient_b_l, status, decision, source) VALUES (?,?,?,?,?,?,?,?,?,'running',?,?)", [p.id, p.greenhouse_id, p.zone_id, runDate, 'schedule', d.minutes, db.now(), 0, 0, d.reason, 'simulated']);
     const run = { id: ins.insertId, greenhouse_id: p.greenhouse_id, zone_id: p.zone_id, nutrient_a_l: Number(p.nutrient_a_l) * k, nutrient_b_l: Number(p.nutrient_b_l) * k, planned_duration_min: d.minutes, plan_a: Number(p.nutrient_a_l) * k, plan_b: Number(p.nutrient_b_l) * k };
     try { await startRun(run); await logEvent(p.greenhouse_id, null, 'irrigation', 'info', code + ': irrigation started (plan #' + p.id + ', ' + d.minutes + ' min) - ' + d.reason, code + '：灌溉开始（计划 #' + p.id + '，' + d.minutes + ' 分钟）- ' + d.reason_zh); }
     catch (e) { await stopRun(run, 'aborted', e.message); }
@@ -511,15 +558,30 @@ async function emergencyStop(ghId, userId) {
 }
 
 async function accountResources(dtSec) {
-  const date = db.today();
+  const date = db.today(); const sitePower = {};
   for (const gid of Object.keys(sims)) {
     const s = sims[gid];
     const hasSimDevices = Object.keys(state.devices).some(function (k) { const d = state.devices[k]; return String(d.greenhouse_id) === gid && d.protocol === 'simulated'; });
     if (!hasSimDevices) continue;
     const add = { energy_kwh: [s.energyKwh, 'kWh'], heating_kwh: [s.heatingKwh, 'kWh'], water_l: [s.waterL, 'L'], nutrient_l: [s.nutrientL, 'L'] };
     for (const k of Object.keys(add)) if (add[k][0] > 0) await db.query("INSERT INTO resource_usage (greenhouse_id, usage_date, resource, amount, unit, source) VALUES (?,?,?,?,?,'simulated') ON DUPLICATE KEY UPDATE amount = amount + VALUES(amount)", [gid, date, k, add[k][0], add[k][1]]);
-    s.energyKwh = 0; s.heatingKwh = 0; s.waterL = 0; s.nutrientL = 0;
+    // energy by end use for the hour (energy_use_hourly) and the site's instantaneous load for its peak (energy_site_hourly)
+    const hour = db.now().slice(0, 13) + ':00:00'; const use = s.useKwh || {};
+    for (const u of Object.keys(use)) if (use[u] > 0) await db.query("INSERT INTO energy_use_hourly (greenhouse_id, hour_start, end_use, kwh, source) VALUES (?,?,?,?,'simulated') ON DUPLICATE KEY UPDATE kwh = kwh + VALUES(kwh)", [gid, hour, u, Math.round(use[u] * 1000) / 1000]).catch(function () {});
+    const site = state.greenhouses[gid] ? state.greenhouses[gid].site_id : null;
+    if (site) sitePower[site] = (sitePower[site] || 0) + Number(s.s.power || 0);
+    s.energyKwh = 0; s.heatingKwh = 0; s.waterL = 0; s.nutrientL = 0; s.useKwh = {};
   }
+  // measured meters and PV inverters of greenhouses without simulated devices
+  const simGh = function (gid) { return Object.keys(state.devices).some(function (k) { const d = state.devices[k]; return Number(d.greenhouse_id) === Number(gid) && d.protocol === 'simulated'; }); };
+  const siteOf = function (gid) { return state.greenhouses[gid] ? state.greenhouses[gid].site_id : null; };
+  try { await meterAccounting.flush(db.query, simGh, siteOf); } catch (e) { console.error('[energy] meter accounting:', e.message); }
+  const measuredLoad = meterAccounting.loadNow();
+  Object.keys(measuredLoad).forEach(function (gid) { const site = siteOf(gid); if (site && !simGh(gid)) sitePower[site] = (sitePower[site] || 0) + measuredLoad[gid]; });
+  const hourNow = db.now().slice(0, 13) + ':00:00';
+  for (const site of Object.keys(sitePower)) await db.query("INSERT INTO energy_site_hourly (site_id, hour_start, peak_load_kw, source, closed) VALUES (?,?,?,'simulated',0) ON DUPLICATE KEY UPDATE peak_load_kw = GREATEST(COALESCE(peak_load_kw, 0), VALUES(peak_load_kw))", [site, hourNow, Math.round(sitePower[site] * 1000) / 1000]).catch(function () {});
+  // close the hours that are over: site balance with PV, battery, grid and cost
+  try { await require('../lib/energyBalance').closeHours(db.query, { limit: 48, logEvent: function (siteId, sev, en, zh) { return logEvent(null, null, 'energy', sev, en, zh); } }); } catch (e) { /* the balance is retried next minute */ }
   // operating hours for running actuators
   await db.query("UPDATE devices SET operating_hours = operating_hours + ? WHERE status='online' AND (state IN ('on','open','running') OR (state REGEXP '^[0-9.]+$' AND state+0 > 0))", [dtSec / 3600]);
 }
@@ -556,6 +618,8 @@ async function tick() {
     for (const h of hooks.tick) { try { await h(dt); } catch (e) { console.error('[cps] tick hook:', e.message); } }
     if (nowMs - state.lastMinute >= 60000) { const span = state.lastMinute ? (nowMs - state.lastMinute) / 1000 : 60; state.lastMinute = nowMs; await accountResources(span); }
     await updateGreenhouseStatus();
+    if (nowMs - (state.lastCameras || 0) >= 60000) { state.lastCameras = nowMs; require('../lib/cameraCapture').tick(db).catch(function (e) { console.error('[cps] cameras:', e.message); }); } // scheduled IP camera photos, in the background
+    if (nowMs - state.lastHealth >= 60000) { state.lastHealth = nowMs; sensorHealth.evaluate(nowMs); await sensorHealth.syncAlarms(module.exports); }
     state.lastTick = db.now(); state.tickCount++; state.tickMs = Date.now() - nowMs;
     sse.publish('tick', { at: state.lastTick, env: state.env, devices: Object.keys(state.devices).map(function (k) { const d = state.devices[k]; return { id: d.id, status: d.status, state: d.state }; }) });
   } catch (e) {

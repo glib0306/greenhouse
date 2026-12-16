@@ -6,6 +6,8 @@ import { api, useApi } from '../lib/api';
 import { num, d, dt, today, addDays } from '../lib/format';
 import { Panel, Kpi, Async, Pill, Btn, Table, Tabs, Modal, Select, Empty } from '../components/ui';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
+import { ProgressionTab } from '../components/diseaseProgress';
+import { AdviceTab } from '../components/treatmentAdvice';
 
 const SEV: [string, string][] = [['None', '未发现'], ['Trace', '零星'], ['Light', '轻'], ['Moderate', '中'], ['Severe', '重']];
 const SEV_COLOR = ['var(--text-2)', '#16a34a', '#e0a100', '#f26b1d', '#dc3c3d'];
@@ -182,10 +184,12 @@ export default function PestsPage() {
       <Kpi icon={<SprayCan size={24} />} color="var(--s2)" label={L('Treatments (30 days)', '防治次数（30 天）')} value={recent.data ? recent.data.rows.filter((r: any) => r.status === 'applied').length : '—'} />
       <Kpi icon={<Gauge size={24} />} color="var(--good)" label={L('Mean efficacy', '平均防效')} value={measured.length ? num(measured.reduce((s: number, r: any) => s + r.efficacy_pct, 0) / measured.length, 0) : '—'} unit={measured.length ? '%' : undefined} sub={measured.length ? 'n=' + measured.length : L('needs follow-up scouting', '需后续巡查')} />
     </div>
-    <div className="mb-tabs"><Tabs value={tab} onChange={setTab} tabs={[{ key: 'board', label: L('REI / PHI board', '禁入 / 安全间隔看板') }, { key: 'treatments', label: L('Treatments', '防治记录') }, { key: 'efficacy', label: L('Efficacy', '防治效果') }, { key: 'scouting', label: L('Scouting log', '巡查记录') }]} /></div>
+    <div className="mb-tabs"><Tabs value={tab} onChange={setTab} tabs={[{ key: 'board', label: L('REI / PHI board', '禁入 / 安全间隔看板') }, { key: 'treatments', label: L('Treatments', '防治记录') }, { key: 'efficacy', label: L('Efficacy', '防治效果') }, { key: 'progression', label: L('Progression', '发展进程') }, { key: 'advice', label: L('Treatment advice', '防治建议') }, { key: 'scouting', label: L('Scouting log', '巡查记录') }]} /></div>
     {tab === 'board' && <BoardTab reload={n} />}
     {tab === 'treatments' && <TreatmentsTab reload={n} onChanged={() => setN((x) => x + 1)} />}
     {tab === 'efficacy' && <EfficacyTab reload={n} />}
+    {tab === 'progression' && <ProgressionTab reload={n} />}
+    {tab === 'advice' && <AdviceTab onUse={(p) => setForm(Object.assign({}, p, { applied_at: today() + ' ' + new Date().toTimeString().slice(0, 5) }))} />}
     {tab === 'scouting' && <ScoutingTab onTreat={(r) => setForm({ scouting_id: r.id, greenhouse_id: r.greenhouse_id, zone_id: r.zone_id, batch_id: r.batch_id, pest_code: r.pest_code, method: 'chemical', applied_at: today() + ' ' + new Date().toTimeString().slice(0, 5) })} />}
     {form && <TreatmentForm initial={form} onClose={() => setForm(null)} onSaved={() => setN((x) => x + 1)} />}
     <p className="dim" style={{ fontSize: 12 }}><Clock size={12} /> {L('REI: nobody enters the treated area without protective equipment until it ends. PHI: the crop of the treated greenhouse / zone / batch may not be harvested before it ends - the Harvest page and batch completion refuse it unless overridden with a documented reason.', 'REI：期满前未穿戴防护装备不得进入处理区域。PHI：期满前不得采收处理温室 / 区域 / 批次的作物——采收页面和批次完成将拒绝，除非填写书面理由覆盖。')} <ClipboardCheck size={12} /></p>

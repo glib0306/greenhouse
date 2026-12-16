@@ -80,6 +80,13 @@ async function authenticate(req) {
   u.permissions = await rolePermissions(u.role_id);
   req.user = u;
 }
+/** An active user with permissions, for work done on their behalf without a request (scheduled reports). */
+async function userById(id) {
+  const u = await db.one('SELECT u.id, u.username, u.display_name, u.role_id, u.site_id, u.language, u.is_active, r.code AS role FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ?', [id]);
+  if (!u || !u.is_active) return null;
+  u.permissions = await rolePermissions(u.role_id);
+  return u;
+}
 function can(user, perm) {
   if (!user) return false;
   const p = user.permissions || [];
@@ -87,7 +94,9 @@ function can(user, perm) {
 }
 /** Middleware factory: require a permission such as 'production:write'. */
 function requirePerm(perm) {
-  return function (req) { if (!can(req.user, perm)) throw forbidden('Missing permission: ' + perm); };
+  const fn = function (req) { if (!can(req.user, perm)) throw forbidden('Missing permission: ' + perm); };
+  fn.perm = perm; // read by the API reference (lib/apidoc.js)
+  return fn;
 }
 
 async function audit(req, action, entity, entityId, details) {
@@ -102,4 +111,4 @@ async function securityEvent(type, username, ip, details) {
   try { await db.query('INSERT INTO security_events (event_type, username, ip, details) VALUES (?,?,?,?)', [type, username || null, ip || null, details || null]); } catch (e) { console.error('[security] failed', e.message); }
 }
 
-module.exports = { hashPassword: hashPassword, verifyPassword: verifyPassword, checkPasswordPolicy: checkPasswordPolicy, sign: sign, verify: verify, authenticate: authenticate, requirePerm: requirePerm, can: can, audit: audit, securityEvent: securityEvent, invalidatePermissions: invalidatePermissions };
+module.exports = { hashPassword: hashPassword, verifyPassword: verifyPassword, checkPasswordPolicy: checkPasswordPolicy, sign: sign, verify: verify, authenticate: authenticate, userById: userById, requirePerm: requirePerm, can: can, audit: audit, securityEvent: securityEvent, invalidatePermissions: invalidatePermissions };

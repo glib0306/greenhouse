@@ -127,6 +127,7 @@ async function analyse(imageId) {
   res.overlay = overlay.toString('base64');
   await db.query("UPDATE crop_images SET analysis=?, model_version=?, canopy_pct=?, symptom_pct=?, top_class=?, status=IF(status='new','analysed',status) WHERE id=?",
     [JSON.stringify(res), model.version, res.canopy_pct, res.symptom_pct, res.top_class, imageId]);
+  await require('./imageHistory').record(imageId, 'vision', res);
   return res;
 }
 

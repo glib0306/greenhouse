@@ -4,12 +4,14 @@ import { Save, Plus, Pencil, Unlock, ShieldCheck, Database, HardDriveDownload, R
 import { useApp, LANGS } from '../lib/app';
 import { api, useApi } from '../lib/api';
 import { num, dt } from '../lib/format';
-import { Panel, Async, Pill, Btn, Table, Tabs, Toggle, Modal, Confirm, SearchBox, Pager } from '../components/ui';
+import { Panel, Async, Pill, Btn, Table, Tabs, Toggle, Modal, Confirm, SearchBox, Pager, Select } from '../components/ui';
+import { PlatformTab } from '../components/platform';
 import { ResourceForm, FieldDef } from '../components/ResourceForm';
 import { ValueLists, PestCatalog, SensorRanges } from '../components/CatalogSettings';
 import { AppearanceControls } from '../components/AppearancePanel';
 import { CrudPanel } from '../components/crud';
 import { NetworkSyncTab } from '../components/netsync';
+import { IRRIGATION_METHODS } from '../components/rootzone';
 import { UpdatesPanel } from '../components/updates';
 
 /** Organisation -> farm -> site (SRS GHM-001..003). Greenhouses and zones below belong to a site. */
@@ -92,6 +94,23 @@ function OutdoorModel({ value, onSaved }: { value: string; onSaved: () => void }
     {!errs.length && <p className="dim" style={{ fontSize: 12.5 }}>{L('Preview', '预览')}: {L('coldest day', '最冷日')} {(n('mean') - n('amplitude')).toFixed(1)} °C, {L('warmest day', '最热日')} {(n('mean') + n('amplitude')).toFixed(1)} °C; {L('today', '今天')} {(seasonal - n('diurnal')).toFixed(1)} … {(seasonal + n('diurnal')).toFixed(1)} °C, {L('day length', '日长')} {dayLen.toFixed(1)} h.</p>}
     {w && <div className="row mt"><Btn kind="primary" busy={busy} icon={<Save size={15} />} onClick={save}>{L('Save', '保存')}</Btn><Btn onClick={() => setV(Object.assign({}, OUT_DEF))}>{L('Defaults', '默认值')}</Btn></div>}
   </>;
+}
+
+/** Clocks of the greenhouses: site time zone, site time and the clock their time-of-day control follows (control.clock). */
+function SiteClocks({ mode }: { mode: string }) {
+  const { L } = useApp();
+  const q = useApi<any>('/cps/clock?m=' + (mode || 'server'));
+  const utc = (m: number) => 'UTC' + (m >= 0 ? '+' : '−') + Math.floor(Math.abs(m) / 60) + (Math.abs(m) % 60 ? ':' + String(Math.abs(m) % 60).padStart(2, '0') : '');
+  return <Panel title={L('Site Clocks', '场区时钟')} style={{ marginTop: 16 }}><Async q={q}>{(c: any) => <>
+    <p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Server time zone', '服务器时区')}: <b>{c.server_tz}</b> ({utc(c.server_offset_min)}), {c.server_time.slice(11, 16)}. {c.mode === 'site'
+      ? L("Lighting window, day/night strategy, daily light integral and irrigation start times follow each greenhouse's site clock.", '补光窗口、昼夜策略、日累计光照和灌溉开始时间按各温室所在场区的时钟运行。')
+      : L('Time-of-day control follows the server clock.', '按时段的控制按服务器时钟运行。')}</p>
+    {c.mode !== 'site' && c.greenhouses.some((g: any) => g.differs) && <p style={{ fontSize: 12.5, color: 'var(--warning, #b45309)' }}>{L("Some sites are in another time zone than the server, so their lights and irrigation run on server time. Choose \"Site clock\" above, or set the server to the site's time zone.", '部分场区与服务器不在同一时区，其补光和灌溉按服务器时间运行。请在上方选择“场区时钟”，或将服务器设为场区时区。')}</p>}
+    <Table rows={c.greenhouses} columns={[{ key: 'code', label: L('Greenhouse', '温室') }, { key: 'site_code', label: L('Site', '场区'), render: (g: any) => g.site_code || '—' },
+      { key: 'timezone', label: L('Time zone', '时区'), render: (g: any) => g.timezone || '—' },
+      { key: 'site_time', label: L('Site time', '场区时间'), render: (g: any) => g.site_time.slice(11, 16) + ' (' + utc(g.offset_min) + ')' },
+      { key: 'control_clock', label: L('Control follows', '控制时钟'), render: (g: any) => <Pill status={g.control_clock === 'site' ? 'good' : g.differs ? 'watch' : 'no_bom'} label={g.control_clock === 'site' ? L('Site clock', '场区时钟') : L('Server clock', '服务器时钟')} /> }]} />
+  </>}</Async></Panel>;
 }
 
 function SettingsForm({ all, keys, onSaved }: { all: any; keys: { k: string; label: string; type?: 'bool' | 'number' | 'text' | 'json' | 'select'; hint?: string; options?: { value: string; label: string }[] }[]; onSaved: () => void }) {
@@ -201,6 +220,7 @@ export default function Settings() {
   const users = useApi<any>(tab === 'users' && can('users:read') ? '/users' : null);
   const roles = useApi<any>(tab === 'users' && can('users:read') ? '/roles' : null);
   const backups = useApi<any>(tab === 'backup' && can('system:backup') ? '/backups' : null);
+  const schema = useApi<any>(tab === 'backup' ? '/system/schema' : null);
   const [auditSearch, setAuditSearch] = useState(''); const [auditPage, setAuditPage] = useState(1);
   const audit = useApi<any>(tab === 'audit' ? '/audit-logs?pageSize=25&page=' + auditPage + '&search=' + encodeURIComponent(auditSearch) : null);
   const ghq = useApi<any>(tab === 'facility' ? '/greenhouses?pageSize=100' : null);
@@ -212,6 +232,8 @@ export default function Settings() {
   const userFields: FieldDef[] = [
     { name: 'username', label: L('Username', '用户名'), required: true, showIf: (v) => !v.id }, { name: 'display_name', label: L('Display name', '显示名称'), required: true },
     { name: 'role_id', label: L('Role', '角色'), type: 'select', required: true, optionsFrom: { path: '/roles', label: (r) => r.name } },
+    { name: 'site_id', label: L('Site', '场地'), type: 'select', optionsFrom: { path: '/sites?pageSize=200', label: (r) => r.code + ' · ' + r.name } },
+    { name: 'access_scope', label: L('Sees greenhouses of', '可见温室范围'), type: 'select', options: [{ value: 'site', label: L('Their site', '本场地') }, { value: 'farm', label: L("All sites of the site's farm", '所属农场的全部场地') }, { value: 'all', label: L('All sites', '全部场地') }], hint: L('Administrators, organization administrators and auditors always see every site. Requests for a greenhouse outside the scope are refused.', '超级管理员、组织管理员和审计员始终可见全部场地。超出范围的温室请求将被拒绝。') },
     { name: 'language', label: L('Language', '语言'), type: 'select', required: true, showIf: (v) => !v.id, options: LANGS },
     { name: 'password', label: L('Password', '密码'), required: false, hint: L('At least 8 characters with letters and digits. Leave blank to keep the current password.', '至少8位，含字母与数字。留空则不修改。') },
     { name: 'is_active', label: L('Active', '启用'), type: 'bool', showIf: (v) => !!v.id }
@@ -225,7 +247,10 @@ export default function Settings() {
   const zoneFields: FieldDef[] = [
     { name: 'greenhouse_id', label: L('Greenhouse', '温室'), type: 'select', required: true, optionsFrom: { path: '/greenhouses?pageSize=100', label: (r) => r.code } },
     { name: 'code', label: L('Code', '编码'), required: true }, { name: 'name', label: L('Name', '名称'), required: true },
-    { name: 'zone_type', label: L('Type', '类型'), type: 'select', required: true, options: ['production', 'nursery', 'storage', 'equipment', 'irrigation', 'climate'].map((x) => ({ value: x, label: x })) }, { name: 'area_m2', label: L('Area (m²)', '面积 (m²)'), type: 'number' }
+    { name: 'zone_type', label: L('Type', '类型'), type: 'select', required: true, options: ['production', 'nursery', 'storage', 'equipment', 'irrigation', 'climate'].map((x) => ({ value: x, label: x })) }, { name: 'area_m2', label: L('Area (m²)', '面积 (m²)'), type: 'number' },
+    { name: 'x_m', label: L('Floor plan: from x (m)', '平面图：起点 x (m)'), type: 'number', hint: L('Metres from the greenhouse corner along its length; empty = not on the plan', '沿温室长度方向距角点的米数；留空 = 不在平面图上') }, { name: 'y_m', label: L('Floor plan: from y (m)', '平面图：起点 y (m)'), type: 'number' },
+    { name: 'length_m', label: L('Zone length (m)', '区域长度 (m)'), type: 'number' }, { name: 'width_m', label: L('Zone width (m)', '区域宽度 (m)'), type: 'number' },
+    { name: 'irrigation_method', label: L('Irrigation method', '灌溉方式'), type: 'select', options: [{ value: '', label: '—' }].concat(Object.keys(IRRIGATION_METHODS).map((k) => ({ value: k, label: lang === 'zh' ? IRRIGATION_METHODS[k][1] : IRRIGATION_METHODS[k][0] }))) }
   ];
   const doRestore = async () => {
     setBusy(true);
@@ -235,7 +260,7 @@ export default function Settings() {
   const tabs = [{ key: 'general', label: L('General', '常规') }, { key: 'appearance', label: L('Appearance', '外观') }, { key: 'face', label: L('Sign-in & Recovery', '登录与恢复') }, { key: 'facility', label: L('Facilities', '设施') }, { key: 'costs', label: L('Costs & Budgets', '成本与预算') }, { key: 'energy', label: L('Light, Energy & Vision', '光照、能源与视觉') }, { key: 'catalogs', label: L('Catalogues', '目录') }, { key: 'simulation', label: L('Simulation', '仿真') }]
     .concat(can('users:read') ? [{ key: 'users', label: L('Users & Roles', '用户与角色') }] : [])
     .concat(can('system:backup') ? [{ key: 'backup', label: L('Backup & Restore', '备份与恢复') }] : [])
-    .concat(can('settings:read') ? [{ key: 'network', label: L('Network & Sync', '网络与同步') }] : [])
+    .concat(can('settings:read') ? [{ key: 'network', label: L('Network & Sync', '网络与同步') }, { key: 'platform', label: L('Platform', '平台') }] : [])
     .concat([{ key: 'system', label: L('System Info', '系统信息') }, { key: 'audit', label: L('Audit Log', '审计日志') }]);
   const SVC: Record<string, [string, string]> = { api: ['API service', 'API 服务'], database: ['Database', '数据库'], device_communication: ['Device communication', '设备通信'], simulator: ['Simulator', '仿真器'], live_stream: ['Live stream', '实时推送'], analytics: ['Python analytics', 'Python 分析'] };
 
@@ -248,8 +273,7 @@ export default function Settings() {
         { k: 'system.date_format', label: L('Date format', '日期格式'), type: 'select', options: ['YYYY-MM-DD', 'DD/MM/YYYY', 'MM/DD/YYYY'].map((x) => ({ value: x, label: x })) },
         { k: 'retention.days', label: L('Sensor data retention (days, ≥30)', '传感器数据保留天数（≥30）'), type: 'number' },
         { k: 'backup.auto', label: L('Automatic daily backup', '每日自动备份'), type: 'bool' }, { k: 'backup.time', label: L('Backup time (HH:MM)', '备份时间 (HH:MM)') },
-        { k: 'notify.alarm', label: L('Alarm notifications (in-app)', '报警通知（应用内）'), type: 'bool' }, { k: 'notify.system_log', label: L('Record system log', '记录系统日志'), type: 'bool' },
-        { k: 'notify.email', label: L('Email notifications', '邮件通知'), type: 'bool', hint: L('Not implemented in this release — no mail server integration.', '本版本未实现 — 无邮件服务器集成。') }
+        { k: 'notify.alarm', label: L('Alarm notifications (in-app)', '报警通知（应用内）'), type: 'bool' }, { k: 'notify.system_log', label: L('Record system log', '记录系统日志'), type: 'bool' }
       ]} /></Panel>}</Async>}
       {tab === 'face' && <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.2fr) minmax(0,1fr)', alignItems: 'start' }}>
         <div style={{ display: 'grid', gap: 16 }}>
@@ -275,6 +299,7 @@ export default function Settings() {
         </Panel>
       </div>}
       {tab === 'network' && <NetworkSyncTab />}
+      {tab === 'platform' && <PlatformTab />}
       {tab === 'facility' && <OrgFarmSites canWrite={can('settings:write')} />}
       {tab === 'facility' && <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', alignItems: 'start' }}>
         <Panel title={<span className="row"><Warehouse size={17} />{L('Greenhouses', '温室')}</span>} right={can('greenhouse:write') && <Btn size="sm" icon={<Plus size={14} />} onClick={() => setFac({ kind: 'gh', v: { site_id: 1, length_m: 80, width_m: 40, height_m: 6, area_m2: 3200 } })}>{L('Add', '新增')}</Btn>}>
@@ -306,23 +331,43 @@ export default function Settings() {
       ]} /></Panel>}</Async>}
       {tab === 'costs' && <Async q={st}>{(s) => <Panel title={L('Closed-Loop Automation', '闭环自动化')} style={{ marginTop: 16 }}><p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Climate rules follow the crop and growth stage in each greenhouse (see Climate Control). These settings tune irrigation, disease response and supply automation.', '环境规则跟随各温室作物及生长阶段（见环境控制）。以下设置调节灌溉、病害响应与供应自动化。')}</p><SettingsForm all={s} onSaved={() => st.reload(true)} keys={[
         { k: 'control.min_dwell_s', label: L('Minimum time between automatic switches (s)', '自动切换最短间隔（秒）'), type: 'number', hint: L('An actuator switched by a rule stays on or off for at least this long, so it cannot cycle every few seconds. 0 turns it off. Default 300.', '规则切换的执行器至少保持此时长，避免数秒内反复启停。0 为关闭。默认 300。') },
+        { k: 'control.heartbeat_s', label: L('Heartbeat to field controllers every (s)', '向现场控制器发送心跳间隔（秒）'), type: 'number', hint: L('A rolling counter written to every "Server Heartbeat (watchdog)" device and sent with edge-controller polls. Program each controller to fall back to its local safe program when the counter stops changing for 3 × this period. 0 turns it off. Default 10.', '滚动计数写入每个“服务器心跳（看门狗）”设备，并随边缘控制器轮询下发。请在控制器中编程：计数在 3 倍周期内不变时切换到本地安全程序。0 为关闭。默认 10。') },
         { k: 'irrigation.moisture_min', label: L('Default substrate moisture min (%)', '默认基质湿度下限 (%)'), type: 'number', hint: L('Below this a scheduled run is lengthened by 25 %. A crop’s own band overrides it.', '低于此值时计划灌溉延长 25%。作物自身范围优先。') },
         { k: 'irrigation.moisture_max', label: L('Default substrate moisture max (%)', '默认基质湿度上限 (%)'), type: 'number', hint: L('At or above this a scheduled run is skipped; a running one stops early 5 points above.', '达到此值时跳过计划灌溉；运行中超过 5 个百分点提前停止。') },
+        { k: 'irrigation.deviation_pct', label: L('Abnormal run: water off plan by more than (%)', '异常灌溉：用水偏离计划超过 (%)'), type: 'number', hint: L('Default 25', '默认 25') },
+        { k: 'substrate.drain_min_pct', label: L('Drain % target: minimum', '回液率目标：下限 (%)'), type: 'number' }, { k: 'substrate.drain_max_pct', label: L('Drain % target: maximum', '回液率目标：上限 (%)'), type: 'number' },
+        { k: 'substrate.drain_ec_rise', label: L('Salinity alert: drain EC above supply by (mS/cm)', '盐分告警：回液 EC 高于供液 (mS/cm)'), type: 'number' }, { k: 'substrate.drain_ph_drift', label: L('Drain pH drift flagged above', '回液 pH 偏移超过'), type: 'number' },
         { k: 'irrigation.skip_empty', label: L('Skip irrigation where nothing is growing', '无在种作物时跳过灌溉'), type: 'bool' },
         { k: 'irrigation.stage_scaling', label: L('Scale run length by growth stage', '按生长阶段调整灌溉时长'), type: 'bool', hint: L('Young crops get 50 % of the planned run, rising to 100 % at 40 % of the cycle.', '幼苗按计划的 50%，至周期 40% 时升至 100%。') },
         { k: 'ai.action_risk_pct', label: L('Pest risk that triggers action (%)', '触发行动的病虫害风险 (%)'), type: 'number', hint: L('Creates a scouting task for the next morning, once per pest and greenhouse while it is open.', '为次日早晨创建巡查任务；每种病虫害每温室仅一项未完成任务。') },
+        { k: 'ai.risk_auto_adjust', label: L('Allow the AI to lower the humidity target on disease risk', '允许 AI 在病害风险时下调湿度目标'), type: 'bool', hint: L('Off by default: the change is only suggested (AI Insights). When on, the climate targets change without asking; who switched it on is kept in the settings history.', '默认关闭：仅给出建议（AI 洞察）。开启后环境目标会自动调整；由谁开启记录在设置历史中。') },
         { k: 'ai.disease_hum_delta', label: L('Humidity cut for disease risk (%RH)', '病害风险时湿度下调 (%RH)'), type: 'number', hint: L('Humidity-driven diseases above the trigger lower the humidity ceiling by this much for 48 h.', '湿度相关病害超过触发值时，湿度上限下调此值 48 小时。') },
         { k: 'erp.auto_plan_production', label: L('Plan production when a short order is confirmed', '确认缺货订单时自动安排生产'), type: 'bool' },
+        { k: 'inventory.costing', label: L('Stock valuation', '库存计价'), type: 'select', options: [{ value: 'average', label: L('Moving weighted average', '移动加权平均') }, { value: 'last', label: L('Latest receipt price', '最近入库价') }], hint: L('Unit cost of a material after each receipt; used for stock value, consumption cost and batch cost. Default: moving weighted average.', '每次入库后的物料单价；用于库存价值、消耗成本和批次成本。默认：移动加权平均。') },
         { k: 'erp.auto_purchase_drafts', label: L('Draft purchase orders for production shortfalls hourly', '每小时为生产缺料生成采购草稿'), type: 'bool', hint: L('Drafts are never sent automatically; review them in Purchasing.', '草稿不会自动发送，请在采购中审核。') }
+      ]} /></Panel>}</Async>}
+      {tab === 'costs' && <Async q={st}>{(s) => <Panel title={L('Fertigation Dosing Safety', '施肥加药安全')} style={{ marginTop: 16 }}><p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Limits of the EC/pH dosing loop. Crossing one stops all dosing pumps for the rest of the run and raises a major alarm. After a sensor or EC/pH stop an operator may resume with a reason once the cause has cleared; volume and time limits cannot be resumed. These limits are a software layer: the dosing unit must still have its own interlocks.', 'EC/pH 加药回路的限值。超限即停止本次所有加药泵并发出重要报警。传感器或 EC/pH 停止后，原因消除时操作员可填写原因恢复；用量与时长限值不可恢复。这些限值是软件层保护，加药设备仍须有自身联锁。')}</p><SettingsForm all={s} onSaved={() => st.reload(true)} keys={[
+        { k: 'fert.ec_cutoff_margin', label: L('EC cut-off above the recipe maximum (mS/cm)', 'EC 切断：高于配方上限 (mS/cm)'), type: 'number', hint: L('0.2–3. Default 1.5.', '0.2–3。默认 1.5。') },
+        { k: 'fert.ph_low_margin', label: L('pH cut-off below the recipe target', 'pH 切断：低于配方目标'), type: 'number', hint: L('Acid over-dosing. 0.3–2.5. Default 1.0.', '防酸过量。0.3–2.5。默认 1.0。') },
+        { k: 'fert.ph_low_delay_s', label: L('pH below the cut-off for (s)', 'pH 低于切断值持续（秒）'), type: 'number', hint: L('0–300. Default 20.', '0–300。默认 20。') },
+        { k: 'fert.max_stock_l_run', label: L('Maximum stock A+B per run (L)', '每次 A+B 母液上限 (L)'), type: 'number', hint: L('Default 60.', '默认 60。') },
+        { k: 'fert.max_acid_l_run', label: L('Maximum acid per run (L)', '每次酸液上限 (L)'), type: 'number', hint: L('Default 5.', '默认 5。') },
+        { k: 'fert.max_dose_factor', label: L('Maximum stock per m³ of water (× recipe)', '每立方米水母液上限（配方倍数）'), type: 'number', hint: L('Checked after 200 L of water. 1.2–10. Default 2.5.', '用水 200 L 后检查。1.2–10。默认 2.5。') },
+        { k: 'fert.max_dosing_min', label: L('Maximum dosing time per run (min)', '每次加药时长上限（分钟）'), type: 'number', hint: L('Default 150.', '默认 150。') },
+        { k: 'fert.max_resumes', label: L('Operator resumes allowed per run', '每次运行允许操作员恢复次数'), type: 'number', hint: L('0 disables resuming. Default 2.', '0 为不允许恢复。默认 2。') },
+        { k: 'fert.alarm_delay_s', label: L('Out-of-tolerance alarm after (s)', '超出容差报警延时（秒）'), type: 'number', hint: L('Default 120.', '默认 120。') },
+        { k: 'fert.mpc', label: L('Let the root-zone model choose the EC setpoint', '由根区模型选择 EC 设定值'), type: 'bool', hint: L('Off by default: the loop follows the recipe target EC. The model is trained on synthetic data; switch it on only after checking its predictions against your own runs.', '默认关闭：回路跟踪配方目标 EC。模型基于合成数据训练；须先用本场运行数据核对其预测再开启。') }
       ]} /></Panel>}</Async>}
       {tab === 'costs' && <Async q={st}>{(s) => <SensorRanges all={s} onSaved={() => st.reload(true)} />}</Async>}
       {tab === 'energy' && <Async q={st}>{(s) => <Panel title={L('Light & CO₂ Control', '补光与 CO₂ 控制')}><p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Used by the automation rules, the climate targets and the scenario / energy simulations. A crop’s own stage targets take precedence where they set a value.', '用于自动化规则、环境目标以及情景/能源仿真。作物生长阶段目标有设定时优先。')}</p><SettingsForm all={s} onSaved={() => st.reload(true)} keys={[
         { k: 'control.lights_start', label: L('Lights-on hour (0–23)', '补光开始时刻 (0–23)'), type: 'number', hint: L('Start of the photoperiod. The energy optimiser may move it to the cheapest window. Default 6.', '光周期开始时刻。能源优化可将其移至最便宜时段。默认 6。') },
+        { k: 'control.clock', label: L('Time-of-day control follows', '按时段控制所用时钟'), type: 'select', options: [{ value: 'server', label: L('Server clock', '服务器时钟') }, { value: 'site', label: L("Site clock (each greenhouse's site time zone)", '场区时钟（各温室所在场区时区）') }], hint: L('Lighting window, day/night strategy, daily light integral and irrigation start times. Use the site clock when this server runs sites in other time zones.', '补光窗口、昼夜策略、日累计光照与灌溉开始时间。本服务器管理其他时区的场区时使用场区时钟。') },
         { k: 'control.photoperiod_h', label: L('Default photoperiod (h, 1–24)', '默认光周期（小时，1–24）'), type: 'number', hint: L('Used when the growth stage sets none. Default 16.', '生长阶段未设定时使用。默认 16。') },
         { k: 'control.lux_to_ppfd', label: L('Lux → PPFD factor (µmol/m²/s per lux)', '照度 → PPFD 系数（µmol/m²/s 每 lux）'), type: 'number', hint: L('Converts light-sensor lux to PAR for the DLI. 0.0185 suits sunlight; LED and HPS lamps differ (0.005–0.05).', '将光照传感器 lux 换算为 PAR 以计算 DLI。0.0185 适用于日光；LED 与高压钠灯不同（0.005–0.05）。') },
         { k: 'control.co2_min_lux', label: L('CO₂ dosing needs at least (lux)', 'CO₂ 施肥最低照度 (lux)'), type: 'number', hint: L('No dosing below this light level, because the crop takes up little CO₂. Default 5000.', '低于此照度不施 CO₂，因作物吸收很少。默认 5000。') },
         { k: 'control.co2_vent_inhibit', label: L('Stop CO₂ dosing above vent opening (0–1)', '通风开度超过此值停止施 CO₂ (0–1)'), type: 'number', hint: L('Fraction of full vent / fan output; above it the gas would leave the house. Default 0.25.', '占通风/风机满开度的比例；超过时 CO₂ 会散失。默认 0.25。') }
       ]} /></Panel>}</Async>}
+      {tab === 'energy' && <Async q={st}>{(s) => <SiteClocks mode={s['control.clock'] || 'server'} />}</Async>}
       {tab === 'energy' && <Async q={st}>{(s) => <Panel title={L('Energy Optimiser', '能源优化')} style={{ marginTop: 16 }}><p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Prices and values used by the Energy page and the daily optimiser. Results are model estimates from the greenhouse simulation, not measurements.', '能源页面与每日优化使用的价格与价值。结果为温室仿真模型估算，非实测。')}</p><SettingsForm all={s} onSaved={() => st.reload(true)} keys={[
         { k: 'energy.auto_apply', label: L('Run the optimiser daily and apply the result', '每日运行优化并应用结果'), type: 'bool', hint: L('Only greenhouses in automatic mode with a crop growing. Applied corrections expire after 26 h.', '仅限自动模式且有在种作物的温室。应用的修正 26 小时后失效。') },
         { k: 'energy.optimise_hour', label: L('Daily run hour (0–23)', '每日运行时刻 (0–23)'), type: 'number', hint: L('Default 22, so the plan covers the next day.', '默认 22，计划覆盖次日。') },
@@ -330,7 +375,12 @@ export default function Settings() {
         { k: 'energy.co2_price_kg', label: L('CO₂ gas price (CNY/kg)', 'CO₂ 气价（元/kg）'), type: 'number' },
         { k: 'energy.co2_kg_h', label: L('CO₂ dosing rate (kg/h per greenhouse)', 'CO₂ 施放速率（kg/h 每温室）'), type: 'number' },
         { k: 'energy.produce_value_kg', label: L('Produce value (CNY/kg fresh weight)', '产品价值（元/kg 鲜重）'), type: 'number', hint: L('Values the extra growth from heat, light and CO₂ in the crop model.', '用于在作物模型中评估加温、补光与 CO₂ 带来的增产价值。') },
-        { k: 'energy.tariff', label: L('Time-of-use electricity tariff (JSON)', '分时电价 (JSON)'), type: 'json', hint: L('A list of hour bands covering 0–24 h, e.g. [{"from":0,"to":7,"price":0.35},{"from":7,"to":24,"price":0.7}]. Prices in CNY/kWh.', '覆盖 0–24 小时的时段列表，例如 [{"from":0,"to":7,"price":0.35},{"from":7,"to":24,"price":0.7}]。价格单位 元/kWh。') }
+        { k: 'energy.tariff', label: L('Time-of-use electricity tariff (JSON)', '分时电价 (JSON)'), type: 'json', hint: L('A list of hour bands covering 0–24 h, e.g. [{"from":0,"to":7,"price":0.35},{"from":7,"to":24,"price":0.7}]. Prices in CNY/kWh.', '覆盖 0–24 小时的时段列表，例如 [{"from":0,"to":7,"price":0.35},{"from":7,"to":24,"price":0.7}]。价格单位 元/kWh。') },
+        { k: 'energy.peak_limit_kw', label: L('Site peak demand limit (kW, 0 = none)', '场区需量上限（kW，0 = 不限）'), type: 'number', hint: L('Above it an alert is raised and the battery shaves the peak.', '超过时告警，并由储能电池削峰。') },
+        { k: 'energy.demand_charge_per_kw', label: L('Demand charge (CNY per kW per month)', '需量电费（元/kW/月）'), type: 'number' },
+        { k: 'energy.export_price', label: L('Solar export price (CNY/kWh)', '光伏上网电价（元/kWh）'), type: 'number' },
+        { k: 'energy.battery_grid_charge', label: L('Charge the battery from the grid in the cheapest band', '在最低电价时段从电网为电池充电'), type: 'bool' },
+        { k: 'energy.hdd_base_c', label: L('Degree-day base temperature (°C)', '度日基准温度 (°C)'), type: 'number' }
       ]} /></Panel>}</Async>}
       {tab === 'energy' && <Async q={st}>{(s) => <Panel title={L('Crop Vision', '作物视觉')} style={{ marginTop: 16 }}><SettingsForm all={s} onSaved={() => st.reload(true)} keys={[
         { k: 'vision.alert_pct', label: L('Symptom alert from (% of leaf area, 0–100)', '症状告警阈值（叶面积 %，0–100）'), type: 'number', hint: L('An analysed image at or above this share of symptomatic leaf area is flagged and proposes a scouting record. Default 3.', '分析后症状叶面积占比达到此值的图像会被标记，并建议创建巡查记录。默认 3。') }
@@ -344,7 +394,7 @@ export default function Settings() {
       {tab === 'users' && <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1.6fr) minmax(0,1fr)', alignItems: 'start' }}>
         <Panel title={L('Users', '用户')} right={can('users:write') && <Btn size="sm" icon={<Plus size={14} />} onClick={() => setUserForm({ language: lang })}>{L('Add User', '新增用户')}</Btn>}>
           <Async q={users}>{(u) => <Table rows={u.rows} columns={[
-            { key: 'username', label: L('Username', '用户名'), render: (r: any) => <b>{r.username}</b> }, { key: 'display_name', label: L('Name', '姓名') }, { key: 'role_name', label: L('Role', '角色') },
+            { key: 'username', label: L('Username', '用户名'), render: (r: any) => <b>{r.username}</b> }, { key: 'display_name', label: L('Name', '姓名') }, { key: 'role_name', label: L('Role', '角色') }, { key: 'access_scope', label: L('Sees', '可见范围'), render: (r: any) => ['admin', 'org_admin', 'auditor'].indexOf(r.role) >= 0 || !r.site_id || r.access_scope === 'all' ? L('All sites', '全部场地') : (r.access_scope === 'farm' ? L('Farm of ', '农场：') : L('Site ', '场地 ')) + (r.site_code || r.site_id) },
             { key: 'last_login_at', label: L('Last login', '最近登录'), render: (r: any) => dt(r.last_login_at) },
             { key: 'face', label: L('Face', '人脸'), render: (r: any) => Number(r.face_enrolled) ? <span className="row" style={{ gap: 6 }}><ScanFace size={15} color="var(--good)" />{can('users:write') && <button className="act" title={L('Remove face data', '删除人脸数据')} onClick={() => api('/users/' + r.id + '/face', { method: 'DELETE' }).then(() => { toast(L('Face data removed', '人脸数据已删除'), 'success'); users.reload(true); }).catch((e) => toast(e.message, 'error'))}><Trash2 size={14} /></button>}</span> : <span className="muted">—</span> },
             { key: 'recovery', label: L('Recovery codes', '恢复码'), render: (r: any) => Number(r.recovery_left) ? <span className="row" style={{ gap: 6 }}><LifeBuoy size={15} color="var(--good)" />{r.recovery_left}</span> : <span className="muted">—</span> },
@@ -379,6 +429,20 @@ export default function Settings() {
           {b.failed.length > 0 && <><h4 style={{ margin: '14px 0 6px' }} className="down">{L('Failed backups', '失败的备份')}</h4><Table rows={b.failed} rowKey={(r: any, i) => i} columns={[{ key: 'created_at', label: L('Time', '时间'), render: (r: any) => dt(r.created_at) }, { key: 'message', label: L('Error', '错误') }]} /></>}
         </>}</Async>
       </Panel>}
+      {tab === 'backup' && <Panel title={<span className="row"><Database size={17} />{L('Database Schema History', '数据库结构变更历史')}</span>}>
+        <Async q={schema}>{(s) => <>
+          <p className="dim" style={{ marginTop: 0, fontSize: 12.5 }}>{L('Each start-up checks the database structure and records a row when the program version or the schema changes. Schema id ', '每次启动都会检查数据库结构，程序版本或结构变化时记录一行。结构标识 ')}<code>{s.schema_id}</code> · v{s.app_version} · {s.tables_known} {L('managed tables', '张受管表')} · {s.columns_known} {L('managed columns', '个受管列')}</p>
+          <Table rows={s.rows} rowKey={(r: any) => r.id} columns={[
+            { key: 'applied_at', label: L('Time', '时间'), render: (r: any) => dt(r.applied_at) },
+            { key: 'app_version', label: L('Version', '版本'), render: (r: any) => <b>{r.app_version}</b> },
+            { key: 'schema_id', label: L('Schema id', '结构标识'), render: (r: any) => <code style={{ fontSize: 11.5 }}>{r.schema_id}</code> },
+            { key: 'status', label: L('Result', '结果'), render: (r: any) => <Pill status={r.status === 'ok' ? 'ok' : 'failed'} /> },
+            { key: 'n_changes', label: L('Changes', '变更'), num: true },
+            { key: 'duration_ms', label: L('Took', '耗时'), num: true, render: (r: any) => r.duration_ms == null ? '—' : num(r.duration_ms) + ' ms' },
+            { key: 'note', label: L('Detail', '说明'), render: (r: any) => <span className="dim" style={{ fontSize: 12 }} title={r.changes ? r.changes.join(', ') : ''}>{r.note || (r.changes && r.changes.length ? r.changes.slice(0, 4).join(', ') + (r.changes.length > 4 ? ' …' : '') : '—')}</span> }
+          ]} empty={L('No history yet', '暂无记录')} />
+        </>}</Async>
+      </Panel>}
       {tab === 'system' && <Async q={info}>{(i) => <div className="grid" style={{ gridTemplateColumns: 'minmax(0,1fr) minmax(0,1fr)', alignItems: 'start' }}>
         <Panel title={<span className="row"><Server size={17} />{L('System Information', '系统信息')}</span>}>
           <dl className="kv">
@@ -398,7 +462,8 @@ export default function Settings() {
       {tab === 'audit' && <Panel title={L('Audit Log', '审计日志')} right={<SearchBox value={auditSearch} onChange={(v) => { setAuditSearch(v); setAuditPage(1); }} placeholder={L('User, entity, action…', '用户、对象、操作…')} />}>
         <Async q={audit}>{(a) => <><Table rows={a.rows} columns={[{ key: 'created_at', label: L('Time', '时间'), render: (r: any) => dt(r.created_at) }, { key: 'username', label: L('User', '用户') }, { key: 'action', label: L('Action', '操作'), render: (r: any) => <span className="tag">{r.action}</span> }, { key: 'entity', label: L('Entity', '对象') }, { key: 'entity_id', label: 'ID' }, { key: 'ip', label: 'IP' }, { key: 'details', label: L('Details', '详情'), render: (r: any) => <span className="dim" style={{ fontSize: 12, maxWidth: 420, display: 'inline-block', overflow: 'hidden', textOverflow: 'ellipsis', verticalAlign: 'bottom' }} title={r.details || ''}>{r.details || ''}</span> }]} /><Pager page={a.page} pageSize={a.pageSize} total={a.total} onPage={setAuditPage} /></>}</Async>
       </Panel>}
-      {userForm && <ResourceForm title={userForm.id ? L('Edit User', '编辑用户') + ' ' + userForm.username : L('Add User', '新增用户')} path="/users" id={userForm.id} fields={userFields.map((f) => f.name === 'password' && !userForm.id ? Object.assign({}, f, { required: true, hint: L('At least 8 characters with letters and digits.', '至少8位，含字母与数字。') }) : f)} initial={userForm.id ? { display_name: userForm.display_name, email: userForm.email, role_id: userForm.role_id, is_active: userForm.is_active } : userForm} transform={(b) => { if (!b.password) delete b.password; return b; }} onClose={() => setUserForm(null)} onSaved={() => users.reload()} />}
+      {tab === 'audit' && can('settings:read') && <SecurityEvents />}
+      {userForm && <ResourceForm title={userForm.id ? L('Edit User', '编辑用户') + ' ' + userForm.username : L('Add User', '新增用户')} path="/users" id={userForm.id} fields={userFields.map((f) => f.name === 'password' && !userForm.id ? Object.assign({}, f, { required: true, hint: L('At least 8 characters with letters and digits.', '至少8位，含字母与数字。') }) : f)} initial={userForm.id ? { display_name: userForm.display_name, email: userForm.email, role_id: userForm.role_id, site_id: userForm.site_id, access_scope: userForm.access_scope || 'site', is_active: userForm.is_active } : Object.assign({ access_scope: 'site' }, userForm)} transform={(b) => { if (!b.password) delete b.password; return b; }} onClose={() => setUserForm(null)} onSaved={() => users.reload()} />}
       {roleEdit && <RoleEditor role={roleEdit} onClose={() => setRoleEdit(null)} onSaved={() => roles.reload()} />}
       {keyView && <Modal title={L('Backup encryption key', '备份加密密钥')} onClose={() => setKeyView(null)} footer={<><Btn icon={<Copy size={14} />} onClick={() => { navigator.clipboard.writeText(keyView.key_hex).then(() => toast(L('Copied', '已复制'), 'success'), () => {}); }}>{L('Copy', '复制')}</Btn><Btn kind="primary" onClick={() => setKeyView(null)}>{L('Done', '完成')}</Btn></>}>
         <p style={{ marginTop: 0 }}>{L('Keep this key somewhere safe away from this PC (printed, or in a password manager). Without it an encrypted backup cannot be restored, also not on a new PC.', '请将此密钥保存在本机以外的安全位置（打印或密码管理器）。没有它，加密备份无法恢复，在新电脑上也一样。')}</p>
@@ -415,4 +480,16 @@ export default function Settings() {
       {clean && <Confirm danger title={L('Purge old data', '清理过期数据')} message={L('Delete sensor readings, events and command logs older than the retention period (', '删除早于保留期限（') + (st.data ? st.data['retention.days'] : '—') + L(' days)? Back up first if you need them.', ' 天）的传感器读数、事件和命令日志？如需保留请先备份。')} onConfirm={async () => { const r = await api('/system/clean-data', { method: 'POST' }); toast(L('Deleted ', '已删除 ') + r.readings_deleted + L(' readings, ', ' 条读数，') + r.events_deleted + L(' events', ' 条事件'), 'success'); }} onClose={() => setClean(false)} />}
     </>
   );
+}
+
+/** Sign-in and account-recovery events (security_events): failed and locked sign-ins, recovery attempts. */
+function SecurityEvents() {
+  const { L } = useApp();
+  const [type, setType] = useState(''); const [page, setPage] = useState(1);
+  const q = useApi<any>('/security-events?pageSize=25&page=' + page + (type ? '&event_type=' + type : ''), { deps: [type, page] });
+  const TYPES: Record<string, [string, string]> = { login_ok: ['Signed in', '登录成功'], login_failed: ['Wrong password', '密码错误'], login_locked: ['Account locked', '账户锁定'], login_inactive: ['Inactive account', '账户停用'], face_login_failed: ['Face sign-in failed', '人脸登录失败'], password_recovered: ['Password recovered', '密码已找回'], recovery_failed: ['Recovery failed', '找回失败'] };
+  const bad = (t: string) => t !== 'login_ok' && t !== 'password_recovered';
+  return <Panel title={L('Security Events', '安全事件')} style={{ marginTop: 16 }} right={<Select value={type} onChange={(v) => { setType(v); setPage(1); }} options={[{ value: '', label: L('All events', '全部事件') }].concat(Object.keys(TYPES).map((k) => ({ value: k, label: L(TYPES[k][0], TYPES[k][1]) })))} />}>
+    <Async q={q}>{(x) => <><Table rows={x.rows} columns={[{ key: 'created_at', label: L('Time', '时间'), render: (r: any) => dt(r.created_at) }, { key: 'event_type', label: L('Event', '事件'), render: (r: any) => <Pill status={bad(r.event_type) ? 'warning' : 'ok'} label={TYPES[r.event_type] ? L(TYPES[r.event_type][0], TYPES[r.event_type][1]) : r.event_type} /> }, { key: 'username', label: L('User', '用户'), render: (r: any) => r.username || '—' }, { key: 'ip', label: 'IP' }, { key: 'details', label: L('Details', '详情'), render: (r: any) => <span className="dim" style={{ fontSize: 12 }}>{r.details || ''}</span> }]} /><Pager page={x.page} pageSize={x.pageSize} total={x.total} onPage={setPage} /></>}</Async>
+  </Panel>;
 }

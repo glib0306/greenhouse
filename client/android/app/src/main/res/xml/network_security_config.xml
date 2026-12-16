@@ -1,8 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- HTTPS servers are trusted only through their own CA, pinned in code (core/ApiClient).
-     Plain HTTP stays possible for installations that have not set up HTTPS yet (the Sync tab marks it as not encrypted). -->
-<network-security-config>
-    <base-config cleartextTrafficPermitted="true">
-        <trust-anchors><certificates src="system" /></trust-anchors>
-    </base-config>
-</network-security-config>

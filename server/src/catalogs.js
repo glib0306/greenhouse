@@ -129,7 +129,9 @@ const PHOTO_CREDITS = {
 const DEFAULT_VALID_RANGES = {
   temperature: [-40, 70], humidity: [0, 100], co2: [0, 10000], light: [0, 200000], soil_moisture: [0, 100], root_temperature: [-20, 60], tank_level: [0, 100], nutrient_a_level: [0, 100],
   nutrient_b_level: [0, 100], water_flow: [0, 1000], irrigation_pressure: [0, 16], power: [0, 5000], water_temperature: [-5, 60], snow_load: [0, 20], outdoor_temperature: [-50, 60],
-  supply_ec: [0, 10], supply_ph: [2, 12], drain_ec: [0, 15], drain_ph: [2, 12]
+  supply_ec: [0, 10], supply_ph: [2, 12], drain_ec: [0, 15], drain_ph: [2, 12],
+  solar_radiation: [0, 1500], outdoor_radiation: [0, 1500], par: [0, 3000], air_pressure: [800, 1100], pressure_diff: [-500, 500], air_speed: [0, 20],
+  wind_speed: [0, 75], wind_direction: [0, 360], rain: [0, 300], leaf_wetness: [0, 100], leaf_temperature: [-20, 60], drain_flow: [0, 1000]
 };
 const DEFAULT_SETTINGS = {
   'cps.climate_good_pct': '90', 'cps.climate_watch_pct': '75', 'cps.valid_ranges': JSON.stringify(DEFAULT_VALID_RANGES),
@@ -137,6 +139,8 @@ const DEFAULT_SETTINGS = {
   'irrigation.moisture_min': '35', 'irrigation.moisture_max': '50', 'irrigation.skip_empty': 'true', 'irrigation.stage_scaling': 'true',
   // Pest & disease risk at or above this % creates a scouting task; humidity-driven diseases also lower the humidity target
   'ai.action_risk_pct': '40', 'ai.disease_hum_delta': '5',
+  // ... but only when an administrator has authorized the AI to change climate targets (SRS 3.13)
+  'ai.risk_auto_adjust': 'false',
   // Supply: plan production for short lines when an order is confirmed; draft purchase orders for production shortfalls
   'erp.auto_plan_production': 'true', 'erp.auto_purchase_drafts': 'true',
   // Minimum time an automatically switched actuator stays in its new state (anti-short-cycling)
@@ -173,6 +177,13 @@ function pestRow(p, i) {
  */
 async function ensureCatalogs(query, opts) {
   opts = opts || {}; const added = [];
+  // Material categories added after the first release (an installed database keeps its own list otherwise)
+  if (Number((await query('SELECT COUNT(*) AS n FROM material_categories'))[0].n)) {
+    for (const c of MATERIAL_CATEGORIES_LATER) {
+      const r = await query('INSERT IGNORE INTO material_categories (code, name, name_zh) VALUES (?,?,?)', c);
+      if (r && r.affectedRows) added.push('material category ' + c[0]);
+    }
+  }
   // Pests
   if (!Number((await query('SELECT COUNT(*) AS n FROM pests'))[0].n)) {
     for (let i = 0; i < DEFAULT_PESTS.length; i++) await query('INSERT INTO pests (code, name_en, name_zh, kind, hosts, rule, advice_en, advice_zh, sort_order) VALUES (?,?,?,?,?,?,?,?,?)', pestRow(DEFAULT_PESTS[i], i));
@@ -274,7 +285,15 @@ async function ensureCatalogs(query, opts) {
   return added;
 }
 
+/** CRM-004 / inventory: categories that a database installed before them gets on the next migration. */
+const MATERIAL_CATEGORIES_LATER = [['PLANT', 'Seedlings & Planting Material', '种苗与繁殖材料'], ['IRRIG', 'Irrigation Materials', '灌溉材料']];
+
+/** PRM-008: reasons a harvested product is rejected, and what happens to it. */
+const REJECTION_REASONS = ['pest_damage', 'disease', 'mechanical_damage', 'size_out_of_spec', 'shape_defect', 'colour_defect', 'overripe', 'underripe', 'cracking', 'sunscald', 'residue_over_mrl', 'contamination', 'decay', 'other'];
+const REJECTION_DISPOSITIONS = ['discard', 'compost', 'animal_feed', 'downgrade', 'rework', 'returned'];
+
 module.exports = {
+  REJECTION_REASONS: REJECTION_REASONS, REJECTION_DISPOSITIONS: REJECTION_DISPOSITIONS,
   TABLES: TABLES, COLUMNS: COLUMNS, PEST_FEATS: PEST_FEATS, DEFAULT_PESTS: DEFAULT_PESTS, DEFAULT_LOOKUPS: DEFAULT_LOOKUPS, LOOKUP_LISTS: LOOKUP_LISTS,
   PLANT_FORMS: PLANT_FORMS, GROWING_SYSTEMS: GROWING_SYSTEMS, CROP_FORM_DEFAULTS: CROP_FORM_DEFAULTS, DEFAULT_VALID_RANGES: DEFAULT_VALID_RANGES, DEFAULT_SETTINGS: DEFAULT_SETTINGS,
   parseRanges: parseRanges, ensureCatalogs: ensureCatalogs, CROP_LIGHT_CO2: CROP_LIGHT_CO2, CATEGORY_LIGHT_CO2: CATEGORY_LIGHT_CO2, stageLightFactor: stageLightFactor

@@ -16,6 +16,7 @@
  */
 const db = require('../db');
 const ml = require('./ml');
+const pool = require('./mlPool'); // model fitting in worker threads (the API thread keeps answering)
 const { bad } = require('./http');
 
 const DAY = 86400000;
@@ -193,21 +194,25 @@ async function trainYield(opts) {
 
   // Ridge alpha from an inner time split of the training part
   const nVal = Math.max(4, Math.round(nTrain * 0.2)); let alpha = 3, bestVal = Infinity;
-  [0.1, 0.3, 1, 3, 10, 30].forEach(function (a) { const m = ml.ridgeFit(Xtr.slice(0, nTrain - nVal), ytr.slice(0, nTrain - nVal), a); const e = ml.regMetrics(ytr.slice(nTrain - nVal), Xtr.slice(nTrain - nVal).map(function (x) { return ml.predict(m, x); })).mae; if (e < bestVal) { bestVal = e; alpha = a; } });
+  const ALPHAS = [0.1, 0.3, 1, 3, 10, 30];
+  const ridges = await Promise.all(ALPHAS.map(function (a) { return pool.run('ridgeFit', Xtr.slice(0, nTrain - nVal), ytr.slice(0, nTrain - nVal), a); }));
+  ALPHAS.forEach(function (a, k) { const m = ridges[k]; const e = ml.regMetrics(ytr.slice(nTrain - nVal), Xtr.slice(nTrain - nVal).map(function (x) { return ml.predict(m, x); })).mae; if (e < bestVal) { bestVal = e; alpha = a; } });
   const fit = {
-    baseline: function (X1, y1) { return ml.baselineFit(X1, y1, cropCols); },
-    ridge: function (X1, y1) { return ml.ridgeFit(X1, y1, alpha); },
-    gbt: function (X1, y1) { return ml.gbtFit(X1, y1, { rounds: 220, lr: 0.05, depth: 3, minLeaf: Math.max(3, Math.round(X1.length / 40)), subsample: 0.8 }); }
+    baseline: function (X1, y1) { return pool.run('baselineFit', X1, y1, cropCols); },
+    ridge: function (X1, y1) { return pool.run('ridgeFit', X1, y1, alpha); },
+    gbt: function (X1, y1) { return pool.run('gbtFit', X1, y1, { rounds: 220, lr: 0.05, depth: 3, minLeaf: Math.max(3, Math.round(X1.length / 40)), subsample: 0.8 }); }
   };
-  const cands = Object.keys(fit).map(function (alg) {
-    const m = fit[alg](Xtr, ytr); const p = Xte.map(function (x) { return ml.predict(m, x); });
+  const algs = Object.keys(fit);
+  const fitted = await Promise.all(algs.map(function (alg) { return fit[alg](Xtr, ytr); }));
+  const cands = algs.map(function (alg, k) {
+    const m = fitted[k]; const p = Xte.map(function (x) { return ml.predict(m, x); });
     return { algorithm: alg, metrics: ml.regMetrics(yte, p), pred: p };
   });
   const order = { baseline: 2, ridge: 1, gbt: 0 };
   cands.sort(function (a, b) { return a.metrics.mae - b.metrics.mae || order[b.algorithm] - order[a.algorithm]; });
   const best = cands[0];
   const res = yte.map(function (v, i) { return v - best.pred[i]; });
-  const finalModel = fit[best.algorithm](X, y);
+  const finalModel = await fit[best.algorithm](X, y);
 
   // Importance: drop in accuracy is expensive; use the model's own measure, grouped by feature family.
   const raw = {};
@@ -398,7 +403,7 @@ async function trainPests(opts) {
     const nTest = Math.max(15, Math.round(keep.length * 0.25)); const nTrain = keep.length - nTest;
     const impute = {}; PEST_FEATS.forEach(function (k) { const v = Fk.slice(0, nTrain).map(function (f) { return f[k]; }).filter(function (x) { return x !== null && x !== undefined; }); impute[k] = v.length ? ml.mean(v) : 0; });
     const X = Fk.map(function (f) { return PEST_FEATS.map(function (k) { return f[k] === null || f[k] === undefined ? impute[k] : f[k]; }); });
-    const cand = ml.logisticFit(X.slice(0, nTrain), y.slice(0, nTrain), 2);
+    const cand = await pool.run('logisticFit', X.slice(0, nTrain), y.slice(0, nTrain), 2);
     const yt = y.slice(nTrain); const pc = X.slice(nTrain).map(function (x) { return ml.predict(cand, x); }); const pr = Fk.slice(nTrain).map(function (f) { return ruleProb(pest, f); });
     const mc = ml.clsMetrics(yt, pc), mr = ml.clsMetrics(yt, pr);
     const active = await activeModel('pest:' + p);
@@ -406,7 +411,7 @@ async function trainPests(opts) {
     if (active && active.model) { const pa = X.slice(nTrain).map(function (x, i) { return ml.predict(active.model.model, PEST_FEATS.map(function (k) { const v = Fk[nTrain + i][k]; return v === null || v === undefined ? (active.model.impute[k] || 0) : v; })); }); ref = { name: 'v' + active.version, brier: ml.clsMetrics(yt, pa).brier }; }
     // Must be better calibrated (Brier) than the reference AND rank risk usefully (AUC >= 0.6).
     const promoted = !!opts.forcePromote || (mc.brier < ref.brier * (1 - s.promote_margin) && mc.auc !== null && mc.auc >= 0.6);
-    const finalModel = ml.logisticFit(X, y, 2);
+    const finalModel = await pool.run('logisticFit', X, y, 2);
     const coef = PEST_FEATS.map(function (k, i) { return { feature: k, label: P_LABEL[k], weight: round(finalModel.w[i + 1], 3) }; }).sort(function (a, b) { return Math.abs(b.weight) - Math.abs(a.weight); });
     const version = await nextVersion('pest:' + p);
     const metrics = { target: 'found at scouting (severity >= 1)', test: mc, rule: mr, compared_with: ref, decision: { promoted: promoted, margin: s.promote_margin }, coefficients: coef, split: { train_to: obs[keep[nTrain - 1]].d, test_from: obs[keep[nTrain]].d } };
@@ -504,20 +509,36 @@ const HUMID_FEATS = ['h_botrytis_7d', 'h_downy_7d', 'h_rh95_7d', 'rh_mean_7d'];
  * For every greenhouse and pest whose risk is at or above ai.action_risk_pct while a host crop grows:
  *  - a scouting task for the next morning (one open task per greenhouse and pest), with the drivers and advice;
  *  - for humidity-driven diseases, the greenhouse's humidity target is lowered by ai.disease_hum_delta for 48 h
- *    (climate_adjustments, read by cps/targets.js), so ventilation / dehumidifying start earlier.
+ *    (climate_adjustments, read by cps/targets.js), so ventilation / dehumidifying start earlier - only when an
+ *    administrator has authorized it (ai.risk_auto_adjust = 'true', SRS 3.13: autonomous actuation needs explicit
+ *    authorization). Otherwise the correction is returned as a suggestion and nothing changes in the climate.
  * Runs hourly with the self-learning job; idempotent.
+ * opts.dryRun: only list the humidity corrections that apply now (no tasks, nothing changed).
+ * opts.apply = { greenhouse_id, pest }: a person applies that one correction (authorized by the request itself).
  */
-async function pestActions() {
-  const st = {}; (await db.query("SELECT skey, svalue FROM settings WHERE skey IN ('ai.action_risk_pct','ai.disease_hum_delta')")).forEach(function (x) { st[x.skey] = Number(x.svalue); });
+async function pestActions(opts) {
+  opts = opts || {};
+  const st = {}; (await db.query("SELECT skey, svalue FROM settings WHERE skey IN ('ai.action_risk_pct','ai.disease_hum_delta','ai.risk_auto_adjust')")).forEach(function (x) { st[x.skey] = x.skey === 'ai.risk_auto_adjust' ? x.svalue : Number(x.svalue); });
+  const authorized = st['ai.risk_auto_adjust'] === 'true' || !!opts.apply;
   const threshold = isFinite(st['ai.action_risk_pct']) && st['ai.action_risk_pct'] > 0 ? st['ai.action_risk_pct'] : 40;
   const delta = isFinite(st['ai.disease_hum_delta']) ? st['ai.disease_hum_delta'] : 5;
   const catalog = {}; (await loadPests()).forEach(function (p) { catalog[p.code] = p; });
   const risk = await pestRisk(null);
-  const out = { tasks: [], corrections: [] };
+  const out = { tasks: [], corrections: [], suggestions: [], auto_adjust: st['ai.risk_auto_adjust'] === 'true', threshold: threshold };
   const tomorrow = addDays(db.today(), 1);
   for (const g of risk.greenhouses) {
+    if (opts.apply && g.id !== Number(opts.apply.greenhouse_id)) continue;
     for (const p of g.pests) {
+      if (opts.apply && p.code !== opts.apply.pest) continue;
       if (p.risk < threshold || !p.host || !catalog[p.code]) continue;
+      if (opts.dryRun) {
+        const rl = catalog[p.code].rule || {};
+        if (p.kind === 'disease' && delta > 0 && HUMID_FEATS.some(function (f) { return Number(rl[f]) > 0; })) {
+          const active = await db.one("SELECT expires_at FROM climate_adjustments WHERE greenhouse_id=? AND field='hum_max' AND source_code=? AND expires_at > NOW()", [g.id, 'pest:' + p.code]);
+          out.suggestions.push({ greenhouse: g.code, greenhouse_id: g.id, pest: p.code, pest_en: p.en, pest_zh: p.zh, risk: p.risk, field: 'hum_max', delta: -delta, applied_until: active ? active.expires_at : null });
+        }
+        continue;
+      }
       const why = p.drivers.slice(0, 3).map(function (d) { return d.label[0] + ' ' + d.value; }).join(', ');
       const open = await db.one("SELECT id FROM operation_tasks WHERE greenhouse_id=? AND task_type='scouting' AND status IN ('pending','in_progress','delayed') AND notes LIKE ?", [g.id, 'pest:' + p.code + ';%']);
       if (!open) {
@@ -531,6 +552,7 @@ async function pestActions() {
       }
       const rule = catalog[p.code].rule || {};
       if (p.kind === 'disease' && delta > 0 && HUMID_FEATS.some(function (f) { return Number(rule[f]) > 0; })) {
+        if (!authorized) { out.suggestions.push({ greenhouse: g.code, greenhouse_id: g.id, pest: p.code, risk: p.risk, field: 'hum_max', delta: -delta, reason: p.en + ' risk ' + p.risk + ' %: lower the humidity target by ' + delta + ' %RH for 48 h' }); continue; }
         const had = await db.one("SELECT id FROM climate_adjustments WHERE greenhouse_id=? AND field='hum_max' AND source_code=? AND expires_at > NOW()", [g.id, 'pest:' + p.code]);
         await db.query("INSERT INTO climate_adjustments (greenhouse_id, field, delta, source_code, reason, expires_at) VALUES (?, 'hum_max', ?, ?, ?, DATE_ADD(NOW(), INTERVAL 48 HOUR)) " +
           'ON DUPLICATE KEY UPDATE delta=VALUES(delta), reason=VALUES(reason), expires_at=VALUES(expires_at)', [g.id, -delta, 'pest:' + p.code, (p.en + ' risk ' + p.risk + ' %: humidity target -' + delta + ' %RH').slice(0, 255)]);

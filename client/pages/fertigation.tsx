@@ -6,6 +6,7 @@ import { num, dt, time } from '../lib/format';
 import { Panel, Kpi, Async, Pill, Btn, Table, Tabs, Modal, Confirm, Select, Src, Bar, DemoBanner } from '../components/ui';
 import { LineChart } from '../components/charts';
 import { ResourceForm } from '../components/ResourceForm';
+import { FertilizersTab, MixesTab, AnalysesTab, EfficiencyTab } from '../components/rootzone';
 import { useGreenhouses, GhSelect } from '../components/common';
 
 /**
@@ -23,14 +24,18 @@ export default function Fertigation() {
   return (
     <>
       <div className="page-head"><h1 className="page-title">{L('Fertigation & Fertilizer Recipes', '水肥一体化与施肥配方')}</h1><div className="spacer" />
-        {tab !== 'recipes' && <GhSelect list={ghs.list} value={gid} onChange={ghs.setSel} />}
-        {can('control:operate') && tab !== 'recipes' && <Btn kind="accent" icon={<Play size={16} />} onClick={() => setRunForm({ duration_min: 10 })}>{L('Fertigation Run', '施肥灌溉')}</Btn>}
+        {(tab === 'control' || tab === 'model') && <GhSelect list={ghs.list} value={gid} onChange={ghs.setSel} />}
+        {can('control:operate') && tab === 'control' && <Btn kind="accent" icon={<Play size={16} />} onClick={() => setRunForm({ duration_min: 10 })}>{L('Fertigation Run', '施肥灌溉')}</Btn>}
       </div>
       <DemoBanner />
-      <Tabs value={tab} onChange={setTab} tabs={[{ key: 'control', label: L('EC / pH Control', 'EC / pH 控制') }, { key: 'recipes', label: L('Fertilizer Recipes', '施肥配方') }, { key: 'model', label: L('Root-zone Model', '根区模型') }]} />
+      <Tabs value={tab} onChange={setTab} tabs={[{ key: 'control', label: L('EC / pH Control', 'EC / pH 控制') }, { key: 'recipes', label: L('Fertilizer Recipes', '施肥配方') }, { key: 'fertilizers', label: L('Fertilizers', '肥料成分') }, { key: 'prep', label: L('Solution Prep', '母液配制') }, { key: 'analyses', label: L('Nutrient Analysis', '营养分析') }, { key: 'efficiency', label: L('Efficiency', '利用效率') }, { key: 'model', label: L('Root-zone Model', '根区模型') }]} />
       <div className="mt">
         {tab === 'control' && gid && <Control gid={Number(gid)} />}
         {tab === 'recipes' && <Recipes />}
+        {tab === 'fertilizers' && <FertilizersTab />}
+        {tab === 'prep' && <MixesTab />}
+        {tab === 'analyses' && <AnalysesTab />}
+        {tab === 'efficiency' && <EfficiencyTab />}
         {tab === 'model' && <ModelPanel />}
       </div>
       {runForm && <ResourceForm title={L('Start Fertigation Run', '启动施肥灌溉')} path="/fertigation/runs" method="POST" initial={runForm} fields={[
@@ -40,6 +45,18 @@ export default function Fertigation() {
       ]} onClose={() => setRunForm(null)} onSaved={() => setTab('control')} />}
     </>
   );
+}
+
+/** Operator override after a safe stop: reason required; the server checks that the cause has cleared. */
+function Resume({ gid, lp, onDone }: { gid: number; lp: any; onDone: () => void }) {
+  const { L, can, toast } = useApp() as any;
+  const [reason, setReason] = useState(''); const [busy, setBusy] = useState(false);
+  if (!can('control:operate')) return null;
+  if (!lp.can_resume) return <p className="dim" style={{ fontSize: 12.5 }}>{lp.safe_kind === 'volume' || lp.safe_kind === 'time' ? L('A dose-volume or time limit cannot be overridden: check the dosing unit and start a new run.', '用量或时长限值不可越过：请检查加药设备后重新启动。') : L('No more resumes allowed for this run.', '本次运行不再允许恢复。')}</p>;
+  return <div className="row" style={{ gap: 8, margin: '6px 0' }}>
+    <input className="input" style={{ flex: 1 }} placeholder={L('Reason (checked what, by whom)', '原因（检查了什么）')} value={reason} onChange={(e) => setReason(e.target.value)} />
+    <Btn size="sm" kind="accent" disabled={busy || reason.trim().length < 5} onClick={() => { setBusy(true); api('/fertigation/live/' + gid + '/resume', { method: 'POST', body: { reason: reason } }).then(() => { toast(L('Dosing resumed', '已恢复加药'), 'success'); setReason(''); onDone(); }).catch((e: any) => toast(e.message, 'error')).finally(() => setBusy(false)); }}>{L('Resume dosing', '恢复加药')}</Btn>
+  </div>;
 }
 
 /* ---------------- EC / pH control ---------------- */
@@ -75,10 +92,13 @@ function Control({ gid }: { gid: number }) {
             <div className="list-row"><span style={{ flex: 1 }}>{L('EC setpoint (limits)', 'EC 设定（范围）')}</span><span>{num(lp.sp_ec, 2)} ({num(lp.plan.limits[0], 1)}–{num(lp.plan.limits[1], 1)})</span></div>
             <div className="list-row"><span style={{ flex: 1 }}>{L('Drain EC goal / predicted', '回液 EC 目标 / 预测')}</span><span>{num(lp.plan.goal_drain_ec, 2)} / {lp.plan.pred_drain_ec === undefined ? '—' : num(lp.plan.pred_drain_ec, 2)}</span></div>
             <div className="list-row"><span style={{ flex: 1 }}>{L('Dosed this run (A / B / acid)', '本次加药（A / B / 酸）')}</span><span>{num(lp.dosed_l.a, 2)} / {num(lp.dosed_l.b, 2)} / {num(lp.dosed_l.acid, 3)} L</span></div>
+            {lp.limits && <div className="list-row"><span style={{ flex: 1 }}>{L('Safety limits', '安全限值')}</span><span style={{ fontSize: 12.5 }}>EC ≤ {num(lp.limits.ec_cutoff, 2)} · pH ≥ {num(lp.limits.ph_low, 2)} · A+B ≤ {num(lp.limits.max_stock_l_run, 0)} L{lp.limits.stock_l_m3 ? ' (' + num(lp.limits.stock_l_m3, 1) + ' L/m³)' : ''} · {L('acid', '酸')} ≤ {num(lp.limits.max_acid_l_run, 1)} L · ≤ {lp.limits.max_dosing_min} min</span></div>}
             {lp.safe_stop && <p className="err-text">{L('Safe stop: ', '安全停止：')}{lp.safe_stop}</p>}
+            {lp.safe_stop && <Resume gid={gid} lp={lp} onDone={() => q.reload(true)} />}
+            {(lp.resumes || []).map((r: any, i: number) => <p key={i} className="dim" style={{ fontSize: 12, margin: '2px 0' }}>{L('Resumed', '已恢复')} {dt(r.at)} {L('by', '由')} {r.by}: {r.reason} <span className="muted">({r.stop})</span></p>)}
             <p className="dim" style={{ fontSize: 12.5, whiteSpace: 'normal' }}>{lp.plan.why}</p>
           </> : <p className="dim">{L('No fertigation run in progress. Dosing pumps are off; drain values are those of the last run.', '当前无施肥灌溉，加药泵关闭；回液数值为上一次灌溉结果。')}{x.last_run ? ' ' + L('Last', '上次') + ': #' + x.last_run.run_id + ' ' + x.last_run.recipe + ' (' + x.last_run.status + ')' : ''}</p>}
-          <p className="dim" style={{ fontSize: 12, marginBottom: 0 }}>{L('Light sum since last run', '距上次灌溉光照累计')}: {num(x.light_mol_since_run, 2)} mol/m² · {L('Protections: sensor fault / communication loss → dosing stopped; no flow → dosing paused; EC above limit + 1.5 → stopped; out of tolerance > ', '保护：传感器故障/通信中断 → 停止加药；无水流 → 暂停加药；EC 超上限 1.5 → 停止；超出容差 > ')}{x.settings.alarm_delay_s} s → {L('alarm', '报警')}.</p>
+          <p className="dim" style={{ fontSize: 12, marginBottom: 0 }}>{L('Light sum since last run', '距上次灌溉光照累计')}: {num(x.light_mol_since_run, 2)} mol/m² · {L('Protections: sensor fault / communication loss → dosing stopped; no flow → dosing paused; EC above the recipe maximum + ', '保护：传感器故障/通信中断 → 停止加药；无水流 → 暂停加药；EC 超配方上限 + ')}{x.settings.ec_cutoff_margin} {L('or pH below target − ', '或 pH 低于目标 − ')}{x.settings.ph_low_margin} {L('→ stopped; dose volume and time per run limited (Settings → Costs & Budgets); out of tolerance > ', '→ 停止；每次加药量与时长受限（设置 → 成本与预算）；超出容差 > ')}{x.settings.alarm_delay_s} s → {L('alarm', '报警')}.</p>
           <h3 style={{ fontSize: 14, margin: '12px 0 4px' }}>{L('Devices', '设备')}</h3>
           {x.devices.map((d: any) => <div className="list-row" key={d.id}><span style={{ flex: 1 }}><b>{d.code}</b> <span className="dim">{d.name}</span></span><Pill status={d.status === 'online' ? 'ok' : 'critical'} label={d.status} /><span style={{ width: 50, textAlign: 'right' }}>{d.state === null ? '' : d.state}</span></div>)}
         </Panel>

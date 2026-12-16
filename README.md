@@ -57,7 +57,7 @@ Every library below was checked under Node 12.22.12 or Python 3.7.9:
 | mqtt | 4.3.8 | MQTT client (5.x needs Node 16) | load |
 | node-opcua | 2.60.0 | OPC UA client/server | server + client read |
 | modbus-serial | 8.0.11 | Modbus RTU/TCP (8.0.16 uses syntax Node 12 can't parse) | load |
-| serialport | 10.5.0 | RS485 / serial (native) | load |
+| serialport | 10.5.0 | RS485 / serial (native); USB-serial text lines | load |
 | better-sqlite3 | 7.6.2 | SQLite, edge buffer (native) | in-memory insert and select |
 | @influxdata/influxdb-client | 1.33.2 | InfluxDB client | load |
 | onnxruntime-node | 1.14.0 | Local AI inference (native) | load |
@@ -100,7 +100,15 @@ Packages used from the shared folder:
 
 ## 2. Database
 
-Any MySQL 5.6+ or MariaDB server works. The development setup uses a project-local MariaDB instance on **port 3310**, with its data in `.dbdata/`. It runs separately from any other MySQL services on the machine.
+Any MySQL 5.6+ or MariaDB server works. The application uses the XAMPP MariaDB on **port 3306**, database **`greenhouse`**, loaded from `server/database/greenhouse.sql`:
+
+```bat
+C:\xampp\mysql\bin\mysql.exe -u root -p < server\database\greenhouse.sql
+```
+
+Use the `mysql` command line for this. XAMPP allows 1 MB per statement (`max_allowed_packet=1M`) and the crop-photo rows are about 0.5 MB each; Navicat's "Execute SQL File" sends several statements at once, goes over the limit and loses the connection (thousands of follow-on errors). To use Navicat anyway, first run `SET GLOBAL max_allowed_packet = 67108864;`, reconnect, and untick "Run multiple queries in each execution".
+
+The tests (`npm test`, the endpoint sweep, `npm run test:restore`) run against a separate project-local MariaDB instance on **port 3310**, with its data in `.dbdata/`, so they never touch the application database:
 
 ```bat
 C:\xampp\mysql\bin\mysqld.exe --no-defaults --datadir="%CD%\.dbdata\data" --port=3310 ^
@@ -115,30 +123,54 @@ Connection settings live in `.env` (documented in `.env.example`): `GHN_DB_HOST`
 npm run db:init     :: create database and schema (server/database/schema.sql, 78 tables)
 npm run db:seed     :: demo data: 4 greenhouses, 60 days of simulated readings, 2 years of simulated AI training history
 npm run db:reset    :: drop + init + seed
+npm run db:seed-usage :: with the API running on the freshly seeded demo database (--port=): DEMO use of the system through the API, so that
+                       journals, budgets, requisitions, recalls, training, incidents, sync, replication, reports, backups etc. are not empty
 ```
 
 ## 3. Run
 
 ```bat
-npm run dev         :: API on :4000 and UI on :3100 together (server/tools/dev.js)
+npm run dev         :: API on :4100 and UI on :3100 together (server/tools/dev.js)
 npm run backend     :: API only
+npm run serve       :: API under the supervisor: restarted automatically after a crash or hang (server/tools/supervise.js)
 npm run frontend    :: UI only (next dev)
 npm run build       :: production build of the UI, then:  npm start
 npm run typecheck   :: tsc --noEmit for the UI
-npm test            :: backend smoke test (414 checks against a running API; add --slow for the disconnect/recovery test)
-npm run test:adapters :: Modbus TCP/RTU, MQTT and OPC UA adapters against in-process test peers (no database)
+npm test            :: backend smoke test (930 checks against a running API; add --slow for the disconnect/recovery test)
+npm run test:restore :: backup -> change -> restore -> verify against a running API (replaces the database: test systems only)
+npm run test:load   :: read-only load test, default 25 users for 30 s (--users= --seconds=), against the SRS 8.1 response targets
+npm run test:adapters :: Modbus TCP/RTU, MQTT, OPC UA and serial-line adapters against in-process test peers (no database)
+npm run test:unit   :: unit tests (75): Modbus codec, tokens and passwords, signed manifests, report schedules and datasets, router, metrics, sensor fault rules, file import (CSV, JSON, XML), worker pool, supervisor restart (no database)
 ```
 
-### Verification (15 December 2026)
+### Verification (16 December 2026)
 
-After the SRS v1.0 steps 1–5, each on a freshly created and seeded database:
+After the completion pass below, on a freshly created and seeded database:
 
 | Check | Result |
 |---|---|
-| `npm test` smoke test, including roles, farm level, ledger, recalls, training and safety, encrypted backups, PDF reports, HTTPS, device sync and image diagnosis, signed updates | 414 / 414 passed |
-| `npm run test:adapters` | 32 / 32 passed |
-| Endpoint sweep: every GET route (179) as admin, as viewer and without a token | 525 / 525 passed |
-| Android field app (`npm run build:android`): 9 sync-engine tests and 2 live tests against the server over HTTPS | 11 / 11 passed |
+| `npm test` smoke test (all earlier checks plus the completion pass) | 930 / 930 passed |
+| `npm run test:unit` | 75 / 75 passed |
+| `npm run test:adapters` | 46 / 46 passed |
+| Endpoint sweep: every GET route (298) as admin, as viewer and without a token | 876 / 876 passed |
+| `npm run test:restore`: backup, two changes, refusals (no confirmation, unknown file, copy with one byte changed), restore in 32 s, changes gone, record counts equal, sign-in and health after the restore, restore in the audit log | 15 / 15 passed |
+| `npm run test:load`, 25 users for 30 s, no think time, engine polling meanwhile | 6,303 requests, 209 req/s, no errors; 95th percentile within target on all 12 endpoints (dashboards 2 s, ordinary queries 500 ms) |
+| `npm run typecheck` | no errors |
+
+The first load run failed: the executive dashboard needed 5-6 s at the 95th percentile with 25 users (0.5 s alone). It is now shared for 15 s per permission set and site (any write invalidates it), which also raised the throughput from 74 to 209 requests per second. The pass also found that the API never enforced the maximum of integer fields (for example scouting severity 0-4 accepted 9); fixed in `lib/resource.js` for every route.
+
+### Verification (15 December 2026)
+
+After the SRS v1.0 steps 1–5, the image-model tasks and two-way replication between sites, each on a freshly created and seeded database:
+
+| Check | Result |
+|---|---|
+| `npm test` smoke test, including roles, farm level, ledger, recalls, training and safety, encrypted backups, PDF reports, HTTPS, device sync, image diagnosis, maturity and counting models, two-way replication between sites, signed updates, multiple currencies, budgets, cash flow, greenhouse profitability, purchase requisitions, packing, cold rooms, shipments, food safety records, stock locations, lots and expiry, transfers, stock counts, greenhouse beds and plantings, crop work, greenhouse history, crop rotation, crop library, day/night climate strategy, irrigation performance, fertilizer composition, stock-solution preparation, nutrient analyses, nutrient-use efficiency, soil tests, drain checks, substrate replacement, energy by end use, solar and battery balance, peak demand, energy cost allocation, efficiency and forecast, executive dashboard, greenhouse performance, labour productivity, period summary, custom and scheduled reports, JSON and XML export, API reference, performance metrics, WebSocket channel, settings history and rollback, sensor health and test faults, CSV/XLSX import of master data and sensor history, site clocks, device communication log, IP camera capture, weed / plant identification / fruit size / plant height models, disease progression | 810 / 810 passed |
+| `npm run test:adapters` (now with the USB-serial line adapter) | 46 / 46 passed |
+| `npm run test:unit` | 61 / 61 passed |
+| Endpoint sweep: every GET route (280) as admin, as viewer and without a token | 822 / 822 passed |
+| Replication between two servers with separate certificate authorities: full copy, a change made while the head office was down sent when it came back, head-office figures from the copy equal the site's own; scheduled run every minute; changes from the head office (a crop note, a new supplier, later deleted) applied at the site and back in the head office's copy in the same run, and a customer the site had changed in the meantime reported as a conflict with the site's value kept | as expected |
+| Signing: installers and executables signed (Authenticode, SHA-256) with a self-signed test certificate | as expected |
 | Encrypted backup: restore end to end; a copy with one byte changed is refused before the database is touched | as expected |
 | Desktop build started against an existing database | upgraded automatically (new tables, 16 roles, 22 ledger accounts, sync triggers); HTTP and HTTPS answer |
 
@@ -183,9 +215,11 @@ Output in `release\`:
 
 The build runs offline. It uses the Electron and electron-builder copies in `node_modules` and the electron-builder cache in `%LOCALAPPDATA%\electron-builder\Cache`.
 
+**Code signing (Authenticode).** Set `GHN_SIGN_PFX` (a code-signing certificate as .pfx) and `GHN_SIGN_PASSWORD` before `npm run build:desktop` to sign every executable and the installers with SHA-256 (the bundled `node.exe` is re-signed with the same certificate). Add `GHN_SIGN_TIMESTAMP=<RFC 3161 server URL>` to timestamp the signatures (needs internet while building); without a timestamp the signatures stop being valid when the certificate expires. Windows SmartScreen only recognises the publisher with a certificate from a public certification authority, which has to be bought by whoever distributes the software. `GHN_RELEASE_KEY` additionally writes the signed `RELEASE-MANIFEST.json` for offline updates.
+
 How the desktop app works:
 
-- The app starts its own API (bundled Node 12) and loads the UI from the same port (`GHN_API_PORT`, default 48620, so it does not collide with the development API on 4000). If a Greenhouse IIMS server for the same database already serves the UI on that port, the app connects to it; an API-only server on the same database (e.g. `npm run dev`) must be stopped first, so that only one CPS engine runs.
+- The app starts its own API (bundled Node 12) and loads the UI from the same port (`GHN_API_PORT`, default 48620, so it does not collide with the development API on 4100). If a Greenhouse IIMS server for the same database already serves the UI on that port, the app connects to it; an API-only server on the same database (e.g. `npm run dev`) must be stopped first, so that only one CPS engine runs.
 - **MySQL/MariaDB is not bundled.** On first start the app creates `%APPDATA%\Greenhouse IIMS\config.env` and asks for the database connection. Edit it, then press **Retry**.
 - If the database is empty, the start screen offers **Create database with demo data**.
 - To start a local MariaDB automatically, set `GHN_DB_AUTOSTART=true`, `GHN_MYSQL_BIN` and `GHN_DB_DATADIR`.
@@ -213,7 +247,7 @@ Legend:
 
 | # | Module | Status | Where / notes |
 |---|---|---|---|
-| 1 | Dashboard | ✅ | `/` — KPIs, digital twin, live environment, irrigation progress, events |
+| 1 | Dashboard | ✅ | `/` — Operations view (KPIs, digital twin, live environment, irrigation progress, events) and Executive view (farms, greenhouses, crop cycles, climate, water and nutrients, production, harvest forecast, AI crop health, equipment, energy, finance) |
 | 2 | Greenhouse Management | ✅ | `/greenhouse`, Settings → Facilities (greenhouses, zones) |
 | 3 | Production Planning | ✅ | `/planning` — annual/seasonal plans (draft → approved → active → closed) with plan lines per crop, greenhouse and zone; capacity check, then production orders generated from the lines (`production_orders.plan_line_id`); ordered / completed / harvested progress per line and plan; season timeline per greenhouse. Orders and the 6-week timeline stay on `/production`, `/production-orders` |
 | 4 | Production Daily | ✅ | `/operations` — daily work orders, execution tracking, labour hours |
@@ -223,13 +257,13 @@ Legend:
 | 8 | Resource Allocation | ✅ | Employee assignment and material issue against orders/batches, and capacity planning (`/planning` → Capacity): area per greenhouse and zone per week (growing batches, open orders, unordered plan lines) and labour hours per week (scheduled tasks + estimates from recorded labour history) against available hours, with over-allocation warnings before orders are generated. Labour rates without history use stated default assumptions (editable) |
 | 9 | Irrigation Management | ✅ | `/irrigation` — plans, runs, water and nutrient consumption |
 | 10 | Fertilizer Management | ✅ | `/fertigation` → Fertilizer Recipes: recipes per crop and stage (target EC/pH, tolerance, A:B ratio, stock concentration, acid) with stock-tank items from inventory materials, cost per m³; irrigation plans link a recipe and each run books the fertilizer it used against inventory |
-| 11 | Pest & Disease | ✅ | `/pests` — scouting log, climate-based risk, Crop Vision symptom detection, and treatment / spray records (chemical, biological, cultural, mechanical) with product stock booked from inventory, re-entry and pre-harvest intervals (REI/PHI board; a harvest inside a PHI is refused unless overridden with an audited reason) and efficacy from scouting before vs after |
+| 11 | Pest & Disease | ✅ | `/pests` — scouting log, climate-based risk, Crop Vision symptom detection, and treatment / spray records (chemical, biological, cultural, mechanical) with product stock booked from inventory, re-entry and pre-harvest intervals (REI/PHI board; a harvest inside a PHI is refused unless overridden with an audited reason) and efficacy from scouting before vs after; disease progression per greenhouse and pest (Progression tab, see below) |
 | 12 | Harvest Management | ✅ | `/harvest` — harvest-ready board with PHI/REI status, partial harvests per batch (kg, grade, crew, labour hours, destination) rolled up into the batch, harvest log, yield per m² and grade charts, and a yield and harvest-date forecast from a trained ONNX model (see Trained models) |
 | 13 | Quality Control | ✅ | `/quality` — inspections judged against standards; failed inspections open an NCR; CAPA |
 | 14 | Equipment Management | ✅ | `/equipment`, `/maintenance` — devices, work orders, PM plans, calibration |
-| 15 | Energy Management | ✅ | `/energy` — time-of-use tariff, energy optimiser, scenarios (see Energy, scenarios and crop models below); kWh, cost and CO₂ also in Analytics. No fuel metering |
+| 15 | Energy Management | ✅ | `/energy` — consumption by end use, solar and battery, peak demand, cost allocation to greenhouses and batches, efficiency and forecast, time-of-use tariff, energy optimiser, scenarios (see Energy, scenarios and crop models below). No fuel metering |
 | 16 | Traceability | ✅ | `/batches` — backward and forward trace, lot search, QR labels |
-| 17 | Reports | ✅ | `/reports` — 7 report types, XLSX/CSV, EN/ZH, preview |
+| 17 | Reports | ✅ | `/reports` — 13 report types including the period summary written from the data, custom reports with schedules, XLSX/CSV/PDF/JSON/XML, EN/ZH, preview |
 | 18 | Settings | ✅ | `/settings` — general, costs, users and roles, backup and restore, audit log |
 
 ### CPS modules
@@ -245,11 +279,11 @@ Legend:
 | 7 | CO₂ Control | ✅ | Sensor, doser, rules |
 | 8 | Ventilation Control | ✅ | Fans, roof vents, side windows (open, close, set %) |
 | 9 | Heating & Cooling | ✅ | Heater and cooling pad with mutual interlock |
-| 10 | Crop Growth (image) | ✅ | Thermal-time growth model with a 3D view, and canopy cover from photos (`/vision`, ONNX Runtime + OpenCV). See Crop vision below |
+| 10 | Crop Growth (image) | ✅ | Thermal-time growth model with a 3D view, and canopy cover from photos (`/vision`, ONNX Runtime + OpenCV). Plant height and fruit size from photos are model slots that need locally trained models (Package I). See Crop vision below |
 | 11 | Yield Simulation | ✅ | Learned yield model with retraining and self-learning, and a mechanistic light-use-efficiency crop model (see below). Statistical trend forecast still in Analytics |
 | 12 | Disease Detection | ✅ | Climate-based pest and disease risk with a scouting log, and leaf-symptom segmentation of photos (chlorosis, necrosis, powdery) with a locally trained ONNX model. The model is trained on synthetic images until real labelled photos exist |
 | 13 | Energy Optimization | ✅ | Optimiser picks setpoints inside the crop-stage ranges, the light window and CO₂ level for the lowest cost minus crop value, keeping temperature compliance. Preview or apply as 26 h corrections |
-| 14 | Devices & Integration | ✅ | Simulated, Modbus TCP, Modbus RTU (RS485 serial port or transparent RS485-to-Ethernet gateway), MQTT, OPC UA, HTTP push for ESP32 with per-device keys. "Test connection" button on each field device. See §9. Raw non-Modbus serial protocols are not supported |
+| 14 | Devices & Integration | ✅ | Simulated, Modbus TCP, Modbus RTU (RS485 serial port or transparent RS485-to-Ethernet gateway), MQTT, OPC UA, HTTP push for ESP32 with per-device keys. "Test connection" button on each field device. See §9. Text-line instruments on USB or RS232 (`serial`, key=value, JSON or CSV lines, polled or streaming) |
 | 15 | Data Acquisition | ✅ | Polling, range validation, 60 s history, offline detection and recovery. Field devices are read concurrently with an 8 s deadline, so one unreachable PLC does not stall the control loop |
 | 16 | Automation Studio | ✅ | `/automation` — visual rule editor: sensor → condition → actuator nodes on a canvas, drag to connect, inspector, live validation (conflicts, missing hysteresis, unknown metrics), priority ordering, and a dry run against live or what-if values with the engine's own decision code (no command sent). Saves ordinary automation rules, so the live engine runs them unchanged. Rules have no time-of-day window (the engine has none); irrigation schedules stay on `/irrigation` |
 | 17 | Scenarios | ✅ | `/energy` → Scenarios: outdoor weather shifts, target shifts and disabled actuators simulated against a baseline with the engine's own rules. Results are model output |
@@ -264,7 +298,7 @@ Not part of the 18 + 20 module list; added so the system covers the business sid
 | # | Module | Status | Where / notes |
 |---|---|---|---|
 | 1 | Sales & Customers | ✅ | `/sales` — customers with credit limits and payment terms; sales orders draft → confirmed → delivered → invoiced. Confirmation checks the credit limit (override is audited). Lines can sell a harvested batch: delivery records the customer on the batch (forward traceability) and the batch's unsold quantity is tracked |
-| 2 | Purchasing | ✅ | `/purchasing` — purchase orders draft → ordered → partial/received → closed. Goods receipts post stock receipts in Inventory (lot, supplier, unit cost) with a 10% over-delivery tolerance. Reorder suggestions from minimum stock net of open orders. Supplier bill for the received value |
+| 2 | Purchasing | ✅ | `/purchasing` — purchase orders draft → ordered → partial/received → closed. Goods receipts post stock receipts in Inventory (lot, expiry date, receiving location, supplier, unit cost) with a 10% over-delivery tolerance. Reorder suggestions from minimum stock net of open orders. Supplier bill for the received value |
 | 3 | Finance | ✅ | `/finance` — AR/AP invoices, part payments, aging, cash in/out, operating expenses, management P&L (accrual: invoiced revenue; materials issued, metered utilities, approved payroll, expenses), six-month trend, batch profitability (MES batch cost vs. sales). No general ledger or double-entry bookkeeping; export to the site's accounting package for statutory accounts |
 | 4 | HR & Payroll | ✅ | `/hr` — time cards (regular/overtime from clock times), attendance summary, share of hours booked to work orders, payroll runs draft → approved → paid. No leave balances or tax tables: deductions are one configurable percentage |
 
@@ -278,9 +312,53 @@ ERP defaults (VAT rate, payment terms, standard day, overtime multiplier, deduct
 | Roles (SRS 7) | Settings → Users & Roles | 9 roles added to the 7 existing ones: Organization Administrator, Farm Manager, Greenhouse Manager, Climate Engineer, Irrigation Engineer, AI Specialist, Warehouse Manager, Quality Inspector, Auditor. The Auditor holds only `:read` permissions, including the audit log. All can be edited like the others. |
 | Training and safety (SRS 3.11) | HR & Payroll → Training, Safety | Courses and certificates per employee with expiry warnings (60 days); safety incidents and near misses (SI-YYYY-NNNN) with lost days. Closing an incident needs a corrective action. |
 | Recall management (SRS 3.17) | Quality → Recalls | Recall or mock-recall drill over chosen batches. The forward trace lists every customer order line that carries them; the backward trace shows seed lot and supplier, treatments and material lots. Draft → open (batch events written) → closed. Closing needs every customer notified, a root cause and a corrective action. Effectiveness = recovered / traced quantity. |
-| General ledger (SRS 3.15) | Finance → General Ledger | Chart of accounts (22 default accounts), double-entry journals, trial balance, account ledgers, income statement and balance-sheet check. "Post operations" turns invoices, payments, expenses and approved or paid payroll into journals once each; automatic journals are locked, manual journals can be voided with a reason. Material issues are not posted, so the management P&L can differ from the ledger. |
+| General ledger (SRS 3.15) | Finance → General Ledger | Chart of accounts (23 default accounts), double-entry journals, trial balance, account ledgers, income statement and balance-sheet check. "Post operations" turns invoices, payments, expenses and approved or paid payroll into journals once each; automatic journals are locked, manual journals can be voided with a reason. Material issues are not posted, so the management P&L can differ from the ledger. |
+| Multiple currencies (SRS 8.4) | Finance → Currencies | One base currency for the ledger, reports, stock values and credit limits (CNY by default; it can be changed only before any foreign document or rate exists). 36 ISO currencies, activated as needed; exchange rates entered by day (1 unit = ? base). Sales and purchase orders, invoices and expenses can be in any active currency (customers and suppliers have a default); each document keeps the rate of its date, and a document without a rate on or before its date is refused. A payment takes the rate of its day or the bank's actual rate: the ledger books the bank at that rate, the receivable or payable at the invoice rate and the difference to 4950 Exchange gains and losses, which the P&L also shows. Goods receipts value stock at the order price × the order's rate. |
+| Budgets (SRS 3.15) | Finance → Budgets | Yearly budgets with monthly amounts per revenue or expense account, for the whole farm or per greenhouse (one or the other for each account). A draft can be filled from a year's posted actuals plus a percentage. Approval (finance:approve) locks it; it can be reopened or closed. The comparison takes actuals from the posted ledger: budget, actual and variance to date (positive = favourable), share of the year's budget used, net result by month, the expense accounts most over budget, and posted accounts that have no budget. |
+| Cash-flow statement (SRS 3.15) | Finance → Cash Flow | Direct method over the chosen period: receipts from customers, payments to suppliers, operating expenses and net wages paid, in the base currency, by month with a cumulative line, by payment method and by expense category. The bank account 1000 of the posted ledger is shown beside it. Asset purchases, loans, capital and tax remittances are not recorded in the system, so investing and financing activities are empty. |
+| Greenhouse profitability (SRS 3.15) | Finance → Profitability → By greenhouse | For the chosen period, per greenhouse: invoiced revenue traced through the order lines to the batch's greenhouse, materials issued, task labour, metered electricity, heating and water, expenses booked to it, contribution, overhead shared by floor area (expenses without a greenhouse and payroll not costed through task hours), profit, margin, profit per m² and cost per kg harvested. Revenue that cannot be traced (lines without a batch, manual invoices) is shown separately, not guessed. |
+| Purchase requisitions (SRS 3.16) | Purchasing → Requisitions, Inventory → Requisitions | Anyone who handles stock asks for materials (PR-YYYY-NNNN) with quantity, estimated price, supplier and need date. A purchasing approver other than the requester approves or rejects (a reason is required); a rejected request can be edited and submitted again. An approved request becomes draft purchase orders, one per supplier (the line's or the material's usual one), priced at the estimate or the last cost and converted to the supplier's currency; each line keeps a link to its order. |
+| Packing and cold storage (SRS 3.16) | Production → Packing & Logistics → Packing & Stock, Cold Rooms | Harvest recorded in the last 30 days is packed into lots (LOT-YYMMDD-NNN) of one grade and pack format; a batch cannot be packed beyond its recorded harvest, each pack takes its packaging material from stock, and the best-before date follows the format's shelf life. Lots are stored in cold rooms, moved between them or discarded with a reason. Each cold room has temperature and humidity limits and a capacity; a temperature check outside the limits needs a note on what was done and raises an alarm, the next check within them clears it. The room's log shows the readings against its limits and the share within them. |
+| Dispatch and distribution (SRS 3.16) | Production → Packing & Logistics → Shipments, Vehicles | Shipments (SHP-YYYY-NNNN) for a customer or a confirmed sales order carry lots, vehicle, driver, distance and freight. Planned → loaded (the packs leave their lots) → in transit → delivered with the receiver and arrival temperature, or cancelled (loaded packs go back). Packs on a planned shipment are held for it. Loading reports chilled stock on a vehicle without refrigeration, a load temperature above the store's limit and lots past their best-before date. Tracking updates record place and temperature on the road; every step is written to the batches' history, and delivering the shipment of a confirmed order delivers the order. |
+| Food safety records (SRS 3.17) | Quality → Food Safety | Hygiene swabs, sanitation, water and residue tests, pest control, hand washing, foreign body, allergen and audit checks (FS-YYYY-NNNN) with value, limit and result. A failed check needs the corrective action taken and is written to the batch's history. Someone other than the person who made the record verifies it, after which it is locked. Summary over 90 days: pass rate, open failures, records awaiting verification and cold-chain compliance from the cold-room log. |
+| Stock locations and lots (SRS 3.16) | Inventory → Stock, Lots & Expiry, Locations | Stock is held per location (warehouse, store, chemical store, cold room, greenhouse store, workshop, vehicle) and per lot with its own expiry date. Each material has a home location; receipts go there unless another location is chosen. Issues take the lot that expires first (FEFO) unless a lot or location is named, and a short issue is refused when it is restricted to one place. The stock card shows every lot by location and its movements. Expired and soon-to-expire lots are flagged and can be written off with a reason. |
+| Stock transfers and counts (SRS 3.16) | Inventory → Transfers, Stock Counts | A transfer (TRF-YYYY-NNNN) moves one or more lots between locations without changing the total. A stock count (SC-YYYY-NNNN) takes a snapshot of one location, which may have only one open count; counters enter quantities, add items found that were not on the sheet, and post once every line is counted. Differences are booked as adjustments against the snapshot, and the difference value is recorded. |
+| Greenhouse layout and beds (SRS 3.1) | Greenhouse → Layout & Beds, Structure | Zones have a position on the greenhouse floor; beds, benches, gutters and channels inside them have size, position, substrate and plant capacity, and can be generated across a zone from a bed pitch and width. The floor plan colours each bed by the crop growing in it and shows free and out-of-service beds; a bed shows its batch, days since planting and its history. The structure tab holds construction (covering, frame, year built, gutter and ridge height), heating and cooling, plant capacity, zones and installed equipment. |
+| Greenhouse history (SRS 3.1) | Greenhouse → History | One timeline per greenhouse: its own logbook (construction, renovation, repairs, inspections, cleaning, disinfection, incidents, with cost), batches started and completed, plantings and transplants, crop work, harvests, scouting, treatments, maintenance of its devices, major alarms and control-mode changes, filtered by type and period. |
+| Plantings and crop work (SRS 3.2) | Batches → trace → Beds, Crop work; Crops → Crop Work | A batch is planted, sown or transplanted into free beds; transplanting closes the old beds and moves the batch. Completing the batch (or its final harvest) ends its plantings. Pruning, training, pollination, deleafing, topping, thinning, staking, disbudding and spacing are recorded per batch and bed with plants, hours and who did it, and appear in the batch timeline. |
+| Crop rotation, succession and performance (SRS 3.2) | Crops → Rotation, Performance | Crops carry their botanical family and a rotation gap for soil. Planting the same family in a soil bed inside the gap returns a warning, and plan checks warn about it for the zone (substrate beds are not checked). The succession chart shows past, current and planned crops per bed with conflicts outlined. Performance compares completed batches by crop and variety: yield per m², cycle against plan, grade A share, climate compliance, pest pressure and crop-work hours. |
+| Crop library (SRS 3.2) | Crops → Crop Library | 48 common greenhouse vegetables, fruits, herbs, cut flowers, ornamentals and specialty crops with family and typical temperature, humidity, EC and cycle ranges. Selected crops are added to the crop list with a note that the values need local review. |
+| Day/night climate strategy (SRS 3.3) | Climate Control → Day / Night Strategy | Per greenhouse: when day and night start, a ramp between them, temperature offsets for day and night, a night humidity offset and CO₂ by day only. The offsets apply on top of the crop-stage target and its disease-risk corrections; the active period is shown with the target, and switching period is not logged as a target change. |
+| Irrigation performance (SRS 3.4) | Irrigation → Performance; Settings → zones | Each zone has an irrigation method (drip, sprinkler, misting, ebb and flow, NFT, deep water, manual). Per zone over the chosen period: runs completed, aborted and skipped, planned against delivered water, water per m² per day and per kg harvested. Completed runs more than ±25 % from plan (setting `irrigation.deviation_pct`) and aborted runs are listed with what to check. |
+| Fertilizer composition and recipe content (SRS 3.5) | Fertigation → Fertilizers | Each fertilizer has its N (nitrate, ammonium), P, K, Ca, Mg, S and micronutrient content in % and, for liquids, its density; common products are filled in from typical labels. For a recipe the supply solution is worked out in mg/L per element from tanks A and B and the stock dilution, with total N, ammonium share and K:Ca. Calcium in the same tank as sulfate or phosphate is warned about. |
+| Stock-solution preparation (SRS 3.5) | Fertigation → Solution Prep | A mix record (FM-YYYY-NNNN) for one tank of a recipe: volume, time, who mixed it, stock EC/pH and, per product, the amount weighed and the lot used (lots offered first-expiry-first, expired lots marked). Fertilizer stock is still booked by the dosed runs, so a mix does not book it again. |
+| Nutrient analyses (SRS 3.5) | Fertigation → Nutrient Analysis | Lab results (NA-YYYY-NNNN) for supply, drain, substrate extract, source water or leaf tissue: EC, pH and 15 elements. Supply is compared with the recipe content (80–130 %), drain with 60–200 %, leaf tissue with general sufficiency ranges, source water with Na, Cl and EC limits. A low result raises a deficiency alert; a high one an excess notice. |
+| Nutrient- and water-use efficiency (SRS 3.5) | Fertigation → Efficiency | Per greenhouse over the period: kg of N, P, K, Ca and Mg applied (dosed stock litres × recipe content), water, harvest, kg yield per kg N, g N per kg and litres of water per kg. Runs with fixed A/B volumes and no recipe count as water only. |
+| Substrate and root zone (SRS 3.6) | Substrate & Root Zone | Root zone per zone: growing media in its beds and their age against service life, latest drain check with drain % and EC rise, latest soil test and the live root-zone sensors. Drain checks flag drain below 20 % or above 40 %, drain EC more than 1.0 above supply (salinity alert), pH drift and root temperature (limits in settings `substrate.*`). Soil tests (ST-YYYY-NNNN) flag pH, salinity (ECe), organic matter, sodium, P and K; a saline result raises an alert. Growing media catalogue (water-holding capacity, air-filled porosity, service life, cost); replacing the medium of free beds records the history and resets their age. |
+| Energy by end use (SRS 3.14) | Energy → Consumption | The control engine meters every actuator and books its kWh each hour to heating, cooling, lighting, water pumping, air handling and screens, or base load (`energy_use_hourly`). Totals, the daily mix, the average day by hour and each greenhouse with kWh per m² and cost at tariff; CO₂ from the grid factor. |
+| Solar and battery (SRS 3.14) | Energy → Solar & Battery | PV arrays (kWp, tilt, azimuth, performance ratio) and batteries (capacity, power, minimum SoC, efficiency, warranty cycles) are registered here. Without an inverter or battery feed, each closed hour is modelled: PV from the sun position at the site and a daily cloud factor, the battery charged from PV surplus or, in the cheapest tariff band, from the grid (`energy.battery_grid_charge`), and discharged to keep import under the peak limit or in the dearest band. The hourly site balance (`energy_site_hourly`) holds load, PV, charge, discharge, import, export, SoC and net cost. |
+| Peak demand (SRS 3.14) | Energy → Peak Demand | Daily import and load peaks against `energy.peak_limit_kw`, hours over the limit, the monthly demand charge (`energy.demand_charge_per_kw`) and the highest hours with their solar and battery cover, heating share and the greenhouses that drew the most. An hour over the limit logs an energy event. |
+| Energy cost allocation (SRS 3.14) | Energy → Cost Allocation | Each greenhouse pays the site's net cost of every hour (import at tariff less export at `energy.export_price`) in proportion to its kWh, plus the demand charge in proportion to its load in the month's peak hour. Batches carry their greenhouse's cost by bed area × days; empty beds stay unallocated. |
+| Energy efficiency and forecast (SRS 3.14) | Energy → Efficiency & Forecast | kWh per m² per day, kWh per kg harvested, heating and lighting share and heating kWh per degree-day per m² (base `energy.hdd_base_c`), best greenhouse marked. The forecast fits daily kWh on heating degree-days from the outdoor model and reports R², the error on the last 14 days held out, and 1–31 days ahead with a 95 % band and cost. |
+| Executive dashboard (SRS 9.1, 9.2) | Dashboard → Executive | One screen for management, month to date against the same days of last month: farms, sites and greenhouses, active crop cycles by crop, climate now and stress hours, water and nutrient use, production orders and tasks, the yield model's harvest forecast for 6 weeks, AI pest and disease risk per greenhouse, devices online, work orders and alarms, energy and its net cost, revenue and profit. Each part comes from its own module and is left out for a user without that permission (finance needs `finance:read`). |
+| Greenhouse performance (SRS 3.19) | Analytics → Greenhouse Performance | Per greenhouse over the period: harvest and its change, kg/m², grade A share, water and energy per kg, climate stress hours, alarms, pest findings, kg per labour hour and, with finance access, profit per m² and cost per kg. The best value of each measure is marked; the score is the average rank (100 = best in every measure). |
+| Labour productivity (SRS 3.19) | Analytics → Labour Productivity | Attendance, overtime, task hours and on-time share, harvest kg with the crew rate per person-hour, utilisation (task and harvest hours / attendance) and labour cost per kg, per employee, per task type and per week. |
+| Period summary (SRS 3.19) | Reports → Period Summary | A report written from the data: change against the previous period, greenhouse ranking, days 3 standard deviations from a greenhouse's own average, alarms, energy, labour, finance, today's pest risk and the harvest outlook, each finding with its figure and an assessment. Fixed rules and statistics; no language model. |
+| Custom and scheduled reports (SRS 3.19) | Reports → Custom & Scheduled | Choose one of 13 datasets (harvests, batches, resources, climate, irrigation, energy, tasks, materials, quality, scouting, alarms, maintenance, invoices), a list of columns or groups (dates by day, week or month) with totals, filters and a sort; preview, save, run for any period, or schedule daily, weekly or monthly. Scheduled reports are written by the server for the last complete period as the template's owner. Only listed columns can be chosen and every filter value is a bound parameter; datasets follow the user's permissions. |
+| Data exchange (SRS 10.2) | Reports → Generate, Custom & Scheduled | XLSX, CSV, PDF, JSON (all sheets with the report information) and XML (`<report>`, `<sheet>`, `<row>`, `<field>`). |
 | PDF reports (SRS 10.2) | Reports → Generate → PDF | The report is laid out as HTML and printed by the Edge or Chrome already on the PC (headless, offline). Without one, choose XLSX or CSV, or set `GHN_PDF_BROWSER`. |
 | Encrypted backups (SRS 8.3) | Settings → Backup & Restore | New backups are AES-256-GCM files (`.sql.enc`); see section 8. |
+| API reference (SRS 8.5, 10.1) | Settings → Platform → API Reference; `GET /api/openapi.json` | OpenAPI 3.0 generated from the running router: all 720 operations in 13 modules, path parameters, whether a call needs sign-in and the permission it checks, a summary from the comment above the route in its source file (or a generated one). Searchable, filterable by module and downloadable; served by the server itself, nothing online. |
+| WebSocket live channel (SRS 10.1) | Settings → Platform → Live Channels; `ws://<server>/api/ws` | The same live events as the Server-Sent Events stream (tick every 5 s, alarm, device, irrigation, event) over one socket for SCADA screens, wall displays and other programs. Sign-in with the access token as subprotocol (`ghn.v1` + `bearer.<token>`) or `?token=`; messages `subscribe`, `unsubscribe`, `ping`, `snapshot`. Bad tokens are refused with 401, sessions are re-checked every minute (revoked or disabled users are closed), at most 200 clients, slow readers are skipped rather than queued. Also on the HTTPS port as `wss://`. |
+| Performance monitoring (SRS 8.1) | Settings → Platform → Performance | Per route pattern: calls, p50, p95, p99 and maximum response time over its last 500 calls, server errors and calls over 1 s; requests and average time per minute for the last hour; event-loop delay, memory, database round trip, CPS tick time and live-channel clients. Measured in the server, nothing sent out. |
+| Versioned settings and rollback (SRS 8.5) | Settings → Platform → Settings History | Every save of the system or planning settings is a numbered change with the old and new value of each key that really changed, who and when. Undo puts back one change; Restore puts every setting changed since a change back to how it was just before it (keys that did not exist yet are removed so the default applies). The preview shows each value before and after; a rollback is itself a change and can be undone. Values pass the same checks as a normal save. |
+| Sensor fault detection (SRS IOT-011) | Equipment → Sensor Health | Each reading of temperature, humidity, CO₂, soil moisture, root and outdoor temperature, drain EC/pH and snow load is checked over the last 15 minutes: a value frozen for 8+ minutes (stuck), a jump larger than the greenhouse can change between two readings (spike), large reading-to-reading scatter (noisy) and a 10-minute mean that differs from the other sensors of that metric in the same greenhouse (disagrees). A fault opens a minor alarm with advice, which clears itself when the sensor recovers. Out-of-range values (valid ranges) and offline devices (communication watchdog) were already handled. Simulated sensors take test faults (stuck, drift, spike, noise) to try it. Limits are engineering defaults, listed in the response. |
+| Local file import (SRS 10.1) | Settings → Platform → Data Import | Crops, varieties, suppliers, material categories, materials, departments, employees, customers, climate profiles, packaging types, stock locations, vehicles and growing media from CSV, XLSX, JSON or XML, plus sensor history. Columns are matched by name and `<x>_code` columns are looked up (category_code, crop_code, supplier_code …). Check file shows every row as new, update, skipped (code exists) or error with the reason, before anything is saved; import saves each row through the same API checks, permissions and audit log as the screen. Existing codes are skipped or updated. Sensor history is stored with source `imported`, never as live data. A template CSV per target. At most 5000 rows and 1.5 MB per file. |
+| USB serial instruments (SRS 10.1) | Equipment → Register Device → protocol `serial` | Text-line devices on a COM port: polled (`poll` command) or streaming, key=value, JSON or CSV lines, text commands for actuators. See §9. |
+| Automatic recovery (SRS 8.2) | `npm run serve`; desktop app | The supervisor restarts the API when it exits (waiting 2, 4 … 60 s) or hangs (three failed health checks 30 s apart), logs to `data/logs/supervisor.log`, and its restart count shows under Performance. The desktop app restarts its server by itself up to 5 times in 10 minutes before asking the user. Field controllers keep running meanwhile. |
+| Site time zones (SRS 10.1) | Settings → Light, Energy & Vision → Site Clocks | Each site has an IANA time zone (checked when saved). With **Time-of-day control follows: Site clock** (`control.clock = site`) the lighting window, day/night strategy, daily light integral and irrigation start times of each greenhouse run on its site's clock, and irrigation runs are filed on the site's date; the default `server` keeps the server clock. The panel shows every greenhouse's site time and warns when a site is in another zone than the server while the server clock is used. Daily reports and totals still use the server's date. |
+| Device communication log (SRS 10.1) | Equipment → device → Communication | The last 100 reads, writes (commands) and pushes of each device with time, result, response time in ms, the values read or the command sent, and the error text; counts of successes and failures and the average time. Kept in server memory, so it starts empty after a restart. |
+| IP camera capture (SRS 10.1) | Equipment → Register Device → protocol `camera` | The server fetches still images from a camera's snapshot URL on the local network, on a schedule (`interval_min`, optionally only between `hours`) or with **Capture now**, and stores them as Crop Vision photos (source *camera*, linked to the camera, analysed by the leaf-symptom model). **Test connection** shows one frame without storing it. Three failed captures in a row mark the camera offline and raise a minor alarm. Each capture is in the communication log. |
 
 Verified on a freshly created and seeded database: `npm test` 343 / 343 (the 293 earlier checks plus 50 for these features), an encrypted backup restored end to end, a tampered encrypted backup refused, and a Chinese PDF report rendered.
 
@@ -288,7 +366,7 @@ Verified on a freshly created and seeded database: `npm test` 343 / 343 (the 293
 
 **HTTPS on the local network (SRS 8.3).** The API also listens on HTTPS, by default on the API port + 1 (desktop: 48621). On first start it creates a private certificate authority in `data/tls` (10 years) and a server certificate signed by it for localhost, the host name, `<host>.local`, 127.0.0.1, every LAN IPv4 address and anything in `GHN_TLS_HOSTS`. Install the CA certificate once on each client (Settings → Network & Sync → Download CA certificate; check the fingerprint shown there). The server certificate is reissued automatically, with the same CA, when the PC gets a new address or it nears expiry, so clients keep trusting it. Plain HTTP stays open for existing clients and field devices; when every client uses HTTPS, set `GHN_HTTP_LAN=off` so HTTP answers only on the PC itself. Keep `data/tls` private: it holds the private keys and is not part of database backups.
 
-**Offline synchronisation (SRS 3.20), protocol v1.** For the Android app and edge PCs. Triggers on 16 tables write a change log; its sequence number is the data version.
+**Offline synchronisation (SRS 3.20), protocol v1.** For edge PCs and other offline field devices. Triggers on 16 tables write a change log; its sequence number is the data version.
 
 | Step | Call | Notes |
 |---|---|---|
@@ -301,12 +379,6 @@ Verified on a freshly created and seeded database: `npm test` 343 / 343 (the 293
 Pushed changes run through the normal API under the user's own account: the same permissions, validation, pre-harvest checks and audit log as online. Only field work can be pushed (tasks, scouting, attendance, harvest records, batch events, inspections); equipment commands and control modes never sync, so a device that was offline can never replay an actuator command. Pay rates, phone numbers and unit costs are never sent to devices.
 
 Verified on a freshly created and seeded database: `npm test` 375 / 375 (32 new checks), including an HTTPS request verified against the CA, a client without the CA refused, conflict detection and both resolutions, idempotent retries, permission checks on pushes, delete propagation and device revocation.
-
-### SRS v1.0 step 3: Android field app (15 December 2026)
-
-`client/android` is a Java Android app (Android 5.0+) for greenhouse workers: open tasks (start, complete, labour hours, notes), scouting records, harvest records, and a Sync tab that lists every change made on the phone with the server's answer. It works offline on a local SQLite copy and syncs with protocol v1 when the server is reachable. With an `https://` address the app downloads the server's CA once, shows its fingerprint for the user to compare with Settings → Network & Sync, and from then on trusts the server only through that CA. Details: [client/android/README.md](client/android/README.md).
-
-`npm run build:android` builds it offline (Gradle 5.4.1 and Android Gradle Plugin 3.4.0 from the local Gradle cache, JDK 11 from Android Studio) into `release/Greenhouse IIMS-Field-1.0.0-debug.apk` and runs the unit tests. Verified: 9 sync-engine tests against an in-memory protocol server, and 2 live tests of the app's own code against a running server over HTTPS (pinned CA accepted, a different real CA refused, snapshot, task update, batch event, conflict). Not verified: the screens on a phone or emulator (none on this PC). The APK is debug-signed.
 
 ### SRS v1.0 step 4: diagnosis from photos (15 December 2026)
 
@@ -321,6 +393,90 @@ Crop Vision → **Diagnosis from photos** names the disease, pest, nutrient defi
 | Results | Top label and two alternatives with probabilities, "uncertain" below `ai.diagnosis_uncertain_p` (0.6) or when the top two are close, a warning when the crop is not among the model's crops, and how to verify on the plant. Nothing is treated or recorded automatically; the person confirms. |
 
 The smoke test checks the whole pipeline with a TEST-ONLY package built by `model-package.js test-model`: it classifies by the average colour of a photo, is marked as a test model everywhere it appears, and is never installed by the system. Verified on a freshly created and seeded database: `npm test` 400 / 400 (25 new checks).
+
+### SRS 3.8: maturity, quality grade and counting from photos (15 December 2026)
+
+The diagnosis pipeline now serves six image tasks with the same rules (SRS 3.8): **diagnosis**, **maturity** (unripe, breaker, turning, ripe, overripe; "ready to harvest" when a ripe result is certain), **quality grade** (A, B, C, rejected) and **fruit, flower and plant counts**. Crop Vision → **Image models** has one tab per task.
+
+| | Classification tasks (diagnosis, maturity, grade) | Counting tasks (fruit, flower, plant) |
+|---|---|---|
+| Confirm on a photo | Pick the label seen on the plant | Count by hand and enter the whole number |
+| Model card | `kind` = the task, one probability per label | `kind` = the task, `output` = `count` (one value) or `density` (map whose sum is the count) |
+| Local validation | Accuracy, precision, recall, confusion matrix; needs `ai.diagnosis_min_accuracy` | Mean error, mean percentage error and bias against the hand counts; needs a percentage error ≤ `ai.count_max_mape` (20 %) |
+| Result | Top label and alternatives, "uncertain" flag | Count with the validated mean error (± MAE) |
+
+Each task keeps its own confirmed values, models and active model; confirming a count does not touch the diagnosis label. Packages, publishers, signatures, the activation gate and the override are shared with diagnosis. `model-package.js test-model --task maturity|fruit_count` builds TEST-ONLY packages for checking the pipeline. API: `/image-models/tasks`, `/image-models/:task/{overview,images,export}`, `/image-models/:task/images/:id/{run,confirm}`. **No trained model ships for any task.** Verified on a freshly created and seeded database: `npm test` 435 / 435 (21 new checks).
+
+### Package I: weeds, plant identification, fruit size and plant height (15 December 2026)
+
+Four more image tasks use the same governed slots as the six above (SRS 3.8): signed packages from trusted publishers, ground truth confirmed on site, local validation before activation, and results that only suggest. As before, **no model ships**: each needs photos of the crops grown here.
+
+| Task | Type | Confirmed on a photo | What the result adds |
+|---|---|---|---|
+| Weed cover | classification | none, low (under 5 % of the ground), medium (5-25 %), high (over 25 %) | Advice to scout the bed and paths before hand weeding or a treatment |
+| Plant identification | classification | the crop from the crop catalogue, a weed, or not identified | When the photo belongs to a batch and the result is certain, a crop other than the batch's is flagged as a possible mix-up at sowing or transplanting |
+| Fruit size (diameter) | measurement, mm (1-500) | the diameter measured by hand | Value with the mean error from local validation, the card's photo instructions (`capture`, e.g. distance or a reference marker), and an "implausible value" flag outside the range |
+| Plant height | measurement, cm (0.5-1500) | the height measured by hand | As fruit size |
+
+Measurement models declare `output: "value"` and the task's `unit` in their card (a package with another unit is refused). Local validation reports the mean error in the unit, the percentage error and the bias, and needs a percentage error ≤ `ai.measure_max_mape` (10 %). The training-set export writes `labels.csv` with a `value_mm` or `value_cm` column. `model-package.js test-model --task weed|plant_id|fruit_size|plant_height` builds TEST-ONLY packages (colour rules, marked as tests everywhere) for checking the pipeline.
+
+### Completion pass against the SRS (16 December 2026)
+
+Software gaps found by an audit of the SRS, closed without hardware. Each has smoke checks; the numbers in brackets are SRS references.
+
+| Area | What was added |
+|---|---|
+| Dosing safety (3.6) | Fertigation stops itself (safe stop) when the supply EC passes the recipe maximum + `fert.ec_cutoff_margin` (1.5 mS/cm), the pH stays below target - `fert.ph_low_margin` (1.0) for `fert.ph_low_delay_s` (20 s), a run uses more than `fert.max_stock_l_run` (60 L) of stock or `fert.max_acid_l_run` (5 L) of acid, the dose per m³ exceeds `fert.max_dose_factor` (2.5) × the recipe after 200 L of water, or dosing runs longer than `fert.max_dosing_min` (150). Stops caused by a sensor, high EC or low pH can be resumed by an operator with a reason (`POST /fertigation/live/:ghId/resume`, control:operate, audited) once the cause has cleared, at most `fert.max_resumes` (2) times per run. Volume and time limits cannot be overridden: a new run is started after checking the dosing unit. The model-predictive EC setpoint is off unless `fert.mpc` is switched on. Settings → Costs & Budgets → Fertigation Dosing Safety holds all limits. |
+| AI actions need authorization (3.13) | Humidity corrections from the pest-risk model are suggestions unless `ai.risk_auto_adjust` is on: `GET /ai/pest-actions/suggestions`, applied one by one with `POST /ai/pest-actions/apply` (control:operate). |
+| Controller heartbeat (IOT-014) | Devices of subtype `watchdog` receive a counter (1-1000) every `control.heartbeat_s` (10 s, 0-300). Three failed writes raise a major alarm, cleared by the next success; edge devices that pull commands get the counter in `/ingest/commands`. A PLC can switch to its local safe program when the counter stops. `GET /cps/heartbeat`. |
+| Metered energy, PV and drain (3.14, IRM) | Energy meters (`energy_kwh` counter, or `power` integrated over gaps up to 10 min), PV inverters (`pv_energy_kwh` / `pv_power`) and drain meters (`drain_volume` / `drain_flow`) are booked per hour into the energy and resource tables, by the end use in the point map (`end_use`). Measured values replace the simulator's for that greenhouse; measured PV replaces the modelled yield in the solar balance; measured PAR replaces the lux conversion for the daily light integral. |
+| More sensors and misting | Pyranometer, PAR sensor, barometer, air speed, wind and rain, leaf wetness and temperature, drain meter, PV inverter; a misting system actuator. Rules can use the new metrics and switch misting and side vents. Root Zone shows the daily drain share from a drain meter against the irrigation water. |
+| Site scope (GHM, 8.3) | Users have a site and a scope: own site, own farm or all. Lists show only greenhouses in scope and a request that names another greenhouse is refused (403); administrators, organisation administrators and auditors see everything. |
+| Stock (3.10) | Receipts value stock at the moving weighted average or the last price (`inventory.costing`). A material below its minimum stock raises a minor alarm `stock:<id>` with the quantity on order (every 15 min; `POST /purchasing/stock-alerts/check` runs it now); restocking clears it. New categories: seedlings and planting material, irrigation materials. Seeds and planting material carry the variety, the propagation type (seed, plug, grafted, cutting, tissue culture, bulb, runner and others) and the germination or take rate; the batch form lists only them. |
+| Crop schedules (CRM-007) | Templates per crop: a job from day n, every m days, until day k. Crop work tasks are created for growing batches for the coming days (every 6 h, or **Create tasks now**), once per batch and day. Crops → Schedules. |
+| Rejected products (PRM-008) | Harvest → Rejected products: quantity, one of 14 reason codes, disposition (discard, compost, animal feed, downgrade, rework, returned) and the kg recovered; optionally linked to a harvest record, which caps the quantity. The summary gives the rejection rate against the kg harvested, by reason, disposition, crop and week. |
+| Treatment advice (AIH-008) | A treatment register kept from the product labels: product, active ingredient, IRAC / FRAC group, dose and spray volume, re-entry and pre-harvest intervals, maximum applications per cycle, minimum interval, crops. Pest & Disease → Treatment advice ranks the options for a pest in a greenhouse or batch: options are blocked when the pre-harvest interval runs past the expected harvest, the batch had the maximum, the minimum interval has not passed or the stock is short; a warning appears when the same mode-of-action group was used there in the last 21 days. It shows the quantity for the area, past efficacy from the treatment records, and puts biological and cultural options first at low severity. **Use** opens the treatment form filled in. The demo register's doses are typical label values for the demo only. |
+| Photo history (AIH-009) | Every model result on a photo is kept (segmentation, diagnosis, maturity, counting and the other image tasks), so a newer model does not erase an older answer. Crop Vision shows each photo's result history and, per greenhouse, daily canopy and symptom cover with the weekly trend. |
+| Climate forecast (4.2) | AI → Climate Forecast: temperature, humidity and CO₂ for the next 12-48 h from the greenhouse's own readings (mean of each hour of the day over 14 days plus the present offset, fading over 6 h). Each forecast is backtested on the previous 7 days against holding the last value; in the demo data it was better by 27 % (temperature), 72 % (humidity) and 81 % (CO₂). Hours outside the strictest range of the crops growing there are listed. |
+| Cost forecast (3.13) | AI → Cost Forecast: for each growing batch, the cost so far, the expected total at harvest (remaining days × area × a daily cost per m² that blends the batch's own spending with completed batches of the crop) and the cost per kg from the predicted yield. The leave-one-out error over completed batches is shown; with the 6 completed demo batches it is 45 %. |
+| Device communication history (IOT-010) | Failures (at most one row per device and minute, with the number of failures it stands for), recoveries and hourly success / failure counts are stored for the retention period. Equipment → device → Communication → Stored history; `GET /cps/comm-health` ranks devices by failure share. |
+| Maintenance (3.18) | Spare parts issued from stock to a work order (cost added; returned to stock when removed; not on closed orders). Service history per device: work orders, plans, calibrations, downtime and mean time between failures. Lifecycle: expected life, replacement cost and retirement date; devices due or nearly due for replacement and the budget to replace them. |
+| Security events (8.3) | Settings → Audit → Security events: failed sign-ins, sign-ins to inactive or locked accounts, failed face sign-ins and failed password recoveries, searchable and filtered by type. |
+| Training off the main thread (8.1) | Model fits (ridge with its alpha grid, gradient-boosted trees, logistic, baselines) run in a pool of worker threads, candidates in parallel, so the API keeps answering during training: `GHN_ML_WORKERS` sets the pool size (default: CPU cores - 1, at most 4; 0 runs inline). Idle workers stop after 60 s. `GET /ai/workers` shows the pool. |
+| Poll interval per device (IOT) | Equipment → device → **Read every (s)**, 5-3600. Empty means every engine cycle; a slow sensor (for example a soil probe read once an hour) is skipped until its interval has passed. |
+| Schema history | Each start records the program version, a schema id (hash of the managed tables and columns) and what the migration added, in `schema_migrations`; a failed migration is recorded too. A database last opened by a newer version logs a warning event. Settings → Backup & Restore → Database Schema History, `GET /system/schema`. |
+| Imperial units in tables | With Units set to Imperial (user menu), tables convert weights, areas, volumes, flows, pressures, speeds and temperatures for display: columns whose header names the unit, such as "Yield (kg/m²)", and harvest, batch-climate and capacity columns that print the unit. A header changes unit only when every value in the column converts. Stored values stay metric. Stock quantities stay in each material's unit of measure, next to the price per that unit. |
+| JSON and XML import (10.1) | Data Import also reads JSON (an array of records, or an object holding one) and XML (a root element whose repeated children are records; fields as attributes or child elements). Nested values are refused, and so are XML files with a DOCTYPE or entity declarations. |
+
+### Disease progression (15 December 2026)
+
+**Pest & Disease → Progression** shows how each pest or disease develops in each greenhouse (SRS 3.7 AIH-007), from the scouting log (severity 0-4 and incidence %). One line per greenhouse and pest found in the period (14-365 days):
+
+| | |
+|---|---|
+| Episodes | A check that finds nothing ends an episode. The figures describe the latest episode; earlier ones in the period are counted. |
+| Curve | One point per scouting day: highest severity, mean incidence and zones affected, with the treatments marked. |
+| AUDPC | Area under the disease progress curve (trapezoid) in %-days and severity-days; the relative value (0-1, area / (maximum × duration)) compares outbreaks of different length. |
+| Rate | Least-squares slope of incidence (points per week) and severity (classes per week) over the last 21 days. |
+| Trend | New (fewer than 3 checks over 7 days: too early for a rate), rising (incidence up 2 points or severity up half a class per week), stable, falling, resolved (the last check found nothing), not checked recently (no scouting for 14 days while present). |
+| Treatments | Each application with the incidence up to 7 days before and 3-14 days after. |
+| Photos | For powdery mildew and botrytis, the leaf-symptom share measured on Crop Vision photos, shown apart from the scouting values as a model estimate. |
+
+API: `GET /disease-progression?days=&greenhouse_id=&pest_code=&include_resolved=` (scouting:read). Verified with 6 unit tests and 11 smoke checks.
+
+### Replication between sites (15 December 2026)
+
+Several sites can report to one head office (SRS 3.20, 8.4). Each site server sends a copy of its records to a head-office server every few minutes; the head office keeps one copy per site and shows figures across sites. The head office can also change a site's master and planning records; the site applies those changes itself and keeps its own value when it changed the same field. Control, stock movements and money stay on each site. **Settings → Network & Sync** has both sides.
+
+| | |
+|---|---|
+| What is sent | 49 tables: sites and greenhouses, crops, plans, production orders, batches, tasks, harvests, quality, recalls, stock, purchasing, sales, invoices, payments, ledger, staff (without phone numbers), scouting, treatments, alarms, maintenance, daily climate and resource figures. Not sent: sensor history, users and passwords, audit and security logs, settings, photos, models. |
+| Connecting | On the head office, **Add site and issue token** (site code, name; the token is shown once and stored only as a hash). On the site, enter the head office's https:// address, its CA fingerprint, the site code and the token. The site fetches the head office's CA certificate, compares the fingerprint and from then on trusts only that CA. |
+| Sending | First a full copy, then only the rows changed since the last batch the head office confirmed (from the same change log as device sync). A full copy is sent again after the change log was pruned past that point, after either database was restored from a backup, or when the head office asks for one; rows missing from a full copy are then marked deleted. Daily climate and resource figures, which change every few seconds, are sent for their last three days on every run instead of being logged. A site that cannot reach the head office keeps working and catches up later. |
+| Back to the site | The head office may change, create and delete records of 11 tables: crops, varieties, growth stages, production plans and plan lines, customers, suppliers, materials, ledger accounts, staff and the pest list. Keys, timestamps, stock levels (`materials.current_stock`), plan approval and status, system accounts and columns a site does not send cannot be set. All other records (orders, batches, harvests, quality, stock movements, invoices, payments, journals) belong to the site and are read-only at the head office. A change is queued with the values the head office saw and the new values; the site fetches the queue on its next run (it always opens the connection, so it can sit behind a router) and writes a field only if its value still equals what the head office saw. If the site changed that field in the meantime, the whole change is refused as a conflict and both values are shown (the site wins). Each change has an id the site records in the same transaction, so a change delivered twice is applied once. One change per record can wait at a time; a waiting change can be cancelled. A site can switch off **Accept changes from the head office**; changes are then refused. |
+| Head office | Per site: last contact, rows held, changes waiting and conflicts, the tables and rows received (tables marked ✎ can be changed), revoke, new token. **Changes sent to sites**: every change with its outcome (waiting, applied, conflict with both values, refused, error). **All sites**: greenhouses, active batches, harvest and sales of the last 30 days, open orders, receivables, active alarms and open NCRs per site and in total. |
+
+API: `/replication/links`, `/replication/links/:id/edits`, `/replication/edits` (head office), `/replication/upstream`, `/replication/upstream/accept`, `/replication/upstream/received` (site), `/replication/summary`; sites call `/replication/hello`, `/replication/ingest`, `/replication/pull` and `/replication/ack` with `X-Site-Code` and `Authorization: Replica <token>`. Verified with 41 smoke checks (this server as its own head office) and between two servers with separate certificate authorities, including an outage of the head office.
 
 ### SRS v1.0 step 5: signed software updates (15 December 2026)
 
@@ -411,7 +567,7 @@ API: `GET /climate-targets[?refresh=1]`, `GET /light-plan`, `POST /ai/pest-actio
 | Energy optimiser | `cps/energy.js` tries 144 combinations of heating and venting margins inside the crop range, DLI cut (up to `energy.max_dli_cut_pct`), light window (configured or cheapest hours) and CO₂ level. Objective: cost minus crop value (`energy.produce_value_kg`), with temperature compliance kept at the good level or the baseline. |
 | Mechanistic crop model | `lib/cropModel.js`: light-use efficiency with Beer's-law interception, temperature and CO₂ response, Q10 maintenance respiration and LAI growth, then harvest index and dry-matter content for fresh yield. Light-use efficiency is calibrated per crop on harvests with measured climate (at least 3); otherwise literature defaults are used. |
 
-API: `GET /energy/overview`, `POST /energy/optimise`, `DELETE /energy/corrections/:gid`, `GET/POST /scenarios`, `POST /scenarios/run`, `DELETE /scenarios/:id`, `GET /crop-model`, `POST /crop-model/calibrate`, `GET /system/cache`.
+API: `GET /energy/consumption`, `/energy/site`, `/energy/peaks`, `/energy/allocation`, `/energy/efficiency`, `/energy/forecast`, `GET/POST/PUT /solar-systems`, `/battery-systems`, `GET /energy/overview`, `POST /energy/optimise`, `DELETE /energy/corrections/:gid`, `GET/POST /scenarios`, `POST /scenarios/run`, `DELETE /scenarios/:id`, `GET /crop-model`, `POST /crop-model/calibrate`, `GET /system/cache`.
 
 ### Crop vision
 
@@ -447,7 +603,7 @@ The libraries are installed and verified (§1). The device-integration libraries
 |---|---|---|
 | Electron desktop app | electron 22.3.27 | Yes — `client/desktop/` shell, built by `npm run build:desktop` |
 | Express | express 4.18.2 | No (built-in router) |
-| WebSocket | ws 8.14.2 | No (SSE) |
+| WebSocket | ws 8.14.2 | Yes — `server/src/lib/ws.js`, live channel `/api/ws` next to SSE |
 | MQTT | mqtt 4.3.8 | Yes — `server/src/cps/mqttAdapter.js`. Needs a broker on the site network (none bundled) |
 | SQLite / InfluxDB | better-sqlite3 7.6.2, influxdb-client 1.33.2 | No — InfluxDB also needs its server |
 | Three.js / R3F | three 0.152.2, @react-three/fiber 8.13.7 | three: yes (digital twin, irrigation 3D view, 3D crop growth; plain three.js for explicit lifecycles). R3F: not used |
@@ -460,12 +616,17 @@ The libraries are installed and verified (§1). The device-integration libraries
 
 ### Also not implemented
 
-- Android app (SRS: Java Android)
-- Server-to-server replication between sites; a release-signed Android build
-- A trained diagnosis model (needs labelled photos of the crops grown here; the pipeline to confirm, export, import, validate and use one is in place) and fruit counting
-- Windows code signing (Authenticode) of the installer
+- Records shared by all sites (one customer or crop list kept by the head office for every site): each site keeps its own records, which the head office can change site by site
+- A field trial: the system has not been run on a working site
+- Trained diagnosis, maturity, grading, counting, weed, plant identification, fruit size and plant height models (they need confirmed photos of the crops grown here; the pipeline to confirm, export, import, validate and use them is in place)
+- A code-signing certificate from a public authority: the build signs the installers when one is given (`GHN_SIGN_PFX`), but it was only tested with a self-signed certificate, so SmartScreen does not yet recognise the publisher
 - Robotics
 - Email notifications
+- The USB-serial line adapter has been tested against serialport's in-memory mock port only, not a physical instrument
+- The supervisor (`npm run serve`) is not registered as a Windows service; start it from a scheduled task or the desktop app, which restarts its own server
+- IP cameras: tested against a stand-in HTTP server, not a physical camera. Only still-image (snapshot) URLs with no or HTTP Basic login; Digest login, RTSP and MJPEG streams are not supported, and JPEG photos are analysed only where Python with OpenCV is installed (the desktop build analyses PNG)
+- The device communication log records what each adapter returns (values, command, timing, error), not raw protocol frames; successful exchanges are stored only as hourly counts
+- Climate and cost forecasts use this server's own history only: no weather service, so sudden outside changes are not foreseen, and the cost forecast is rough until there are several completed batches per crop
 
 ## 6. Control independence
 
@@ -484,13 +645,12 @@ The libraries are installed and verified (§1). The device-integration libraries
 client/                 everything the user sees
   pages/ components/ lib/ styles/   Next.js UI (static export in the desktop app)
   desktop/              Electron shell (main.js, preload, config template, icon)
-  android/              Android field app (Java; offline SQLite copy + sync protocol v1)
 server/                 everything that runs behind the API
   src/                  API, CPS engine, adapters, simulator, ONNX inference
   scripts/              init-db, seed, smoke-test (incl. ERP, value chain and ISO 9001 flows), simulators
   analytics/            Python 3.7 trainers (forecast, vision, harvest, fertigation); models/ (ONNX + JSON cards); pylib/ (local pip --target, not in git)
-  database/             schema.sql; greenhouse.sql (demo database dump, import with mysql < greenhouse.sql); crop-photos/ (starter crop photos)
-  tools/                dev.js (API + UI together), build-desktop.js, build-android.js, merge-modules.js
+  database/             schema.sql; greenhouse.sql (demo database dump: db:reset + db:seed-usage, every table has rows; administrator queen; import with mysql < greenhouse.sql); crop-photos/ (starter crop photos)
+  tools/                dev.js (API + UI together), build-desktop.js, merge-modules.js
 node_modules/           one shared dependency tree for client and server
 data/                   backups/, reports/, logs, tls/ (HTTPS keys), generated JWT secret and backup key (keep private)
 ```
@@ -499,6 +659,7 @@ data/                   backups/, reports/, logs, tls/ (HTTPS keys), generated J
 
 - **Backups** are `mysqldump` files in `data/backups`, each with a `.sha256` file next to it. They are created automatically every day (Settings → General) or on demand.
 - **Restore** checks the hash first and takes a safety backup before replacing the database. You must type `RESTORE` to confirm.
+- **Test a restore** on a test system with `npm run test:restore` (against a running API on the same PC). It takes a backup, changes two records, restores and checks that the changes are gone and the record counts match. It replaces the database, so do not run it on a working system.
 - **Copy backups off the machine regularly.** They are only as safe as the disk they sit on.
 - **Encryption.** New backups are encrypted with AES-256-GCM (`ghn_<time>.sql.enc`). The key is `GHN_BACKUP_KEY` (64 hex characters) or, if that is not set, a random key created in `data/.backup_key`. Settings → Backup & Restore → **Show backup key** displays it (the view is audited). **Store the key away from this PC**: without it an encrypted backup cannot be restored, also not on a new PC. To restore elsewhere, set `GHN_BACKUP_KEY` to the saved value. A restore first decrypts the whole file to check it, so a wrong key or a damaged file is refused before the database is touched. Turning encryption off writes plain `.sql` dumps; older plain backups stay restorable.
 
@@ -515,6 +676,8 @@ A sensor's `metric` names must match the names the rest of the system uses (`tem
 | `mqtt` | not used | `{"broker":"mqtt://192.168.1.10:1883","max_age_s":60,"read":[{"metric":"temperature","topic":"gh01/z1/th1","json_path":"temp","unit":"°C"}],"write":{"topic":"gh01/fan1/set","payload":"text","values":{"on":"ON","off":"OFF"}}}` |
 | `opcua` | not used | `{"endpoint":"opc.tcp://192.168.1.20:4840","security_mode":"None","read":[{"metric":"temperature","node_id":"ns=2;s=GH01.Z1.Temp","unit":"°C"}],"write":{"node_id":"ns=2;s=GH01.Fan1.Cmd","data_type":"Boolean"}}` |
 | `http` | not used | none: generate an API key; the device POSTs to `/api/ingest` |
+| `serial` | `COM5` / `/dev/ttyUSB0` (USB-serial or RS232 instrument, Arduino, ESP32 on USB) | `{"baud":9600,"poll":"READ\r\n","format":"kv","fields":[{"metric":"temperature","key":"T","unit":"°C"},{"metric":"humidity","key":"H","unit":"%"}],"write":{"on":"RELAY ON\r\n","off":"RELAY OFF\r\n","set":"SET {value}\r\n"}}` |
+| `camera` | snapshot URL, e.g. `http://192.168.1.64/ISAPI/Streaming/channels/102/picture` (one JPEG/PNG still image, max 1 MB; no RTSP) | optional `{"interval_min":60,"hours":[6,20],"analyse":true,"insecure_tls":false}`; login from `GHN_CAMERA_USERNAME` / `GHN_CAMERA_PASSWORD` (HTTP Basic) |
 
 Modbus details:
 
@@ -524,6 +687,12 @@ Modbus details:
 - Each value is `raw × scale + offset`.
 - `write.type`: `coil` (FC05) or `register` (FC06). A `set` command writes `value / scale`.
 - Every device on one serial port or gateway shares one bus, and requests on it are queued. Gateways that convert to Modbus TCP use `modbus_tcp`.
+
+Serial line details:
+
+- One text line per reading. `format`: `kv` (`T=21.5;H=63`, also `T:21.5, H:63`), `json` (`{"T":21.5}`) or `csv` (values in the order of `fields`). `key` defaults to the metric name; each value is `raw × scale + offset`.
+- With `poll` the text is sent before each read and the next line is the answer (`timeout_ms`, default 2000). Without `poll` the device sends lines on its own and the newest line is used if it is younger than `max_age_ms` (30000).
+- `write.on`, `write.off` and `write.set` (with `{value}`) are sent as they are for actuator commands. Devices on one port share it; their requests are queued.
 
 MQTT details:
 
