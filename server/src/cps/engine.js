@@ -6,7 +6,8 @@
  * locally on PLCs / edge controllers (see firmware/ and docs/). If this server stops, field
  * controllers keep their last safe behaviour. Nothing here is a certified safety function.
  *
- * Each tick: poll devices -> validate -> store -> evaluate alarms -> daily light integral -> automatic control (auto
+ * Each tick: poll devices -> validate -> store -> derived climate (VPD, leaf VPD, dew point) -> evaluate alarms (debounced
+ * state machine) -> daily light integral -> automatic control (auto
  * mode; rule evaluation in control.js, shared with the offline model) -> irrigation scheduling & protections
  * -> resource accounting -> publish live state.
  */
@@ -20,6 +21,7 @@ const commLog = require('../lib/commLog');
 const { GreenhouseSim, VALID_RANGE, normalizeOutdoor } = require('./simModel');
 const targets = require('./targets');
 const control = require('./control');
+const F = require('../lib/formulas');
 const cache = require('../lib/cache');
 const { createAdapters } = require('./adapters');
 
@@ -206,12 +208,25 @@ async function flushBatch(b) {
 }
 
 /** Validate & persist readings for a device (used by polling and by HTTP ingest). */
+/**
+ * EC temperature compensation (control.ec_temp_comp, for sensors that report raw EC): EC25 = EC_T / [1 + a (T - 25)],
+ * T = the greenhouse's water temperature (drain: root-zone temperature when there is no water sensor). No temperature:
+ * the reading is stored as measured.
+ */
+function compensateEc(d, rd) {
+  if (!state.ctl.ec_temp_comp || (rd.metric !== 'supply_ec' && rd.metric !== 'drain_ec')) return rd;
+  const e = state.env[d.greenhouse_id] || {}; const t = e.water_temperature || (rd.metric === 'drain_ec' ? e.root_temperature : null);
+  const v = t ? F.water.ec25(rd.value, t.value, state.ctl.ec_alpha) : null;
+  return v === null ? rd : Object.assign({}, rd, { value: v });
+}
+
 async function acceptReadings(d, readings, source, history, batch) {
   if (source === 'measured') meterAccounting.onReadings(d, readings); // energy from real meters (lib/meterAccounting.js)
   const b = newBatch();
   const at = db.now();
   const rg = ranges || await loadRanges();
-  for (const rd of readings) {
+  for (const rd0 of readings) {
+    const rd = typeof rd0.value === 'number' ? compensateEc(d, rd0) : rd0;
     if (typeof rd.value !== 'number' || !isFinite(rd.value)) continue;
     const range = rangeOf(rg, d.id, rd.metric);
     const quality = range && (rd.value < range[0] || rd.value > range[1]) ? 'bad' : 'good';
@@ -316,8 +331,34 @@ async function aggregateEnv() {
   state.env = env;
 }
 
+/**
+ * Climate physics derived from the measured greenhouse means (lib/formulas.js, Greenhouse IIMS 02): air VPD, dew point,
+ * leaf VPD with a leaf-temperature sensor, and dew_margin = coldest measured surface (leaf, else air) - dew point.
+ * Marked derived; available to alarm and automation rules like any metric.
+ */
+function deriveClimate() {
+  Object.keys(state.env).forEach(function (gid) {
+    const e = state.env[gid]; const T = e && e.temperature, RH = e && e.humidity; if (!T || !RH) return;
+    const mk = function (v, unit) { return { value: Math.round(v * 100) / 100, unit: unit, source: T.source, at: T.at, derived: true }; };
+    e.vpd = mk(F.climate.vpd(T.value, RH.value), 'kPa');
+    const td = F.climate.dewPoint(T.value, RH.value); if (td === null) return;
+    e.dew_point = mk(td, '°C');
+    const surface = e.leaf_temperature ? e.leaf_temperature.value : T.value; e.dew_margin = mk(surface - td, '°C');
+    if (e.leaf_temperature) e.leaf_vpd = mk(F.climate.leafVpd(e.leaf_temperature.value, T.value, RH.value), 'kPa');
+  });
+}
+
+/**
+ * Alarm rules run through the alarm state machine (Greenhouse IIMS A05, lib/formulas.alarmStep):
+ * normal -> pending (condition held for control.alarm_on_delay_s) -> active -> acknowledged (operator) -> cleared (clear
+ * condition, outside the 2 % hysteresis band, held for control.alarm_off_delay_s). A spike shorter than the on-delay is
+ * debounced and never raises an alarm. With both delays 0 (default) alarms are raised and cleared on the same tick.
+ */
+const alarmSm = {}; // alarm key -> state machine state
+function alarmStates() { return Object.keys(alarmSm).map(function (k) { return Object.assign({ key: k }, alarmSm[k]); }); }
 async function evaluateAlarmRules() {
   const rules = await cache.memo('cps.alarm_rules', 60000, function () { return db.query('SELECT * FROM alarm_rules WHERE enabled=1'); });
+  const opts = { onDelay: state.ctl.alarm_on_delay_s || 0, offDelay: state.ctl.alarm_off_delay_s || 0 }; const nowMs = Date.now(); const seen = {};
   for (const r of rules) {
     const ghIds = r.greenhouse_id ? [r.greenhouse_id] : Object.keys(state.greenhouses).map(Number);
     for (const gid of ghIds) {
@@ -325,15 +366,25 @@ async function evaluateAlarmRules() {
       const key = 'rule:' + r.id + ':gh:' + gid;
       const gh = state.greenhouses[gid];
       if (!m) continue; // no valid data -> handled by communication alarms, never guessed
+      seen[key] = true;
       const hit = r.operator === '>' ? m.value > r.threshold : m.value < r.threshold;
-      if (hit) await raiseAlarm(key, { rule_id: r.id, greenhouse_id: gid, level: r.level, metric: r.metric, value: m.value, message_en: (gh ? gh.code + ': ' : '') + r.message_en + ' (' + m.value + ' ' + m.unit + ')', message_zh: (gh ? gh.code + '：' : '') + (r.message_zh || r.message_en) + '（' + m.value + ' ' + m.unit + '）' });
-      else {
-        const band = Math.abs(r.threshold) * 0.02;
-        const clear = r.operator === '>' ? m.value < r.threshold - band : m.value > r.threshold + band;
-        if (clear) await clearAlarm(key, gid, (gh ? gh.code + ' - ' : '') + 'Alarm cleared (' + r.metric + ')', (gh ? gh.code + ' - ' : '') + '报警已清除（' + r.metric + '）');
+      const band = Math.abs(r.threshold) * 0.02;
+      const clear = r.operator === '>' ? m.value < r.threshold - band : m.value > r.threshold + band;
+      // keep the machine in step with the alarm table (raised before a restart, or cleared through the API)
+      const open = state.openAlarms.has(key); let sm = alarmSm[key] || { state: open ? 'active' : 'normal', since: null, clearSince: null };
+      if (open && sm.state !== 'active' && sm.state !== 'acknowledged') sm = { state: 'active', since: nowMs, clearSince: null };
+      if (!open && (sm.state === 'active' || sm.state === 'acknowledged')) sm = { state: 'normal', since: null, clearSince: null };
+      const nx = alarmSm[key] = F.alarmStep(sm, { hit: hit, clear: clear, now: nowMs }, opts);
+      if (nx.state === 'normal') delete alarmSm[key];
+      if (hit && (nx.state === 'active' || nx.state === 'acknowledged')) await raiseAlarm(key, { rule_id: r.id, greenhouse_id: gid, level: r.level, metric: r.metric, value: m.value, message_en: (gh ? gh.code + ': ' : '') + r.message_en + ' (' + m.value + ' ' + m.unit + ')', message_zh: (gh ? gh.code + '：' : '') + (r.message_zh || r.message_en) + '（' + m.value + ' ' + m.unit + '）' });
+      else if (nx.cleared) {
+        delete alarmSm[key];
+        await clearAlarm(key, gid, (gh ? gh.code + ' - ' : '') + 'Alarm cleared (' + r.metric + ')', (gh ? gh.code + ' - ' : '') + '报警已清除（' + r.metric + '）');
       }
     }
   }
+  // a pending condition whose rule was removed or lost its data is dropped (never raised from stale data)
+  Object.keys(alarmSm).forEach(function (k) { if (!seen[k] && alarmSm[k].state === 'pending') delete alarmSm[k]; });
 }
 
 function devicesOf(ghId, subtype, zoneId) {
@@ -610,6 +661,7 @@ async function tick() {
     if (history) state.lastHistory = nowMs;
     await pollDevices(history);
     await aggregateEnv();
+    deriveClimate();
     await evaluateAlarmRules();
     updateLight(dt);
     if (nowMs - state.lastTargets >= 300000) { try { await refreshTargets(); } catch (e) { console.error('[cps] targets:', e.message); state.lastTargets = nowMs; } }
@@ -659,5 +711,5 @@ async function start() {
 module.exports = { warmUp: warmUp,
   start: start, tick: tick, state: state, issueCommand: issueCommand, emergencyStop: emergencyStop, acceptReadings: acceptReadings,
   startRun: startRun, stopRun: stopRun, adapters: adapters, levelOf: levelOf, loadSettings: loadSettings, refreshTargets: refreshTargets, requestTargets: requestTargets, irrigationDecision: irrigationDecision, invalidateRanges: invalidateRanges, loadRanges: loadRanges, logEvent: logEvent, ACTUATOR_SUBTYPES: ACTUATOR_SUBTYPES,
-  hooks: hooks, DOSING_SUBTYPES: DOSING_SUBTYPES, raiseAlarm: raiseAlarm, clearAlarm: clearAlarm, devicesOf: devicesOf
+  hooks: hooks, DOSING_SUBTYPES: DOSING_SUBTYPES, raiseAlarm: raiseAlarm, clearAlarm: clearAlarm, devicesOf: devicesOf, alarmStates: alarmStates, deriveClimate: deriveClimate
 };

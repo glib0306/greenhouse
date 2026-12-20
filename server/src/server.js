@@ -56,6 +56,7 @@ mountPrivate(require('./routes/stock').router);
 mountPrivate(require('./routes/cultivation').router);
 mountPrivate(require('./routes/rootzone').router);
 mountPrivate(require('./routes/energymgmt').router);
+mountPrivate(require('./routes/engineering').router);
 mountPrivate(tlsRoutes.router);
 mountPrivate(require('./routes/sync').router);
 mountPrivate(require('./routes/diagnosis').router);

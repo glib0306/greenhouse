@@ -147,11 +147,15 @@ const DEFAULT_SETTINGS = {
   'control.min_dwell_s': '300',
   // Light & CO2 control: lux -> PPFD factor, hour the lighting window opens, default photoperiod, CO2 dosing needs this much light
   'control.lux_to_ppfd': '0.0185', 'control.lights_start': '6', 'control.photoperiod_h': '16', 'control.co2_min_lux': '5000', 'control.co2_vent_inhibit': '0.25',
+  // Alarm debounce (pending state) and EC temperature compensation (only for sensors that report raw, uncompensated EC)
+  'control.alarm_on_delay_s': '0', 'control.alarm_off_delay_s': '0', 'control.ec_temp_comp': 'false', 'control.ec_alpha': '0.02',
   // Energy: time-of-use tariff (currency/kWh by hour band), CO2 gas, value of produce, optimiser
   'energy.tariff': JSON.stringify([{ from: 0, to: 7, price: 0.35 }, { from: 7, to: 10, price: 0.7 }, { from: 10, to: 15, price: 1.05 }, { from: 15, to: 18, price: 0.7 }, { from: 18, to: 21, price: 1.05 }, { from: 21, to: 23, price: 0.7 }, { from: 23, to: 24, price: 0.35 }]),
   'energy.co2_price_kg': '1.2', 'energy.co2_kg_h': '1.5', 'energy.produce_value_kg': '6', 'energy.auto_apply': 'false', 'energy.max_dli_cut_pct': '15', 'energy.optimise_hour': '22',
   // Image-based crop monitoring: share of canopy with symptoms that creates a scouting suggestion
-  'vision.alert_pct': '3'
+  'vision.alert_pct': '3',
+  // Inventory policy (EOQ, safety stock, reorder point): cycle service level, cost per order, yearly holding cost as a share of unit cost, lead time without receipts
+  'inventory.service_level': '0.95', 'inventory.order_cost': '50', 'inventory.holding_rate': '0.25', 'inventory.default_lead_days': '7'
 };
 
 /** Parse and check a {metric: [min, max]} map; throws Error with a readable message. */

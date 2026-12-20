@@ -2168,6 +2168,33 @@ const sleep = function (ms) { return new Promise(function (r) { setTimeout(r, ms
     const nest = await call('POST', '/import/preview', { target: 'materials', file: b64x('[{"code":"N","name":{"en":"x"}}]'), filename: 'm.json' });
     check('nested JSON values refused', nest.status === 400, nest.status);
   }
+  {
+    console.log('Engineering formulas (both references)');
+    const cat = (await call('GET', '/engineering/formulas')).body;
+    check('formula catalog lists every group', cat && cat.count >= 120 && ['climate', 'crop', 'water', 'inventory', 'production', 'quality', 'reliability', 'signal', 'anomaly'].every(function (g) { return cat.groups[g]; }), cat && cat.count);
+    const calc = async function (name, args) { const x = await call('POST', '/engineering/calc', { name: name, args: args }); return x.body && x.body.result; };
+    check('VPD at 25 °C / 70 % = 0.95 kPa', Math.abs((await calc('climate.vpd', [25, 70])) - 0.95) < 0.005);
+    check('DLI 300 umol/m2/s for 16 h = 17.28', Math.abs((await calc('crop.dli', [300, 57600])) - 17.28) < 1e-9);
+    check('EOQ 12000/40/3 rounds to 566', Math.round(await calc('inventory.eoq', [12000, 40, 3])) === 566);
+    const oee = await calc('production.oee', [{ ppt: 480, rt: 420, ict: 0.5, total: 780, good: 760 }]);
+    check('OEE example 79.17 %', oee && Math.abs(oee.oee * 100 - 79.17) < 0.005, oee);
+    check('Cpk example 1.33', Math.abs((await calc('quality.cpk', [10.10, 9.90, 10.02, 0.02])) - 1.333) < 0.001);
+    check('unknown formula refused', (await call('POST', '/engineering/calc', { name: 'no.such' })).status === 400);
+    check('oversized DES refused', (await call('POST', '/engineering/calc', { name: 'anomaly.des', args: [{ arrival_rate: 1000, horizon: 1e6, stations: [{ servers: 1, service: { mean: 0.001 } }] }] })).status === 400);
+    const inv = (await call('GET', '/engineering/inventory-policy?days=90')).body;
+    check('inventory policy per material (EOQ, SS, ROP, ABC)', inv && Array.isArray(inv.rows) && inv.rows.length > 0 && inv.rows.every(function (x) { return 'eoq' in x && 'reorder_point' in x && 'abc' in x; }), inv && inv.message);
+    const fk = (await call('GET', '/engineering/finance-kpis')).body;
+    check('finance ratios: CCC = DIO + DSO - DPO', fk && (fk.ccc === null || Math.abs(fk.ccc - (fk.dio + fk.dso - fk.dpo)) < 0.15), fk);
+    const rel = (await call('GET', '/engineering/reliability')).body;
+    check('reliability: MTBF / MTTR rows and Weibull per type', rel && Array.isArray(rel.rows) && Array.isArray(rel.weibull), rel && rel.message);
+    const gh1 = ((await call('GET', '/greenhouses?pageSize=1')).body.rows || [])[0];
+    const ph = (await call('GET', '/engineering/climate-physics/' + gh1.id)).body;
+    check('climate physics: VPD and dew point below the air temperature', ph && (ph.note || (ph.vpd_kpa > 0 && ph.dew_point_c < ph.temperature)), ph);
+    const env = (await call('GET', '/climate/' + gh1.id)).body;
+    check('engine derives vpd and dew_margin for rules', env && env.env && (!env.env.temperature || (env.env.vpd && env.env.vpd.derived && env.env.dew_margin)), env && Object.keys(env.env || {}));
+    check('alarm state machine readable', (await call('GET', '/engineering/alarm-states')).status === 200);
+    check('alarm debounce setting validated', (await call('PUT', '/settings', { 'control.alarm_on_delay_s': '99999' })).status === 400);
+  }
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   process.exit(fail ? 1 : 0);
 })().catch(function (e) { console.error(e); process.exit(1); });

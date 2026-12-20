@@ -569,6 +569,36 @@ API: `GET /climate-targets[?refresh=1]`, `GET /light-plan`, `POST /ai/pest-actio
 
 API: `GET /energy/consumption`, `/energy/site`, `/energy/peaks`, `/energy/allocation`, `/energy/efficiency`, `/energy/forecast`, `GET/POST/PUT /solar-systems`, `/battery-systems`, `GET /energy/overview`, `POST /energy/optimise`, `DELETE /energy/corrections/:gid`, `GET/POST /scenarios`, `POST /scenarios/run`, `DELETE /scenarios/:id`, `GET /crop-model`, `POST /crop-model/calibrate`, `GET /system/cache`.
 
+### Engineering formulas
+
+`server/src/lib/formulas.js` implements every formula of the two engineering references in plain JavaScript: *Greenhouse IIMS Technical Reference* (sections 02–08) and *Eagle ERP, MES & CPS mathematical models* (sections 2–15). That is 124 entries, each tested against the worked examples of both references in `server/tests/unit/formulas.test.js`. Undefined ratios return null, never 0.
+
+| Group | Formulas |
+|---|---|
+| Climate, light, crop | saturation vapour pressure, VPD, leaf VPD, dew point (Magnus), absolute humidity, CO₂ ppm ↔ kg/m³, heat, moisture and CO₂ balances, condensation, DLI, Beer–Lambert, non-rectangular hyperbola, Farquhar C3, GDD, Monteith RUE, organ partition and fresh yield, TOMSIM/TOMGRO-type adapters, Kalman, EKF, EnKF |
+| Water and control | FAO-56 Penman–Monteith ET₀, ETc = Kc·ET₀, root-zone water balance, tank mass balance, EC to 25 °C, pH, drain fraction, water productivity, PID with anti-windup and bumpless transfer, MPC (bounded pattern search), energy cost, lighting schedule, alarm state machine with debounce |
+| Forecast, inventory, supply | moving average, SES, Holt, Holt–Winters, Croston/SBA, ARIMA (Hannan–Rissanen), MAE/RMSE/MAPE/WAPE/bias, EOQ, safety stock (fixed or random lead time), reorder point, inventory position, time-phased and multi-level MRP, ABC/XYZ, newsvendor, Wagner–Whitin, transportation and aggregate planning (exact minimum-cost flow), supplier scoring, Dijkstra |
+| Finance, production, quality | margins, break-even, turnover, DIO/DSO/DPO, cash conversion cycle, NPV, IRR, ROI, payback, journal balance, OEE, Little's law, takt, utilisation, RTY, dispatch rules (FIFO/SPT/EDD/CR/WSPT), tardiness, job shop (Giffler–Thompson heuristic with restarts and an independent check, not CP-SAT), X̄ and p charts, Cp/Cpk, DPMO, genealogy BFS |
+| Reliability, signals, AI | MTBF, MTTR, availability, Weibull survival, hazard and censored MLE, expected failure cost, linear RUL, RMS, DFT, FFT, EMA, state space, mass–spring–damper, rotation, lumped thermal, tank level, three-phase power, least squares, RLS, ARX, z-score, robust z, Mahalanobis, linear autoencoder, isolation forest, discrete-event simulation, precision/recall/F1/accuracy, PSI |
+
+Used by the engine and the routes:
+- **Engine:**
+  - derives `vpd`, `dew_point`, `dew_margin` and, with a leaf sensor, `leaf_vpd` every tick, and alarm and automation rules can use them;
+  - alarm rules run through the state machine normal → pending → active → acknowledged → cleared, timed by `control.alarm_on_delay_s` and `control.alarm_off_delay_s` (both 0 by default, which behaves as before);
+  - `control.ec_temp_comp` with `control.ec_alpha` corrects raw EC sensors to 25 °C.
+- **Model metrics:** they also report WAPE and bias.
+- **Photo diagnosis:** its validation reports F1 per label.
+
+The **Engineering Calculations** page (`/engineering`, under Analytics) shows:
+- climate physics with an indoor ET₀
+- inventory policy per material (settings `inventory.service_level`, `inventory.order_cost`, `inventory.holding_rate`, `inventory.default_lead_days`)
+- working-capital ratios
+- MTBF, MTTR and availability per device, with a Weibull fit per device type
+- alarm states
+- a calculator for any formula
+
+API: `GET /engineering/formulas`, `POST /engineering/calc` (`{name, args[]}`, iterative methods are bounded), `GET /engineering/alarm-states`, `/engineering/inventory-policy`, `/engineering/finance-kpis`, `/engineering/reliability`, `/engineering/climate-physics/:ghId`.
+
 ### Crop vision
 
 `/vision` (sidebar: Crop Vision; needs `ai:read`, `ai:write` to upload or train). Photos (PNG/JPEG ≤ 1 MB, scaled to 640 px in the browser) are segmented per pixel into background, healthy leaf, chlorosis, necrosis and powdery mildew by a small convolutional network run with ONNX Runtime. OpenCV cleans the masks and counts lesions. The result gives canopy cover and the share of each symptom; at or above `vision.alert_pct` it proposes a scouting record.

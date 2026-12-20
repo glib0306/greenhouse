@@ -268,10 +268,16 @@ r.get('/climate/:ghId', requirePerm('climate:read'), async function (req) {
   const actuators = await db.query("SELECT id, code, name, subtype, status, state, protocol FROM devices WHERE greenhouse_id=? AND subtype IN ('ventilation_fan','circulation_fan','heater','cooling_pad','roof_vent','side_window','shade_curtain','grow_light','dehumidifier','co2_doser','mist_system') ORDER BY FIELD(subtype,'ventilation_fan','roof_vent','side_window','shade_curtain','heater','cooling_pad','mist_system','grow_light','dehumidifier','co2_doser','circulation_fan'), code", [gh.id]);
   const rules = await db.query('SELECT * FROM automation_rules WHERE greenhouse_id=? ORDER BY priority, id', [gh.id]);
   const env = engine.state.env[gh.id] || {};
-  // VPD derived from measured temperature and humidity (Tetens) - labelled as derived
-  let vpd = null;
-  if (env.temperature && env.humidity) { const es = 0.6108 * Math.exp(17.27 * env.temperature.value / (env.temperature.value + 237.3)); vpd = { value: Math.round(es * (1 - env.humidity.value / 100) * 100) / 100, unit: 'kPa', source: env.temperature.source, derived: true }; }
-  return { greenhouse: gh, env: env, vpd: vpd, actuators: actuators, rules: rules };
+  // Climate physics derived from the measured temperature and humidity (lib/formulas.js) - labelled as derived
+  const F = require('../lib/formulas');
+  let vpd = null, dew = null, leafVpd = null;
+  if (env.temperature && env.humidity) {
+    const T = env.temperature.value, RH = env.humidity.value; const src = env.temperature.source;
+    vpd = { value: Math.round(F.climate.vpd(T, RH) * 100) / 100, unit: 'kPa', source: src, derived: true };
+    const td = F.climate.dewPoint(T, RH); if (td !== null) dew = { value: Math.round(td * 10) / 10, unit: '°C', margin: Math.round(((env.leaf_temperature ? env.leaf_temperature.value : T) - td) * 10) / 10, source: src, derived: true };
+    if (env.leaf_temperature) leafVpd = { value: Math.round(F.climate.leafVpd(env.leaf_temperature.value, T, RH) * 100) / 100, unit: 'kPa', source: src, derived: true };
+  }
+  return { greenhouse: gh, env: env, vpd: vpd, dew_point: dew, leaf_vpd: leafVpd, actuators: actuators, rules: rules };
 });
 
 // ---------------- Irrigation ----------------

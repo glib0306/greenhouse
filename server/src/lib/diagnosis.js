@@ -315,7 +315,9 @@ async function validate(modelId) {
     }
     const per = labels.map(function (code, i) {
       const tp = conf[i][i], actual = conf[i].reduce(function (a, b) { return a + b; }, 0), predicted = conf.reduce(function (a, row) { return a + row[i]; }, 0);
-      return { code: code, n: actual, precision: predicted ? Math.round(1000 * tp / predicted) / 1000 : null, recall: actual ? Math.round(1000 * tp / actual) / 1000 : null };
+      const c = require('./formulas').evaluation.classification({ tp: tp, fp: predicted - tp, fn: actual - tp, tn: n - actual - predicted + tp });
+      const r3 = function (v) { return v === null ? null : Math.round(1000 * v) / 1000; };
+      return { code: code, n: actual, precision: r3(c.precision), recall: r3(c.recall), f1: r3(c.f1) };
     });
     const minAcc = Number(await setting('ai.diagnosis_min_accuracy', '0.85'));
     const acc = n ? Math.round(1000 * correct / n) / 1000 : null;

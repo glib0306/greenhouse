@@ -20,9 +20,15 @@ const REVERSE = { on: 'off', off: 'on', open: 'close', close: 'open' };
 /** Climate-target fields a rule may follow, and the metric each one belongs to. */
 const TRACKABLE = { temp_min: 'temperature', temp_max: 'temperature', hum_min: 'humidity', hum_max: 'humidity', co2_min: 'co2', co2_max: 'co2', light_max: 'light' };
 /** Metrics a rule may use (sensor metrics + derived). */
-const RULE_METRICS = ['temperature', 'humidity', 'co2', 'light', 'soil_moisture', 'dli_lag', 'par', 'solar_radiation', 'outdoor_radiation', 'wind_speed', 'rain', 'leaf_wetness', 'leaf_temperature', 'air_speed', 'air_pressure', 'pressure_diff'];
+const RULE_METRICS = ['temperature', 'humidity', 'co2', 'light', 'soil_moisture', 'dli_lag', 'par', 'solar_radiation', 'outdoor_radiation', 'wind_speed', 'rain', 'leaf_wetness', 'leaf_temperature', 'air_speed', 'air_pressure', 'pressure_diff',
+  // derived by the engine from measured values (lib/formulas.js): air VPD, leaf VPD (with a leaf sensor), dew point, and the
+  // margin between the coldest measured surface (leaf, else air) and the dew point (<= 0: condensation)
+  'vpd', 'leaf_vpd', 'dew_point', 'dew_margin'];
 
-const DEFAULTS = { lux_to_ppfd: 0.0185, lights_start: 6, co2_min_lux: 5000, vent_inhibit: 0.25, photoperiod_h: 16 };
+const DEFAULTS = { lux_to_ppfd: 0.0185, lights_start: 6, co2_min_lux: 5000, vent_inhibit: 0.25, photoperiod_h: 16,
+  // alarm debounce (s): a rule condition must hold alarm_on_delay_s before the alarm is raised and its clear condition
+  // alarm_off_delay_s before it clears; EC temperature compensation for sensors that report uncompensated EC
+  alarm_on_delay_s: 0, alarm_off_delay_s: 0, ec_temp_comp: 0, ec_alpha: 0.02 };
 
 /** Threshold of a rule for one greenhouse target t: the tracked field plus its offset, else the fixed threshold. */
 function thresholdFor(rule, t) {
@@ -103,8 +109,9 @@ function commandOf(g) {
 /** Load the control options from the settings rows (control.*). */
 function optionsFrom(rows) {
   const o = Object.assign({}, DEFAULTS);
-  const map = { 'control.lux_to_ppfd': 'lux_to_ppfd', 'control.lights_start': 'lights_start', 'control.co2_min_lux': 'co2_min_lux', 'control.co2_vent_inhibit': 'vent_inhibit', 'control.photoperiod_h': 'photoperiod_h' };
-  (rows || []).forEach(function (x) { const k = map[x.skey]; const v = Number(x.svalue); if (k && x.svalue !== '' && x.svalue !== null && isFinite(v)) o[k] = v; });
+  const map = { 'control.lux_to_ppfd': 'lux_to_ppfd', 'control.lights_start': 'lights_start', 'control.co2_min_lux': 'co2_min_lux', 'control.co2_vent_inhibit': 'vent_inhibit', 'control.photoperiod_h': 'photoperiod_h',
+    'control.alarm_on_delay_s': 'alarm_on_delay_s', 'control.alarm_off_delay_s': 'alarm_off_delay_s', 'control.ec_temp_comp': 'ec_temp_comp', 'control.ec_alpha': 'ec_alpha' };
+  (rows || []).forEach(function (x) { const k = map[x.skey]; const v = x.svalue === 'true' ? 1 : x.svalue === 'false' ? 0 : Number(x.svalue); if (k && x.svalue !== '' && x.svalue !== null && isFinite(v)) o[k] = v; });
   if (!(o.lux_to_ppfd > 0 && o.lux_to_ppfd < 0.1)) o.lux_to_ppfd = DEFAULTS.lux_to_ppfd;
   return o;
 }

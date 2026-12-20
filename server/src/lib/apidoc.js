@@ -48,7 +48,7 @@ const MODULES = [
   ['Finance', ['finance', 'gl', 'gl-', 'expenses', 'invoices', 'payments']],
   ['People', ['employees', 'departments', 'attendance', 'payroll-runs', 'hr']],
   ['Maintenance', ['maintenance', 'maintenance-', 'pm-plans', 'equipment']],
-  ['Analytics, AI & reports', ['analytics', 'dashboard', 'reports', 'report-templates', 'ai']]
+  ['Analytics, AI & reports', ['analytics', 'dashboard', 'reports', 'report-templates', 'ai', 'engineering']]
 ];
 function moduleOf(seg) {
   for (const m of MODULES) for (const p of m[1]) if (p.slice(-1) === '-' ? seg.indexOf(p) === 0 : seg === p) return m[0];

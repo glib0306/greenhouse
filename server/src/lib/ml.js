@@ -146,7 +146,9 @@ function r4(v) { return Math.round(v * 10000) / 10000; }
 function regMetrics(y, p) {
   const n = y.length; if (!n) return null; const ym = mean(y); let ae = 0, se = 0, st = 0, ape = 0, na = 0;
   for (let i = 0; i < n; i++) { const e = p[i] - y[i]; ae += Math.abs(e); se += e * e; st += (y[i] - ym) * (y[i] - ym); if (Math.abs(y[i]) > 1e-9) { ape += Math.abs(e / y[i]); na++; } }
-  return { n: n, mae: r4(ae / n), rmse: r4(Math.sqrt(se / n)), r2: st > 0 ? r4(1 - se / st) : null, mape: na ? r4(100 * ape / na) : null };
+  let sa = 0, sb = 0; for (let i = 0; i < n; i++) { sa += Math.abs(y[i]); sb += y[i] - p[i]; }
+  // WAPE = sum|e| / sum|y| (null when the actuals sum to 0); bias = mean(actual - predicted), positive = under-forecast
+  return { n: n, mae: r4(ae / n), rmse: r4(Math.sqrt(se / n)), r2: st > 0 ? r4(1 - se / st) : null, mape: na ? r4(100 * ape / na) : null, wape: sa > 0 ? r4(100 * ae / sa) : null, bias: r4(sb / n) };
 }
 function auc(y, p) {
   const o = y.map(function (v, i) { return [p[i], v]; }).sort(function (a, b) { return a[0] - b[0]; });

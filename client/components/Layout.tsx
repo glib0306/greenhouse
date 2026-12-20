@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
-import { LayoutGrid, Lock, Unlock, RotateCcw, Palette, Menu, Home, Factory, Warehouse, Thermometer, Droplets, ShieldCheck, Wrench, BarChart3, LayoutDashboard, ClipboardList, Sprout, FileText, Layers, Boxes, Cpu, Bell, Settings, Sun, Moon, LogOut, KeyRound, Ruler, ChevronDown, Leaf, Radio, Briefcase, ShoppingCart, Truck, Wallet, Users, Workflow, BrainCircuit, Zap, Microscope, CalendarRange, FlaskConical, Wheat, Bug, Map as MapIcon, Network, PackageCheck, Shovel } from 'lucide-react';
+import { Calculator, LayoutGrid, Lock, Unlock, RotateCcw, Palette, Menu, Home, Factory, Warehouse, Thermometer, Droplets, ShieldCheck, Wrench, BarChart3, LayoutDashboard, ClipboardList, Sprout, FileText, Layers, Boxes, Cpu, Bell, Settings, Sun, Moon, LogOut, KeyRound, Ruler, ChevronDown, Leaf, Radio, Briefcase, ShoppingCart, Truck, Wallet, Users, Workflow, BrainCircuit, Zap, Microscope, CalendarRange, FlaskConical, Wheat, Bug, Map as MapIcon, Network, PackageCheck, Shovel } from 'lucide-react';
 import { useApp } from '../lib/app';
 import { BRAND } from '../lib/brand';
 import { api, useApi, useLive, useLiveStatus } from '../lib/api';
@@ -19,7 +19,7 @@ const TOP: { href: string; en: string; zh: string; icon: any; match: string[]; p
   { href: '/quality', en: 'Quality', zh: '质量', icon: ShieldCheck, match: ['/quality'] },
   { href: '/maintenance', en: 'Maintenance', zh: '维护', icon: Wrench, match: ['/maintenance'] },
   { href: '/sales', en: 'Business', zh: '经营', icon: Briefcase, match: ['/sales', '/purchasing', '/finance', '/hr', '/value-chain'], perm: 'erp' },
-  { href: '/analytics', en: 'Analytics', zh: '分析', icon: BarChart3, match: ['/analytics', '/reports', '/ai', '/vision'] }
+  { href: '/analytics', en: 'Analytics', zh: '分析', icon: BarChart3, match: ['/analytics', '/reports', '/ai', '/vision', '/engineering'] }
 ];
 const SIDE: { href: string; en: string; zh: string; icon: any; perm?: string }[] = [
   { href: '/', en: 'Dashboard', zh: '仪表盘', icon: LayoutDashboard },
@@ -47,6 +47,7 @@ const SIDE: { href: string; en: string; zh: string; icon: any; perm?: string }[]
   { href: '/equipment', en: 'Equipment & Devices', zh: '设备管理', icon: Cpu },
   { href: '/alarms', en: 'Alarms & Events', zh: '报警与事件', icon: Bell },
   { href: '/reports', en: 'Reports', zh: '报表', icon: FileText },
+  { href: '/engineering', en: 'Engineering Calculations', zh: '工程计算', icon: Calculator, perm: 'reports:read' },
   { href: '/settings', en: 'Settings', zh: '系统设置', icon: Settings }
 ];
 
