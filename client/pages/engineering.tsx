@@ -14,7 +14,7 @@ function ClimatePhysics() {
   const id = gid || (ghs.data && ghs.data.rows && ghs.data.rows[0] ? String(ghs.data.rows[0].id) : '');
   const q = useApi<any>(id ? '/engineering/climate-physics/' + id : null, { refreshMs: 10000, deps: [id] });
   return <Panel title={L('Climate physics now', '当前环境物理量')} right={ghs.data && <Select value={id} onChange={setGid} options={(ghs.data.rows || []).map((g: any) => ({ value: String(g.id), label: g.code + ' ' + g.name }))} />}>
-    <Async q={q}>{(p) => p.note ? <p className="dim">{p.note}</p> : <>
+    <Async q={q}>{(p) => p.note ? <p className="dim">{L('No valid temperature and humidity reading - nothing can be derived.', '没有有效的温湿度读数，无法计算。')}</p> : <>
       <div className="kpis">
         <Kpi icon={<Thermometer size={22} />} color="var(--s1)" label={L('Air VPD', '空气饱和差')} value={f(p.vpd_kpa)} unit="kPa" sub={L('e(T)(1 − RH/100)', 'e(T)(1 − RH/100)')} />
         <Kpi icon={<Droplets size={22} />} color="var(--s2)" label={L('Dew point', '露点')} value={f(p.dew_point_c, 1)} unit="°C" sub={<span className={p.condensation_risk ? 'down' : 'up'}>{L('Margin ', '余量 ') + f(p.dew_margin_c, 1) + ' °C'}</span>} />
@@ -31,12 +31,12 @@ function InventoryPolicy() {
   const { L, lang } = useApp(); const [days, setDays] = useState('90');
   const q = useApi<any>('/engineering/inventory-policy?days=' + days, { deps: [days] });
   return <Async q={q}>{(p) => <Panel title={L('Inventory policy (EOQ, safety stock, reorder point)', '库存策略（经济订货量、安全库存、再订货点）')} right={<Select value={days} onChange={setDays} options={['30', '90', '180', '365'].map((x) => ({ value: x, label: L('Last ', '近 ') + x + L(' days', ' 天') }))} />}>
-    <p className="dim" style={{ fontSize: 12.5, marginTop: 0 }}>{L('Service level ', '服务水平 ') + Math.round(p.service_level * 1000) / 10 + ' % (z ' + p.z + '), ' + L('order cost ', '订货成本 ') + p.order_cost + ', ' + L('holding ', '持有费率 ') + Math.round(p.holding_rate * 100) + L(' %/year. ', ' %/年。') + p.note}</p>
+    <p className="dim" style={{ fontSize: 12.5, marginTop: 0 }}>{L('Service level ', '服务水平 ') + Math.round(p.service_level * 1000) / 10 + ' % (z ' + p.z + '), ' + L('order cost ', '订货成本 ') + p.order_cost + ', ' + L('holding ', '持有费率 ') + Math.round(p.holding_rate * 100) + L(' %/year. ', ' %/年。') + L('Demand from issue and consumption transactions; EOQ = √(2DS/H), SS = z·σ·√L, ROP = μL + SS, IP = on hand + on order. Settings: inventory.service_level, inventory.order_cost, inventory.holding_rate, inventory.default_lead_days.', '需求取自领料与消耗记录；EOQ = √(2DS/H)，SS = z·σ·√L，ROP = μL + SS，库存位置 = 现有库存 + 在途订单。设置项：inventory.service_level、inventory.order_cost、inventory.holding_rate、inventory.default_lead_days。')}</p>
     <Table rows={p.rows.filter((x: any) => x.daily_mean > 0 || x.on_hand > 0)} columns={[
       { key: 'code', label: L('Material', '物料'), render: (r: any) => <span><b>{r.code}</b> {lang === 'zh' && r.name_zh ? r.name_zh : r.name}</span> },
       { key: 'abc', label: 'ABC/XYZ', render: (r: any) => (r.abc || '—') + '/' + (r.xyz || '—') },
       { key: 'daily_mean', label: L('Use/day μ ± σ', '日用量 μ ± σ'), render: (r: any) => f(r.daily_mean, 2) + ' ± ' + f(r.daily_sd, 2) + ' ' + r.unit },
-      { key: 'lead_time_days', label: L('Lead time', '提前期'), render: (r: any) => f(r.lead_time_days, 1) + ' d (' + r.lead_time_source + ')' },
+      { key: 'lead_time_days', label: L('Lead time', '提前期'), render: (r: any) => { const m = /^receipts \((\d+)\)$/.exec(r.lead_time_source || ''); return f(r.lead_time_days, 1) + ' d (' + (m ? L(m[1] + ' receipts', m[1] + ' 次收货') : L('default', '默认')) + ')'; } },
       { key: 'eoq', label: 'EOQ', num: true, render: (r: any) => f(r.eoq, 1) },
       { key: 'safety_stock', label: L('Safety stock', '安全库存'), num: true, render: (r: any) => f(r.safety_stock, 1) },
       { key: 'reorder_point', label: L('Reorder point', '再订货点'), num: true, render: (r: any) => f(r.reorder_point, 1) },
@@ -59,37 +59,38 @@ function FinanceKpis() {
         <Kpi icon={<Wallet size={22} />} color="var(--s4)" label="DPO" value={f(p.dpo, 1)} unit="d" sub={L('avg payables ', '平均应付 ') + f(p.avg_payables, 0)} />
         <Kpi icon={<Wallet size={22} />} color="var(--s1)" label={L('Cash conversion cycle', '现金转换周期')} value={f(p.ccc, 1)} unit="d" sub="DIO + DSO − DPO" />
       </div>
-      <p className="dim" style={{ fontSize: 12.5 }}>{p.note}</p>
+      <p className="dim" style={{ fontSize: 12.5 }}>{L('Revenue and cost of sales come from the P&L. Averages are the mean of the opening and closing balances; DIO = avg inventory / COGS × T, DSO = avg receivables / revenue × T, DPO = avg payables / supplier invoices × T, CCC = DIO + DSO − DPO. An undefined ratio is shown empty.', '收入与销售成本取自损益表。平均值为期初与期末余额的平均；DIO = 平均存货 / 销售成本 × T，DSO = 平均应收 / 收入 × T，DPO = 平均应付 / 供应商发票 × T，CCC = DIO + DSO − DPO。无法计算的比率显示为空。')}</p>
     </>}</Async>
   </Panel>;
 }
 
 function Reliability() {
   const { L } = useApp(); const q = useApi<any>('/engineering/reliability');
-  return <Async q={q}>{(p) => <>
+  return <Async q={q}>{(p) => { const wb = p.weibull.filter((r: any) => r.failures > 0); const quiet = p.weibull.length - wb.length; return <>
     <Panel title={L('Failure model per device type (Weibull)', '按设备类型的故障模型（威布尔）')}>
-      <Table rows={p.weibull} rowKey={(r: any) => r.subtype} columns={[
+      {quiet > 0 && <p className="dim" style={{ marginTop: 0 }}>{L(quiet + ' device types had no failures in the period and are not listed.', quiet + ' 种设备类型在本期间无故障，未列出。')}</p>}
+      <Table rows={wb} rowKey={(r: any) => r.subtype} columns={[
         { key: 'subtype', label: L('Type', '类型') }, { key: 'devices', label: L('Devices', '设备数'), num: true }, { key: 'failures', label: L('Failures', '故障'), num: true },
         { key: 'beta', label: 'β', num: true, render: (r: any) => f(r.beta, 2) }, { key: 'eta_days', label: 'η (d)', num: true, render: (r: any) => f(r.eta_days, 0) },
-        { key: 'trend', label: L('Hazard', '故障率趋势') }, { key: 'p_fail_30d', label: L('P(fail) 30 d', '30天故障概率'), num: true, render: (r: any) => r.p_fail_30d === null ? '—' : f(r.p_fail_30d * 100, 1) + ' %' },
+        { key: 'trend', label: L('Hazard', '故障率趋势'), render: (r: any) => r.beta === null ? L('fewer than 2 failures - no fit', '故障少于 2 次，无法拟合') : r.beta > 1.05 ? L('wear-out (increasing hazard)', '耗损期（故障率上升）') : r.beta < 0.95 ? L('infant mortality (decreasing hazard)', '早期故障（故障率下降）') : L('random (constant hazard)', '随机故障（故障率恒定）') }, { key: 'p_fail_30d', label: L('P(fail) 30 d', '30天故障概率'), num: true, render: (r: any) => r.p_fail_30d === null ? '—' : f(r.p_fail_30d * 100, 1) + ' %' },
         { key: 'expected_cost_30d', label: L('Expected cost 30 d', '30天期望成本'), num: true, render: (r: any) => f(r.expected_cost_30d, 2) }
-      ]} />
+      ]} empty={L('No device failures in the period', '期间无设备故障')} />
     </Panel>
     <Panel title={L('MTBF, MTTR and availability per device', '各设备 MTBF、MTTR 与可用率') + ' (' + p.from + ' ~ ' + p.to + ')'}>
       <Table rows={p.rows.filter((r: any) => r.failures > 0)} columns={[
         { key: 'code', label: L('Device', '设备'), render: (r: any) => <span><b>{r.code}</b> {r.name}</span> }, { key: 'failures', label: L('Failures', '故障'), num: true },
         { key: 'mtbf_h', label: 'MTBF (h)', num: true, render: (r: any) => f(r.mtbf_h, 0) }, { key: 'mttr_h', label: 'MTTR (h)', num: true, render: (r: any) => f(r.mttr_h, 1) },
-        { key: 'availability_pct', label: L('Availability', '可用率'), num: true, render: (r: any) => f(r.availability_pct, 2) + ' %' }, { key: 'repair_cost', label: L('Repair cost', '维修成本'), num: true, render: (r: any) => f(r.repair_cost, 2) }
+        { key: 'availability_pct', label: L('Availability', '可用率'), num: true, render: (r: any) => r.availability_pct === null ? <span className="dim" title={L('No completed repair yet', '尚无已完成的维修')}>—</span> : f(r.availability_pct, 2) + ' %' }, { key: 'repair_cost', label: L('Repair cost', '维修成本'), num: true, render: (r: any) => f(r.repair_cost, 2) }
       ]} empty={L('No corrective work orders in the period', '期间无故障维修单')} />
     </Panel>
-  </>}</Async>;
+  </>; }}</Async>;
 }
 
 function AlarmStates() {
   const { L } = useApp(); const q = useApi<any>('/engineering/alarm-states', { refreshMs: 5000 });
   return <Panel title={L('Alarm state machine', '报警状态机')}><Async q={q}>{(p) => <>
     <p className="dim" style={{ fontSize: 12.5, marginTop: 0 }}>{L('normal → pending → active → acknowledged → cleared. On-delay ', '正常 → 待定 → 激活 → 已确认 → 已清除。触发延时 ') + p.on_delay_s + ' s, ' + L('off-delay ', '清除延时 ') + p.off_delay_s + ' s ' + L('(settings control.alarm_on_delay_s / control.alarm_off_delay_s).', '（设置 control.alarm_on_delay_s / control.alarm_off_delay_s）。')}</p>
-    <Table rows={p.rows} rowKey={(r: any) => r.key} columns={[{ key: 'key', label: L('Alarm', '报警') }, { key: 'state', label: L('State', '状态'), render: (r: any) => <span className={'tag' + (r.state === 'pending' ? ' warn' : '')}>{r.state}</span> }, { key: 'since', label: L('Since', '起始') }, { key: 'clearing_since', label: L('Clearing since', '清除计时') }]} empty={L('No rule alarm is pending or active', '没有待定或激活的规则报警')} />
+    <Table rows={p.rows} rowKey={(r: any) => r.key} columns={[{ key: 'key', label: L('Alarm', '报警') }, { key: 'state', label: L('State', '状态'), render: (r: any) => <span className={'tag' + (r.state === 'pending' ? ' warn' : '')}>{({ normal: L('normal', '正常'), pending: L('pending', '待定'), active: L('active', '激活'), acknowledged: L('acknowledged', '已确认'), cleared: L('cleared', '已清除') } as any)[r.state] || r.state}</span> }, { key: 'since', label: L('Since', '起始') }, { key: 'clearing_since', label: L('Clearing since', '清除计时') }]} empty={L('No rule alarm is pending or active', '没有待定或激活的规则报警')} />
   </>}</Async></Panel>;
 }
 
