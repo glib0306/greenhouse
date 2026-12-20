@@ -272,7 +272,7 @@ r.get('/climate/:ghId', requirePerm('climate:read'), async function (req) {
   const F = require('../lib/formulas');
   let vpd = null, dew = null, leafVpd = null;
   if (env.temperature && env.humidity) {
-    const T = env.temperature.value, RH = env.humidity.value; const src = env.temperature.source;
+    const T = env.temperature.value, RH = Math.min(100, Math.max(0, env.humidity.value)); const src = env.temperature.source; // saturated above 100 %
     vpd = { value: Math.round(F.climate.vpd(T, RH) * 100) / 100, unit: 'kPa', source: src, derived: true };
     const td = F.climate.dewPoint(T, RH); if (td !== null) dew = { value: Math.round(td * 10) / 10, unit: '°C', margin: Math.round(((env.leaf_temperature ? env.leaf_temperature.value : T) - td) * 10) / 10, source: src, derived: true };
     if (env.leaf_temperature) leafVpd = { value: Math.round(F.climate.leafVpd(env.leaf_temperature.value, T, RH) * 100) / 100, unit: 'kPa', source: src, derived: true };

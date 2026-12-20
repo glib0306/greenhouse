@@ -59,7 +59,7 @@ function FinanceKpis() {
         <Kpi icon={<Wallet size={22} />} color="var(--s4)" label="DPO" value={f(p.dpo, 1)} unit="d" sub={L('avg payables ', '平均应付 ') + f(p.avg_payables, 0)} />
         <Kpi icon={<Wallet size={22} />} color="var(--s1)" label={L('Cash conversion cycle', '现金转换周期')} value={f(p.ccc, 1)} unit="d" sub="DIO + DSO − DPO" />
       </div>
-      <p className="dim" style={{ fontSize: 12.5 }}>{L('Revenue and cost of sales come from the P&L. Averages are the mean of the opening and closing balances; DIO = avg inventory / COGS × T, DSO = avg receivables / revenue × T, DPO = avg payables / supplier invoices × T, CCC = DIO + DSO − DPO. An undefined ratio is shown empty.', '收入与销售成本取自损益表。平均值为期初与期末余额的平均；DIO = 平均存货 / 销售成本 × T，DSO = 平均应收 / 收入 × T，DPO = 平均应付 / 供应商发票 × T，CCC = DIO + DSO − DPO。无法计算的比率显示为空。')}</p>
+      <p className="dim" style={{ fontSize: 12.5 }}>{L('Revenue and cost of sales come from the P&L. Averages are the mean of the opening and closing balances; DIO = avg inventory / COGS × T, DSO = avg receivables / credit sales × T, DPO = avg payables / credit purchases × T (both invoice totals including tax, like the balances), CCC = DIO + DSO − DPO. An undefined ratio is shown empty.', '收入与销售成本取自损益表。平均值为期初与期末余额的平均；DIO = 平均存货 / 销售成本 × T，DSO = 平均应收 / 赊销额 × T，DPO = 平均应付 / 赊购额 × T（均按含税发票金额，与余额口径一致），CCC = DIO + DSO − DPO。无法计算的比率显示为空。')}</p>
     </>}</Async>
   </Panel>;
 }

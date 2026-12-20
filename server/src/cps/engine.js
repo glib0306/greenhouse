@@ -339,12 +339,13 @@ async function aggregateEnv() {
 function deriveClimate() {
   Object.keys(state.env).forEach(function (gid) {
     const e = state.env[gid]; const T = e && e.temperature, RH = e && e.humidity; if (!T || !RH) return;
+    const rh = Math.min(100, Math.max(0, RH.value)); // sensor noise just above 100 % means saturated air
     const mk = function (v, unit) { return { value: Math.round(v * 100) / 100, unit: unit, source: T.source, at: T.at, derived: true }; };
-    e.vpd = mk(F.climate.vpd(T.value, RH.value), 'kPa');
-    const td = F.climate.dewPoint(T.value, RH.value); if (td === null) return;
+    e.vpd = mk(F.climate.vpd(T.value, rh), 'kPa');
+    const td = F.climate.dewPoint(T.value, rh); if (td === null) return;
     e.dew_point = mk(td, '°C');
     const surface = e.leaf_temperature ? e.leaf_temperature.value : T.value; e.dew_margin = mk(surface - td, '°C');
-    if (e.leaf_temperature) e.leaf_vpd = mk(F.climate.leafVpd(e.leaf_temperature.value, T.value, RH.value), 'kPa');
+    if (e.leaf_temperature) e.leaf_vpd = mk(F.climate.leafVpd(e.leaf_temperature.value, T.value, rh), 'kPa');
   });
 }
 

@@ -291,9 +291,12 @@ r.get('/backups/key', requirePerm('system:backup'), async function (req) {
   return { key_hex: k.key.toString('hex'), key_id: keyId(k.key).toString('hex'), source: k.source,
     note: 'Store this key offline. To restore on another PC set GHN_BACKUP_KEY to this value (or put it in <data>/.backup_key).' };
 });
-r.post('/backups', requirePerm('system:backup'), async function (req) { const res = await runBackup(req.user.id); await audit(req, 'backup', 'backups', res.id); return res; });
+// A dump or a restore of a large database can take minutes on a slow PC: Node's 2-minute socket timeout would
+// drop the answer while the work goes on, so these two requests keep their connection open until they finish.
+r.post('/backups', requirePerm('system:backup'), async function (req) { if (req.socket) req.socket.setTimeout(0); const res = await runBackup(req.user.id); await audit(req, 'backup', 'backups', res.id); return res; });
 /** Restore verifies the SHA-256 sidecar before replaying the dump. A safety backup is taken first. */
 r.post('/backups/restore', requirePerm('system:backup'), async function (req) {
+  if (req.socket) req.socket.setTimeout(0);
   const b = req.body || {};
   if (b.confirm !== 'RESTORE') throw bad('Send {"confirm":"RESTORE"} to confirm - this replaces the current database');
   const bk = listBackupFiles().filter(function (x) { return x.file_name === String(b.file_name || ''); })[0];

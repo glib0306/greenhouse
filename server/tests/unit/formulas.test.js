@@ -230,3 +230,41 @@ test('catalog: every listed formula is callable by name', function () {
   assert.strictEqual(F.call('production.oee', [{ ppt: 480, rt: 420, ict: 0.5, total: 780, good: 760 }]).oee.toFixed(4), '0.7917');
   assert.throws(function () { F.call('nope.nothing', []); });
 });
+
+// ---------------------------------------------------------------- correctness review fixes (both references)
+test('aggregate plan keeps every balance equation: I0 is always used, shortfall is backlog until the horizon end', function () {
+  const a = F.supply.aggregatePlan({ demand: [0, 5, 1], capacity_hours: 5, hours_per_unit: 1, prod_cost: 1, hold_cost: 2, backlog_cost: 3, I0: 1 });
+  assert.strictEqual(a.initial_used, 1); assert.strictEqual(a.cost, 7); assert.deepStrictEqual(a.inventory, [1, 0, 0]);
+  const b = F.supply.aggregatePlan({ demand: [5, 5, 6], capacity_hours: 2, hours_per_unit: 1, prod_cost: 1, hold_cost: 2, backlog_cost: 4, I0: 2, lost_penalty: 1000 });
+  assert.deepStrictEqual(b.lost, [0, 0, 8]); assert.deepStrictEqual(b.backlog, [1, 4, 8]); assert.strictEqual(b.cost, 8058);
+  // brute force over integer plans: N_t = N_t-1 + p_t - d_t, cost Σ cp p + ch I + cb B + pen B_T
+  let seed = 7; const R = function (n) { seed = (seed * 1103515245 + 12345) % 2147483648; return seed % n; };
+  for (let i = 0; i < 60; i++) {
+    const o = { demand: [R(7), R(7), R(7), R(7)], capacity_hours: R(6), hours_per_unit: 1, prod_cost: R(4), hold_cost: R(4), backlog_cost: R(5), I0: R(5), lost_penalty: 50 + R(100) };
+    let best = Infinity; (function rec(t, N, c) { if (t === 4) { best = Math.min(best, c + o.lost_penalty * Math.max(0, -N)); return; } for (let p = 0; p <= o.capacity_hours; p++) { const n = N + p - o.demand[t]; rec(t + 1, n, c + o.prod_cost * p + o.hold_cost * Math.max(n, 0) + o.backlog_cost * Math.max(-n, 0)); } })(0, o.I0, 0);
+    assert.strictEqual(F.supply.aggregatePlan(o).cost, best, JSON.stringify(o));
+  }
+});
+test('MPC: R weights the change in command (references), Ru the command itself; output map y = Cx', function () {
+  const f = function (x, u) { return [x[0] + u]; };
+  near(F.control.mpc({ f: f, x0: [0], r: 1, H: 5, Q: 1, R: 1, u0: 0, uMin: -5, uMax: 5, iters: 200 }).u, 0.480, 0.002);
+  near(F.control.mpc({ f: f, x0: [0], r: 1, H: 5, Q: 1, Ru: 1, u0: 0, uMin: -5, uMax: 5, iters: 200 }).u, 0.618, 0.002);
+  const y = F.call('control.mpcLinear', [{ A: [[1, 0], [0, 1]], B: [[1], [0]], C: [[2, 0]], x0: [0, 0], r: 2, H: 4, Q: 1, R: 0.001, u0: 0, uMin: -5, uMax: 5 }]);
+  near(y.predicted[3][0], 1, 0.01, 'tracks y = 2 x1 = 2');
+});
+test('POQ counts every scheduled receipt in its window; undefined results are null, never NaN or Infinity', function () {
+  assert.strictEqual(F.inventory.mrp({ gross: [10, 40, 10, 0, 30, 40], scheduled: [0, 0, 25, 0, 0, 0], on_hand: 20, lot: 'POQ', periods: 3, lead_time: 0 }).rows[1].planned_receipt, 30);
+  assert.strictEqual(F.inventory.newsvendor({ cu: 1, co: 0, mu: 100, sigma: 20 }).q, null);
+  assert.strictEqual(F.quality.pChart(0.1, 0), null); assert.strictEqual(F.quality.xbarLimits(10, 1, 0), null);
+  assert.strictEqual(F.finance.npv(-1, [-100, 50]), null); assert.strictEqual(F.quality.cp(10.1, 9.9, -0.02), null);
+  assert.strictEqual(F.reliability.conditionalFailure(1000, 10, 3, 10), 1); near(F.reliability.conditionalFailure(0, 30, 1, 100), 1 - Math.exp(-0.3), 1e-12);
+  assert.strictEqual(F.climate.heatBalance({ T: 20, Tout: 10, C: 0, U: 5, A: 100 }).dTdt, null);
+  assert.strictEqual(F.climate.moistureBalance({ V: 0, w: 0.01, wout: 0.005, q: 1 }).dwdt, null);
+  assert.strictEqual(F.climate.co2Balance({ V: 0, c: 0.001, cout: 0.0007, q: 1 }).dcdt, null);
+  assert.deepStrictEqual(F.control.pidSeries({ kp: 1, dt: 0, series: [[1, 0], [1, 0.5]] }), [0, 0]);
+});
+test('condensation flux is positive exactly when the surface is below the dew point', function () {
+  const td = F.climate.dewPoint(25, 70);
+  [td - 0.05, td - 0.5, td - 5].forEach(function (Ts) { const c = F.climate.condensation({ Ts: Ts, T: 25, RH: 70 }); assert.ok(c.condensing && c.flux_kg_s > 0, 'Ts ' + Ts); });
+  const above = F.climate.condensation({ Ts: td + 0.05, T: 25, RH: 70 }); assert.ok(!above.condensing && above.flux_kg_s === 0);
+});

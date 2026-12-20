@@ -571,11 +571,19 @@ r.del('/harvest/records/:id', requirePerm('production:write'), async function (r
 });
 
 /* ---------------- forecast (harvest model, ONNX) ---------------- */
+// The forecast runs the network for every growing batch (about 2 s on the demo data), and the executive dashboard
+// asks for it too. The answer is shared for 60 s per batch filter and model; any write through the API (a harvest, a
+// batch change) invalidates it (lib/cache.js), so only new sensor-derived features can lag by up to a minute.
 r.get('/harvest/forecast', requirePerm('production:read'), async function (req) {
-  const f = await hm.forecastGrowing({ batchId: req.query.batch_id ? coerce('batch_id', { type: 'int' }, req.query.batch_id) : null });
+  const batchId = req.query.batch_id ? coerce('batch_id', { type: 'int' }, req.query.batch_id) : null;
+  const c0 = hm.card();
+  return require('../lib/cache').memo('harvest:forecast:' + (batchId || 'all') + ':' + (c0 ? c0.trained_at || c0.name : 'none'), 60000, function () { return forecastBody(batchId); });
+});
+async function forecastBody(batchId) {
+  const f = await hm.forecastGrowing({ batchId: batchId });
   const card = hm.card();
   return Object.assign(f, { accuracy: await hm.accuracy(), card: card ? { name: card.name, trained_on: card.trained_on, trained_at: card.trained_at, validation: card.validation, algorithm: card.algorithm, metrics: card.metrics, simulation: card.simulation, n_sim: card.n_sim, n_db: card.n_db } : null });
-});
+}
 
 /* ---------------- demo data ---------------- */
 /**

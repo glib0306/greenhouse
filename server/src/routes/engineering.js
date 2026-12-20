@@ -36,7 +36,19 @@ function guard(name, args) {
   const big = function (v, n, what) { if (Array.isArray(v) && v.length > n) throw bad(what + ' is limited to ' + n + ' values'); };
   args.forEach(function (a) { big(a, 20000, 'An array argument'); });
   if (name === 'anomaly.des' && o) { if (Number(o.horizon) * Number(o.arrival_rate || 0) * Math.max(1, Number(o.replications || 5)) > 2e6) throw bad('DES is limited to about 2 million events (horizon x arrival_rate x replications)'); if ((o.stations || []).length > 50) throw bad('DES is limited to 50 stations'); }
-  if (name === 'scheduling.jobShop' && o) { if (Number(o.restarts || 50) > 500) throw bad('jobShop restarts are limited to 500'); if ((o.jobs || []).length > 300) throw bad('jobShop is limited to 300 jobs'); }
+  if (name === 'scheduling.jobShop' && o) { if (Number(o.restarts || 50) > 500) throw bad('jobShop restarts are limited to 500'); if ((o.jobs || []).length > 300) throw bad('jobShop is limited to 300 jobs');
+    const nOps = (o.jobs || []).reduce(function (s, j) { return s + ((j && j.ops) || []).length; }, 0); if (nOps * Number(o.sa_iters || 0) > 4e6) throw bad('jobShop is limited to operations x sa_iters <= 4 million'); }
+  const n = function (v) { return Array.isArray(v) ? v.length : 0; };
+  if ((name === 'supply.lp' || name === 'supply.milp') && o) { if (n(o.c) > 400 || n(o.A_ub) + n(o.A_eq) > 400) throw bad('LP/MILP is limited to 400 variables and 400 constraints'); if (Number(o.max_nodes || 0) > 50000) throw bad('MILP is limited to 50000 nodes'); }
+  if (name === 'supply.aggregatePlanMulti' && o && n(o.items) * n((o.items || [])[0] && o.items[0].demand) > 120) throw bad('aggregatePlanMulti is limited to items x periods <= 120');
+  if (name === 'supply.facilityLocation' && o && (n(o.fixed) > 12 || n(o.demand) > 40)) throw bad('facilityLocation is limited to 12 sites and 40 customers');
+  if (name === 'supply.vrp' && o && Number(o.max_exact || 10) > 12) throw bad('vrp exact mode is limited to 12 customers');
+  if (name === 'supply.binPacking' && (n(args[0]) > 500 || Number(args[2] || 0) > 1e6)) throw bad('binPacking is limited to 500 items and 1 million nodes');
+  if (name === 'forecast.sarima' && args[1] && Number(args[1].iters || 0) > 20000) throw bad('sarima is limited to 20000 iterations');
+  if (name === 'dynamics.identify' && o && Number(o.iters || 0) > 20000) throw bad('identify is limited to 20000 iterations');
+  if (name === 'evaluation.gbt' && args[2] && Number(args[2].rounds || 200) > 2000) throw bad('gbt is limited to 2000 rounds');
+  if (name === 'inventory.multiEchelonSim' && o && ((o.demand && Number(o.demand.periods || 0) > 20000) || n(o.stages) > 20)) throw bad('multiEchelonSim is limited to 20000 periods and 20 stages');
+  if (name === 'estimation.particleFilterLinear' && o && n(o.particles) > 20000) throw bad('particleFilter is limited to 20000 particles');
   if (name === 'anomaly.isolationForest' && args[1] && Number(args[1].trees || 100) > 500) throw bad('isolationForest is limited to 500 trees');
   if ((name === 'signal.dft') && Array.isArray(args[0]) && args[0].length > 4096) throw bad('dft is limited to 4096 samples (use signal.fft)');
   if (name === 'control.mpcLinear' && o && Number(o.H || 10) * Number(o.iters || 60) > 20000) throw bad('MPC is limited to H x iters <= 20000');
@@ -118,13 +130,16 @@ r.get('/engineering/finance-kpis', requirePerm('finance:read'), async function (
   const before = addDays(from, -1);
   const inv = [await inventoryValueAt(before), await inventoryValueAt(to)]; const ar = [await balanceAt('ar', before), await balanceAt('ar', to)]; const ap = [await balanceAt('ap', before), await balanceAt('ap', to)];
   const avg = function (x) { return (x[0] + x[1]) / 2; };
-  const purch = await db.one("SELECT IFNULL(SUM(subtotal*fx_rate),0) AS v FROM invoices WHERE kind='ap' AND status<>'cancelled' AND issue_date BETWEEN ? AND ?", [from, to]);
-  const dio = cogs === null ? null : F.finance.dio(avg(inv), cogs, T), dso = R === null ? null : F.finance.dso(avg(ar), R, T), dpo = F.finance.dpo(avg(ap), Number(purch.v), T);
+  // Credit sales and purchases on the same basis as the AR/AP balances (invoice totals including tax), so the ratio is not
+  // inflated by the tax rate; revenue on the P&L is net of tax.
+  const credit = function (kind) { return db.one("SELECT IFNULL(SUM(total*fx_rate),0) AS v FROM invoices WHERE kind=? AND status<>'cancelled' AND issue_date BETWEEN ? AND ?", [kind, from, to]); };
+  const sales = Number((await credit('ar')).v), purch = Number((await credit('ap')).v);
+  const dio = cogs === null ? null : F.finance.dio(avg(inv), cogs, T), dso = F.finance.dso(avg(ar), sales, T), dpo = F.finance.dpo(avg(ap), purch, T);
   return { from: from, to: to, days: T,
     revenue: rd(R), cost_of_sales: rd(cogs), gross_profit: R === null || cogs === null ? null : rd(R - cogs), gross_margin_pct: R === null || cogs === null ? null : rd(F.finance.grossMarginPct(R, cogs), 1),
-    avg_inventory: rd(avg(inv)), avg_receivables: rd(avg(ar)), avg_payables: rd(avg(ap)), credit_purchases: rd(Number(purch.v)),
+    avg_inventory: rd(avg(inv)), avg_receivables: rd(avg(ar)), avg_payables: rd(avg(ap)), credit_sales: rd(sales), credit_purchases: rd(purch),
     inventory_turnover: cogs === null ? null : rd(F.finance.inventoryTurnover(cogs, avg(inv))), dio: rd(dio, 1), dso: rd(dso, 1), dpo: rd(dpo, 1), ccc: rd(F.finance.ccc(dio, dso, dpo), 1),
-    note: 'Revenue and cost of sales from the P&L (/finance/summary). Averages are the mean of the opening and closing balances; DIO = avg inventory / COGS × T, DSO = avg receivables / revenue × T, DPO = avg payables / supplier invoices × T, CCC = DIO + DSO − DPO. An undefined ratio is shown empty.' };
+    note: 'Revenue and cost of sales from the P&L (/finance/summary). Averages are the mean of the opening and closing balances; DIO = avg inventory / COGS × T, DSO = avg receivables / credit sales × T, DPO = avg payables / credit purchases × T (both invoice totals incl. tax, like the balances), CCC = DIO + DSO − DPO. An undefined ratio is shown empty.' };
 });
 
 /**
@@ -147,15 +162,21 @@ r.get('/engineering/reliability', requirePerm('maintenance:read'), async functio
     return { id: d.id, code: d.code, name: d.name, subtype: d.subtype, exposure_h: rd(exposureH, 0), failures: o.length, downtime_h: rd(down, 1), mtbf_h: rd(mtbf, 1), mttr_h: rd(mttr, 2), availability_pct: mtbf === null || mttr === null ? null : rd(100 * F.reliability.availability(mtbf, mttr), 2),
       repair_cost: rd(o.reduce(function (s, x) { return s + Number(x.cost || 0); }, 0)) };
   });
+  // Each interval is measured from the true renewal point: the last failure before the window, else the install date. Clipping
+  // it to the window start would shorten the first interval and bias beta towards "infant mortality".
+  const lastBefore = {}; (await db.query("SELECT device_id, MAX(created_at) AS at FROM maintenance_orders WHERE mtype='CM' AND status<>'cancelled' AND created_at < ? GROUP BY device_id", [from + ' 00:00:00']))
+    .forEach(function (x) { lastBefore[x.device_id] = new Date(String(x.at).replace(' ', 'T')).getTime(); });
   const types = {}; devs.forEach(function (d) {
-    const o = byDev[d.id] || []; const t = (types[d.subtype] = types[d.subtype] || { data: [], devices: 0, cost: 0, n: 0 }); t.devices++;
-    let prev = Math.max(new Date(from + 'T00:00:00').getTime(), d.install_date ? new Date(ymd(d.install_date) + 'T00:00:00').getTime() : 0);
-    o.forEach(function (x) { const at = new Date(String(x.created_at).replace(' ', 'T')).getTime(); if (at > prev) t.data.push({ t: (at - prev) / 864e5, failed: true }); prev = at; t.cost += Number(x.cost || 0); t.n++; });
+    const o = byDev[d.id] || []; const t = (types[d.subtype] = types[d.subtype] || { data: [], ages: [], devices: 0, cost: 0, n: 0 }); t.devices++;
+    let prev = lastBefore[d.id] || (d.install_date ? new Date(ymd(d.install_date) + 'T00:00:00').getTime() : new Date(from + 'T00:00:00').getTime());
+    o.forEach(function (x) { const at = new Date(String(x.created_at).replace(' ', 'T')).getTime(); if (at > prev) t.data.push({ t: (at - prev) / 864e5, failed: true }); prev = Math.max(prev, at); t.cost += Number(x.cost || 0); t.n++; });
     if (endMs > prev) t.data.push({ t: (endMs - prev) / 864e5, failed: false });
+    t.ages.push(Math.max(0, (endMs - prev) / 864e5)); // age since the last renewal, for the conditional 30-day risk
   });
   const weibull = Object.keys(types).map(function (k) {
     const t = types[k]; const fit = F.reliability.weibullFit(t.data);
-    const p30 = fit ? F.reliability.conditionalFailure(0, 30, fit.beta, fit.eta) : null; const avgCost = t.n ? t.cost / t.n : null;
+    // Mean over the type's devices of P(fail in the next 30 d | survived to its current age).
+    const p30 = fit ? t.ages.reduce(function (s, a) { return s + F.reliability.conditionalFailure(a, 30, fit.beta, fit.eta); }, 0) / t.ages.length : null; const avgCost = t.n ? t.cost / t.n : null;
     return { subtype: k, devices: t.devices, failures: t.n, censored: t.data.filter(function (x) { return !x.failed; }).length, beta: fit ? rd(fit.beta, 3) : null, eta_days: fit ? rd(fit.eta, 1) : null, trend: fit ? fit.trend : 'fewer than 2 failures - no fit',
       p_fail_30d: rd(p30, 4), expected_cost_30d: p30 === null || avgCost === null ? null : rd(F.reliability.expectedFailureCost(p30, avgCost)) };
   }).sort(function (a, b) { return b.failures - a.failures; });
@@ -165,7 +186,7 @@ r.get('/engineering/reliability', requirePerm('maintenance:read'), async functio
 /** Climate physics now for one greenhouse (from the engine's measured means), with an indoor ET0 estimate. */
 r.get('/engineering/climate-physics/:ghId', requirePerm('climate:read'), async function (req) {
   const gid = Number(req.params.ghId); const gh = engine.state.greenhouses[gid]; if (!gh) throw notFound();
-  const e = engine.state.env[gid] || {}; const T = e.temperature ? e.temperature.value : null, RH = e.humidity ? e.humidity.value : null;
+  const e = engine.state.env[gid] || {}; const T = e.temperature ? e.temperature.value : null, RH = e.humidity ? Math.min(100, Math.max(0, e.humidity.value)) : null; // sensor noise just above 100 % = saturated
   const out = { greenhouse_id: gid, code: gh.code, temperature: T, humidity: RH, leaf_temperature: e.leaf_temperature ? e.leaf_temperature.value : null };
   if (T === null || RH === null) return Object.assign(out, { note: 'No valid temperature and humidity - nothing derived' });
   out.svp_kpa = rd(F.climate.svp(T), 3); out.vpd_kpa = rd(F.climate.vpd(T, RH), 3); out.dew_point_c = rd(F.climate.dewPoint(T, RH), 2);
